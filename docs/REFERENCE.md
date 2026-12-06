@@ -657,6 +657,11 @@ gcx storage gc                                # dry-run plan
 gcx storage compact --apply
 ```
 
+The editor daemon checks daily for deleted branch indexes and stale detached
+snapshots. It waits until startup has settled and retries if the store is busy.
+Commit snapshots remain available. Use `gcx storage compact --apply` separately
+to return unused database pages to the filesystem.
+
 ---
 
 ### gcx clean
