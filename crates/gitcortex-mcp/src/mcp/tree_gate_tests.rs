@@ -445,3 +445,68 @@ fn checked_out_branch_never_starts_a_tree_job() {
         live.stop().await;
     });
 }
+
+#[test]
+fn blast_radius_is_discoverable_and_requires_exact_snapshots() {
+    both_modes(|repo, compact| async move {
+        let live = Harness::start(repo, compact).await;
+        let base = commit_file(
+            live.repo.path(),
+            "impact.rs",
+            "fn target() -> u8 { 1 }\npub fn caller() -> u8 { target() }\n",
+            "impact base",
+        );
+        let head = commit_file(
+            live.repo.path(),
+            "impact.rs",
+            "fn target() -> u8 { 2 }\npub fn caller() -> u8 { target() }\n",
+            "impact head",
+        );
+        let tools = live
+            .client
+            .list_tools(None)
+            .await
+            .expect("discover tools")
+            .tools;
+        assert!(tools.iter().any(|tool| if compact {
+            tool.name == "gcx"
+                && tool
+                    .description
+                    .as_deref()
+                    .is_some_and(|d| d.contains("blast_radius"))
+        } else {
+            tool.name == "blast_radius"
+        }));
+        let params = json!({"base": base, "head": head});
+        let missing = live.call("blast_radius", params.clone()).await;
+        assert_eq!(missing["state"], "not_ready");
+        assert!(missing.get("risk").is_none());
+
+        {
+            let context = live.server.store_context();
+            let mut store = context.store.lock().expect("store");
+            for sha in [&base, &head] {
+                apply_tree_index(live.repo.path(), &mut *store, sha, sha).expect("index SHA");
+            }
+        }
+        let ready = live.call("blast_radius", params).await;
+        assert_eq!(ready["state"], "ready");
+        assert_eq!(ready["base"], base);
+        assert_eq!(ready["head"], head);
+        assert!(ready["changed_nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["name"] == "target"));
+        assert!(ready["affected_callers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["name"] == "caller"));
+        let empty = live
+            .call("blast_radius", json!({"base": head, "head": head}))
+            .await;
+        assert_eq!(empty["risk"], "NONE");
+        live.stop().await;
+    });
+}

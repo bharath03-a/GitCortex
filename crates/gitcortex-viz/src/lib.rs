@@ -719,8 +719,7 @@ async fn callers_by_id_handler(
         Ok(value) => value,
         Err(error) => return error,
     };
-    // Matches gitcortex_mcp::mcp::agent::weighted_risk_band and
-    // gitcortex_cli::cmd::blast_radius::weighted_risk_band so a risk label
+    // Matches gitcortex_mcp::mcp::agent::weighted_risk_band so a risk label
     // means the same thing everywhere GitCortex reports one.
     let (_, risk_level) = weighted_risk_band(mix.0, mix.1, mix.2);
     let hop_json = hops
@@ -743,8 +742,7 @@ async fn callers_by_id_handler(
 }
 
 /// Confidence-weighted risk band. Kept in sync with
-/// `gitcortex_mcp::mcp::agent::weighted_risk_band` and
-/// `gitcortex_cli::cmd::blast_radius::weighted_risk_band` — all three must
+/// `gitcortex_mcp::mcp::agent::weighted_risk_band` — both implementations must
 /// move together so a risk label means the same thing everywhere GitCortex
 /// reports one.
 ///

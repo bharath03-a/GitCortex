@@ -1050,9 +1050,8 @@ fn rank_callers(
 }
 
 /// Confidence-weighted risk band for a caller set, given its `EdgeConfidence`
-/// mix. Kept in sync with `gitcortex_cli::cmd::blast_radius::weighted_risk_band`
-/// and `gitcortex_viz`'s inline copy — all three must move together so a risk
-/// label means the same thing everywhere GitCortex reports one.
+/// mix. Shared by symbol impact and exact-revision blast radius. Keep the
+/// visualizer's copy aligned with these thresholds.
 ///
 /// Score = extracted*1.0 + resolved*0.6 + inferred*0.3 — an `Inferred` edge
 /// (unqualified name match only) counts for less than a `Resolved` edge
@@ -1076,7 +1075,11 @@ fn rank_callers(
 ///   backed by materially more confident evidence (e.g. 50+ `Extracted`/
 ///   `Resolved` callers on top of a large `Inferred` tail) still clears
 ///   into CRITICAL.
-fn weighted_risk_band(extracted: usize, resolved: usize, inferred: usize) -> (f64, &'static str) {
+pub(super) fn weighted_risk_band(
+    extracted: usize,
+    resolved: usize,
+    inferred: usize,
+) -> (f64, &'static str) {
     let score = extracted as f64 + resolved as f64 * 0.6 + inferred as f64 * 0.3;
     let band = if score < 3.0 {
         "LOW"
