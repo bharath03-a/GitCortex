@@ -217,6 +217,13 @@ fn run_prune(
         paint(header_style(), "pruned:"),
         paint(name_style(), &format_bytes(report.removed)),
     );
+    if !report.skipped_recovery.is_empty() {
+        println!(
+            "Preserved {} compaction backup file(s) because the live database is missing.",
+            report.skipped_recovery.len()
+        );
+    }
+
     if !report.skipped_locked.is_empty() {
         println!(
             "{} {} locked item(s) skipped:",

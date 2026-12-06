@@ -172,6 +172,38 @@ fn backups_removed_with_flag() {
 }
 
 #[test]
+fn prune_rechecks_live_database_before_deleting_recovery_files() {
+    let guard = StoreRootGuard::new();
+    let repo = tempfile::tempdir().unwrap();
+    let dir = create_store_with_meta(
+        guard.root(),
+        "active1",
+        repo.path().to_path_buf(),
+        b"live-db",
+    );
+    let old = dir.join("graph.kuzu.pre-compact-1700000000");
+    let wal = dir.join("graph.kuzu.pre-compact-1700000000.wal");
+    fs::write(&old, b"old-db").unwrap();
+    fs::write(&wal, b"old-wal").unwrap();
+    let plan = plan_prune(
+        guard.root(),
+        &PrunePolicy {
+            backups: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(plan.items.len(), 2);
+
+    fs::remove_file(dir.join("graph.kuzu")).unwrap();
+    let report = apply_prune(&plan).unwrap();
+    assert_eq!(report.removed, 0);
+    assert_eq!(report.skipped_recovery, vec![old.clone(), wal.clone()]);
+    assert_eq!(fs::read(old).unwrap(), b"old-db");
+    assert_eq!(fs::read(wal).unwrap(), b"old-wal");
+}
+
+#[test]
 fn pre_compact_leftover_removed_with_backups() {
     let guard = StoreRootGuard::new();
     let active_repo = tempfile::tempdir().unwrap();
