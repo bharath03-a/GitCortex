@@ -645,17 +645,27 @@ gcx storage <SUBCOMMAND>
 | Subcommand | Flags | Description |
 |------------|-------|-------------|
 | `list` | `[--all] [--json]` | Show disk usage, status, and branch inventory for the current repository (or every local store with `--all`). |
+| `summary` | | Emit path-free JSON totals by component across the local data root and model cache. |
 | `prune` | `[--orphaned] [--backups] [--unknown-older-than <DAYS>] [--apply]` | Plan or remove orphaned repo stores, historical `*.bak-*` / `graph.kuzu.pre-compact-*` backups, or old metadata-less stores. |
 | `gc` | `[--apply]` | Plan or drop deleted branch tables and stale detached snapshots for the current repository. |
 | `compact` | `[--apply]` | Plan or reclaim unused space inside `graph.kuzu` via atomic payload swap. |
 
 ```bash
 gcx storage list --all
+gcx storage summary                          # path-free support report
 gcx storage prune --orphaned --backups        # dry-run plan
 gcx storage prune --orphaned --backups --apply
 gcx storage gc                                # dry-run plan
 gcx storage compact --apply
 ```
+
+`summary` reports apparent file length and, on Unix, filesystem blocks allocated.
+Allocated bytes reflect per-file accounting, which can count shared blocks more
+than once on copy-on-write filesystems. It groups graph files, WAL, embeddings,
+backups and compaction artifacts, models under the data and cache roots, and other files. Overlapping roots
+are counted once.
+It skips symlinks and works without opening or locking the graph database.
+
 
 ---
 
