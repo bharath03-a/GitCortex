@@ -327,6 +327,111 @@ pub fn scan_store_root(root: &Path) -> Result<Vec<RepoUsage>> {
     Ok(repos)
 }
 
+/// Path-free storage totals suitable for sharing in a support report.
+#[derive(Debug, Default, Serialize)]
+pub struct StorageSummary {
+    pub total: StorageBytes,
+    pub by_component: std::collections::BTreeMap<&'static str, StorageBytes>,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct StorageBytes {
+    pub apparent_bytes: u64,
+    #[cfg(unix)]
+    pub allocated_bytes: u64,
+}
+
+impl StorageBytes {
+    fn add_file(&mut self, metadata: &fs::Metadata) {
+        self.apparent_bytes = self.apparent_bytes.saturating_add(metadata.len());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            self.allocated_bytes = self
+                .allocated_bytes
+                .saturating_add(metadata.blocks().saturating_mul(512));
+        }
+    }
+}
+
+/// Summarize file sizes under the GitCortex data root without opening any
+/// database or reading repository metadata. Symlinks are skipped.
+pub fn summarize_storage_root(root: &Path) -> Result<StorageSummary> {
+    summarize_storage_roots(root, root)
+}
+
+/// Summarize data and cache roots, counting overlapping paths only once.
+pub fn summarize_storage_roots(data_root: &Path, cache_root: &Path) -> Result<StorageSummary> {
+    let cache_models = fs::canonicalize(cache_root.join("models")).ok();
+    let mut visited = std::collections::HashSet::new();
+    let mut summary = StorageSummary::default();
+    let mut pending = vec![
+        (cache_root.to_path_buf(), 0usize, "other"),
+        (data_root.to_path_buf(), 0usize, "other"),
+    ];
+    while let Some((path, depth, component)) = pending.pop() {
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        let canonical = fs::canonicalize(&path)?;
+        if !visited.insert(canonical.clone()) {
+            continue;
+        }
+        let component = if cache_models
+            .as_ref()
+            .is_some_and(|models| canonical.starts_with(models))
+        {
+            "models"
+        } else {
+            component
+        };
+        if metadata.is_file() {
+            summary.total.add_file(&metadata);
+            summary
+                .by_component
+                .entry(component)
+                .or_default()
+                .add_file(&metadata);
+        } else if metadata.is_dir() {
+            let entries = match fs::read_dir(&path) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            for entry in entries {
+                let entry = entry?;
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                let next_component = match (depth, component, name.as_ref()) {
+                    (0, _, "models") => "models",
+                    (0, _, name) if is_backup_dir_name(name) => "backups",
+                    (1, "other", "graph.kuzu") => "graph",
+                    (1, "other", "graph.kuzu.wal") => "wal",
+                    (1, "other", name)
+                        if name.starts_with("graph.kuzu.pre-compact-")
+                            || name.starts_with("compact-") =>
+                    {
+                        "backups"
+                    }
+                    (1, "other", name)
+                        if name.starts_with("embeddings_") && name.ends_with(".bin") =>
+                    {
+                        "embeddings"
+                    }
+                    _ => component,
+                };
+                pending.push((entry.path(), depth + 1, next_component));
+            }
+        }
+    }
+    Ok(summary)
+}
+
 // ── Storage pruning (`gcx storage prune`) ────────────────────────────────────
 
 /// Policy controlling which store entries [`plan_prune`] selects for removal.
