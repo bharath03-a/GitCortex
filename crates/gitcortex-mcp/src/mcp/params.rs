@@ -4,6 +4,16 @@ use serde::Deserialize;
 // ── Parameter types ───────────────────────────────────────────────────────────
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct BlastRadiusParams {
+    /// Base Git revision with an exact committed snapshot.
+    pub base: String,
+    /// Head Git revision with an exact committed snapshot.
+    pub head: String,
+    /// Maximum caller depth (default 2).
+    pub depth: Option<u8>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct GcxDispatchParams {
     /// Action name from the tool description.
     pub action: String,
