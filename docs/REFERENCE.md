@@ -662,7 +662,8 @@ gcx storage compact --apply
 `summary` reports apparent file length and, on Unix, filesystem blocks allocated.
 Allocated bytes reflect per-file accounting, which can count shared blocks more
 than once on copy-on-write filesystems. It groups graph files, WAL, embeddings,
-backups and compaction artifacts, models under the data root, and other files.
+backups and compaction artifacts, models under the data and cache roots, and other files. Overlapping roots
+are counted once.
 It skips symlinks and works without opening or locking the graph database.
 
 

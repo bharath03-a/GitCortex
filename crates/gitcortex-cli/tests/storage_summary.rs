@@ -20,7 +20,12 @@ fn summary_attributes_files_without_disclosing_paths_or_following_symlinks() {
     #[cfg(unix)]
     std::os::unix::fs::symlink(store.join("graph.kuzu"), store.join("copy")).unwrap();
 
-    let output = fixture.run(&["storage", "summary"]);
+    let output = std::process::Command::new(common::GCX)
+        .args(["storage", "summary"])
+        .env("GCX_STORE_PATH", fixture.data.path())
+        .env("GCX_CACHE_PATH", fixture.home.path().join("cache"))
+        .output()
+        .unwrap();
     assert!(output.status.success(), "{}", message(&output));
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     let components = &report["by_component"];

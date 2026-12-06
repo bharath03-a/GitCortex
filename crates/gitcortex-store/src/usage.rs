@@ -357,13 +357,38 @@ impl StorageBytes {
 /// Summarize file sizes under the GitCortex data root without opening any
 /// database or reading repository metadata. Symlinks are skipped.
 pub fn summarize_storage_root(root: &Path) -> Result<StorageSummary> {
+    summarize_storage_roots(root, root)
+}
+
+/// Summarize data and cache roots, counting overlapping paths only once.
+pub fn summarize_storage_roots(data_root: &Path, cache_root: &Path) -> Result<StorageSummary> {
+    let cache_models = fs::canonicalize(cache_root.join("models")).ok();
+    let mut visited = std::collections::HashSet::new();
     let mut summary = StorageSummary::default();
-    let mut pending = vec![(root.to_path_buf(), 0usize, "other")];
+    let mut pending = vec![
+        (cache_root.to_path_buf(), 0usize, "other"),
+        (data_root.to_path_buf(), 0usize, "other"),
+    ];
     while let Some((path, depth, component)) = pending.pop() {
         let metadata = match fs::symlink_metadata(&path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error.into()),
+        };
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        let canonical = fs::canonicalize(&path)?;
+        if !visited.insert(canonical.clone()) {
+            continue;
+        }
+        let component = if cache_models
+            .as_ref()
+            .is_some_and(|models| canonical.starts_with(models))
+        {
+            "models"
+        } else {
+            component
         };
         if metadata.is_file() {
             summary.total.add_file(&metadata);

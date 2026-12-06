@@ -63,7 +63,10 @@ pub fn run(cmd: StorageCmd) -> Result<()> {
     match cmd {
         StorageCmd::List { all, json } => run_list(all, json),
         StorageCmd::Summary => {
-            let summary = gitcortex_store::usage::summarize_storage_root(&branch::data_root())?;
+            let summary = gitcortex_store::usage::summarize_storage_roots(
+                &branch::data_root(),
+                &branch::cache_root(),
+            )?;
             println!("{}", serde_json::to_string_pretty(&summary)?);
             Ok(())
         }
