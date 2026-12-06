@@ -259,7 +259,58 @@ fn spawn_client(
     });
 }
 
+/// Run existing retention policy through the process that already owns Kuzu.
+fn spawn_branch_maintenance(repo_root: &Path, handler: &GitCortexServer) {
+    let repo_root = repo_root.to_owned();
+    let repo_id = branch::storage_repo_id(&repo_root);
+    let store = Arc::downgrade(&handler.store_context().store);
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval_at(
+            tokio::time::Instant::now() + Duration::from_secs(30),
+            Duration::from_secs(5 * 60),
+        );
+        loop {
+            interval.tick().await;
+            if !gitcortex_store::meta::branch_gc_due_now(&repo_id) {
+                continue;
+            }
+            let Some(store) = store.upgrade() else {
+                return;
+            };
+            let repo_root = repo_root.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                let Ok(mut store) = store.try_lock() else {
+                    return Ok(());
+                };
+                maintain_branches(&repo_root, &mut store)
+            })
+            .await;
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tracing::warn!(%error, "automatic branch cleanup failed"),
+                Err(error) => tracing::warn!(%error, "automatic branch cleanup task failed"),
+            }
+        }
+    });
+}
+
+fn maintain_branches(
+    repo_root: &Path,
+    store: &mut gitcortex_store::kuzu::KuzuGraphStore,
+) -> Result<()> {
+    let report = super::branch_gc::prune_stale_branches(repo_root, store)?;
+    gitcortex_store::meta::mark_branch_gc_now(store.repo_id())?;
+    if !report.dropped.is_empty() {
+        tracing::info!(
+            dropped = report.dropped.len(),
+            "automatic branch cleanup completed"
+        );
+    }
+    Ok(())
+}
+
 fn spawn_background_services(repo_root: &Path, handler: &GitCortexServer) {
+    spawn_branch_maintenance(repo_root, handler);
     // The watcher and semantic indexer run once per repository daemon, not once
     // per editor connection.
     let watch = handler.store_context();
@@ -457,6 +508,33 @@ mod tests {
     use tokio::io::AsyncWriteExt;
 
     const DEADLINE: Duration = Duration::from_secs(15);
+
+    #[test]
+    fn daemon_maintenance_prunes_only_confirmed_stale_branches() {
+        run_async(|repo| async move {
+            let sha = commit_file(repo.path(), "fixture.rs", "fn target() {}\n", "base");
+            git(repo.path(), &["branch", "to-delete"]);
+            let handler = GitCortexServer::new_daemon(repo.path()).expect("server");
+            let context = handler.store_context();
+            let mut store = context.store.lock().expect("store");
+            for name in ["main", "to-delete", sha.as_str()] {
+                super::super::tree_jobs::apply_tree_index(repo.path(), &mut *store, name, &sha)
+                    .expect("index branch");
+            }
+            git(repo.path(), &["branch", "-D", "to-delete"]);
+            maintain_branches(repo.path(), &mut store).expect("maintenance");
+            assert!(store.last_indexed_sha("to-delete").unwrap().is_none());
+            assert_eq!(
+                store.last_indexed_sha("main").unwrap().as_deref(),
+                Some(sha.as_str())
+            );
+            assert_eq!(
+                store.last_indexed_sha(&sha).unwrap().as_deref(),
+                Some(sha.as_str())
+            );
+            assert!(!gitcortex_store::meta::branch_gc_due_now(store.repo_id()));
+        });
+    }
 
     struct Idling {
         handler: GitCortexServer,
