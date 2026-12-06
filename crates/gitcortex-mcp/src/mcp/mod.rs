@@ -6,6 +6,7 @@ pub(crate) mod git_helpers;
 pub mod guidance;
 pub(crate) mod helpers;
 pub mod ignore_rules;
+pub mod impact;
 
 pub(crate) mod params;
 pub mod planner;

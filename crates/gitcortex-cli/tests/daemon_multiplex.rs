@@ -468,3 +468,81 @@ fn generated_hooks_run_successfully() {
     }
     client.close();
 }
+
+#[test]
+fn exact_blast_radius_matches_cli_in_both_mcp_modes() {
+    let repo = tempfile::tempdir().expect("repo tempdir");
+    let data = tempfile::tempdir().expect("data tempdir");
+    let cache = tempfile::tempdir().expect("cache tempdir");
+    let (repo, data, cache) = (repo.path(), data.path(), cache.path());
+    git(repo, &["init", "-q"]);
+    git(repo, &["config", "user.email", "test@example.com"]);
+    git(repo, &["config", "user.name", "Test"]);
+    let snapshot = |value: u8| {
+        std::fs::write(
+            repo.join("lib.rs"),
+            format!("fn target() -> u8 {{ {value} }}\npub fn caller() -> u8 {{ target() }}\n"),
+        )
+        .expect("write source");
+        git(repo, &["add", "lib.rs"]);
+        git(repo, &["commit", "-qm", "fixture"]);
+        let sha = Command::new("git")
+            .current_dir(repo)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .expect("git rev-parse");
+        assert!(sha.status.success());
+        let sha = String::from_utf8(sha.stdout)
+            .expect("SHA")
+            .trim()
+            .to_owned();
+        let indexed = gcx(repo, data, cache)
+            .args(["init", "--editor", "none"])
+            .env("GCX_BRANCH_OVERRIDE", &sha)
+            .output()
+            .expect("index snapshot");
+        assert!(indexed.status.success(), "{indexed:?}");
+        sha
+    };
+    let base = snapshot(1);
+    let head = snapshot(2);
+    let output = gcx(repo, data, cache)
+        .args([
+            "blast-radius",
+            "--base",
+            &base,
+            "--head",
+            &head,
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run CLI");
+    assert!(output.status.success(), "{output:?}");
+    let cli: Value = serde_json::from_slice(&output.stdout).expect("CLI JSON");
+    assert_eq!(cli["changed_nodes"][0]["name"], "target");
+    assert_eq!(cli["affected_callers"][0]["name"], "caller");
+
+    for full in [false, true] {
+        let mut client = McpClient::start(repo, data, cache, full);
+        let tools = client.initialize_and_list_tools();
+        let params = json!({"base": base, "head": head});
+        let (name, arguments) = if full {
+            ("blast_radius", params)
+        } else {
+            ("gcx", json!({"action":"blast_radius", "params":params}))
+        };
+        assert!(tools.iter().any(|tool| tool == name));
+        client.send(json!({
+            "jsonrpc":"2.0", "id":3, "method":"tools/call",
+            "params":{"name":name, "arguments":arguments}
+        }));
+        let response = client.receive();
+        let report = &response["result"]["structuredContent"];
+        assert_eq!(report["state"], "ready", "{response}");
+        for (key, value) in cli.as_object().expect("report") {
+            assert_eq!(&report[key], value, "{key}: {response}");
+        }
+        client.close();
+    }
+}

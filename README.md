@@ -445,6 +445,14 @@ Features:
 
 ### `gcx blast-radius`
 
+Agents can compare exact committed revisions via MCP using `blast_radius` with
+`base`, `head`, and optional caller `depth` (default 2). In compact mode, pass
+these as `params` to `gcx` with `action: "blast_radius"`. Both commits need
+snapshots indexed under their full SHAs, as in the PR workflow below. A missing,
+stale, or unverified snapshot produces `state: "not_ready"` with readiness for
+both revisions. Large MCP reports include exact counts and a truncation flag.
+Use CLI JSON for the full lists.
+
 Show which callers are affected by changes between two branches. `--base` defaults to the current checkout branch and `--head` defaults to `HEAD`; pass `--base main --head HEAD` explicitly to compare your current branch against `main`.
 
 ```bash
