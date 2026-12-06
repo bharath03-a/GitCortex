@@ -28,6 +28,8 @@ pub enum StorageCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Report path-free disk totals for all local GitCortex stores as JSON.
+    Summary,
     /// Reclaim orphaned stores, historical backups, or stale unknown stores (dry-run by default).
     Prune {
         /// Select stores whose repository directory was deleted (parent still exists).
@@ -60,6 +62,11 @@ pub enum StorageCmd {
 pub fn run(cmd: StorageCmd) -> Result<()> {
     match cmd {
         StorageCmd::List { all, json } => run_list(all, json),
+        StorageCmd::Summary => {
+            let summary = gitcortex_store::usage::summarize_storage_root(&branch::data_root())?;
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+            Ok(())
+        }
         StorageCmd::Prune {
             orphaned,
             backups,
