@@ -1,5 +1,6 @@
 pub mod agent;
 pub(crate) mod audit;
+pub mod branch_gc;
 pub mod centrality;
 pub mod clustering;
 pub(crate) mod git_helpers;
