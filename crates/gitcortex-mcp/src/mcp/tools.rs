@@ -814,7 +814,15 @@ impl GitCortexServer {
     #[tool(
         description = "Use when reviewing changes between exact Git revisions. Reports changed symbols, affected callers, and risk. Requires committed snapshots indexed by full SHA."
     )]
-    fn blast_radius(&self, Parameters(p): Parameters<BlastRadiusParams>) -> CallToolResult {
+    async fn blast_radius(&self, Parameters(p): Parameters<BlastRadiusParams>) -> CallToolResult {
+        let server = self.clone();
+        match tokio::task::spawn_blocking(move || server.blast_radius_inner(p)).await {
+            Ok(result) => result,
+            Err(_) => CallToolResult::error(vec![Content::text("Blast radius task failed.")]),
+        }
+    }
+
+    fn blast_radius_inner(&self, p: BlastRadiusParams) -> CallToolResult {
         let resolve = |rev: &str| super::tree_jobs::resolve_commit(&self.repo_root, rev);
         let (base, head) = match (resolve(&p.base), resolve(&p.head)) {
             (Ok(base), Ok(head)) => (base, head),
@@ -1735,7 +1743,7 @@ impl GitCortexServer {
     /// Prefer this tool to keep per-turn schema overhead low. All individual
     /// tools remain available for direct use; this is an additive alias.
     #[tool(description = "Compact dispatch; text set from guidance::DISPATCH_ACTIONS.")]
-    fn gcx(&self, Parameters(p): Parameters<GcxDispatchParams>) -> CallToolResult {
+    async fn gcx(&self, Parameters(p): Parameters<GcxDispatchParams>) -> CallToolResult {
         let branch_val = p
             .params
             .get("branch")
@@ -1790,7 +1798,7 @@ impl GitCortexServer {
                         "blast_radius requires string base and head revisions and optional integer depth (0–255).",
                     )]);
                 };
-                self.blast_radius(Parameters(params))
+                self.blast_radius(Parameters(params)).await
             }
             "pre_edit_impact" => self.pre_edit_impact(Parameters(FindCallersParams {
                 function_name: str_field!("function_name"),
