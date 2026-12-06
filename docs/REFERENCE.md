@@ -645,7 +645,7 @@ gcx storage <SUBCOMMAND>
 | Subcommand | Flags | Description |
 |------------|-------|-------------|
 | `list` | `[--all] [--json]` | Show disk usage, status, and branch inventory for the current repository (or every local store with `--all`). |
-| `summary` | | Emit path-free JSON totals by component across the local data root. |
+| `summary` | | Emit path-free JSON totals by component across the local data root and model cache. |
 | `prune` | `[--orphaned] [--backups] [--unknown-older-than <DAYS>] [--apply]` | Plan or remove orphaned repo stores, historical `*.bak-*` / `graph.kuzu.pre-compact-*` backups, or old metadata-less stores. |
 | `gc` | `[--apply]` | Plan or drop deleted branch tables and stale detached snapshots for the current repository. |
 | `compact` | `[--apply]` | Plan or reclaim unused space inside `graph.kuzu` via atomic payload swap. |
