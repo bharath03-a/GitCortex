@@ -363,6 +363,7 @@ pub struct PrunePlan {
 pub struct PruneReport {
     pub removed: u64,
     pub skipped_locked: Vec<PathBuf>,
+    pub skipped_recovery: Vec<PathBuf>,
 }
 
 fn is_pre_compact_leftover(file_name: &str) -> bool {
@@ -507,6 +508,19 @@ pub fn apply_prune(plan: &PrunePlan) -> Result<PruneReport> {
             report.skipped_locked.push(target.clone());
             continue;
         };
+
+        // The live database may have been moved after planning. Preserve
+        // both backup components if this is now the only recovery copy.
+        if !meta.is_dir()
+            && target
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(is_pre_compact_leftover)
+            && !store_dir.join("graph.kuzu").is_file()
+        {
+            report.skipped_recovery.push(target.clone());
+            continue;
+        }
 
         if meta.is_dir() {
             fs::remove_dir_all(target)?;
