@@ -39,7 +39,7 @@ When you ask an AI assistant to work on a large codebase, ordinary grep and file
 - **Branch-aware graphs & storage lifecycle**: index local branches without checkout, track uncommitted edits with a persisted overlay checkpoint, and reclaim **83.4–84.6%** disk space after deleting feature branches via dry-run-first `gcx storage list / prune / gc / compact`.
 - **Verified retrieval accuracy & agent savings (v0.8.0)**: **45/45** deterministic pass (**100% Hit@1**, **1.000 MRR**, **0.971 NDCG@10**, **1.000 File Recall**); **-27.7%** uncached tokens (`-19.4%` total) with answer quality lifted from `0.943 → 0.986` across 35 paired Codex CLI tasks ([benchmark below](#benchmark)).
 - **Works in Codex, Claude Code, Cursor, Windsurf, GitHub Copilot, Google Antigravity** via MCP, with a shared cross-editor Agent Guide installed by `gcx init`.
-- **One smart dispatch tool by default**: `gcx` is a single compact MCP schema covering every graph operation, so agents don't pay the per-turn schema overhead of loading all 27 individual tools (`gcx serve --full` exposes all 27 tools on demand).
+- **One smart dispatch tool by default**: `gcx` is a single compact MCP schema for common graph operations. Use `gcx serve --full` to expose the individual tools.
 - **PR blast-radius workflow**: `gcx init --ci` writes `.github/workflows/gcx-blast-radius.yml` with a read-only `blast-radius` job (exact base/head SHA indexing via `GCX_BRANCH_OVERRIDE`, pinned action SHAs, `persist-credentials: false`) and a same-repo `comment` job that posts a sticky PR comment — changed nodes, affected callers, and a 🟢🟡🟠🔴 risk band — via `gcx blast-radius --format github-comment` ([full section below](#ci--pr-blast-radius-bot)). Example comment output:
 
   ```
