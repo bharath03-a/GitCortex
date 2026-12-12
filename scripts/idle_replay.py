@@ -30,6 +30,7 @@ def request(client, method, params, number=None):
 
 
 def replay(binary, count, seconds, files):
+    version = subprocess.check_output([binary, "--version"], text=True).strip()
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder).resolve()
         store = root / "data"
@@ -80,7 +81,7 @@ def replay(binary, count, seconds, files):
             for client in clients:
                 request(client, "tools/list", {}, 3)
             sizes = [p.stat() for p in store.rglob("*") if p.is_file() and not p.is_symlink()]
-            return dict(worktrees=count, files=files, seconds=elapsed,
+            return dict(version=version, worktrees=count, files=files, seconds=elapsed,
                         git_starts=sum(e.get("event") == "start" for e in events),
                         apparent_bytes=sum(s.st_size for s in sizes),
                         allocated_bytes=sum(s.st_blocks * 512 for s in sizes))
@@ -104,4 +105,4 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if min(args.worktrees, args.seconds, args.files) < 1:
         parser.error("counts must be positive")
-    print(json.dumps(replay(args.binary.resolve(), args.worktrees, args.seconds, args.files)))
+    print(json.dumps(replay(args.binary.absolute(), args.worktrees, args.seconds, args.files)))
