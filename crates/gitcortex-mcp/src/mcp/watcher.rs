@@ -18,6 +18,16 @@ use tracing::{info, warn};
 const DEBOUNCE_MS: u64 = 500;
 const MAX_BATCH_MS: u64 = 1_000;
 const MAX_PENDING: usize = 4096;
+const MIN_IDLE_PROBE: Duration = Duration::from_secs(2);
+const MAX_IDLE_PROBE: Duration = Duration::from_secs(8);
+
+fn next_probe_period(period: Duration, active: bool) -> Duration {
+    if active {
+        MIN_IDLE_PROBE
+    } else {
+        (period * 2).min(MAX_IDLE_PROBE)
+    }
+}
 
 /// Rules file hash; `None` when it could not be read safely.
 type RulesHash = Option<Option<String>>;
@@ -182,6 +192,7 @@ async fn run_watcher(
     let mut observed_disk: HashMap<PathBuf, Option<(u64, Option<std::time::SystemTime>)>> =
         HashMap::new();
     let mut last_probe = Instant::now();
+    let mut probe_period = MIN_IDLE_PROBE;
     // `.gitcortex/ignore` hash the graph was last reconciled under; events in
     // `.gitcortex/` are not delivered, so rule edits are detected by polling.
     let mut applied_rules: Option<RulesHash> = None;
@@ -242,6 +253,7 @@ async fn run_watcher(
             path = rx.recv() => {
                 let Some(path) = path else { break; };
                 branch_cache.invalidate();
+                probe_period = MIN_IDLE_PROBE;
                 first_event.get_or_insert_with(Instant::now);
                 last_event = Instant::now();
                 events_pending.store(true, Ordering::Release);
@@ -265,8 +277,10 @@ async fn run_watcher(
                     || (!pending.is_empty() && last_event.elapsed() >= Duration::from_millis(DEBOUNCE_MS));
                 // Coalescing OS backends can omit a create event when a rename
                 // happens in the same directory. Probe changed source metadata
-                // on active batches, with an idle fallback every two seconds.
-                if due || head_changed || branch_changed || last_probe.elapsed() >= Duration::from_secs(2) {
+                // on active batches. Back off only after quiet, successful scans.
+                // Query-time readiness still verifies against disk independently.
+                let active = due || head_changed || branch_changed || rescan.load(Ordering::Acquire);
+                if active || last_probe.elapsed() >= probe_period {
                     match super::readiness::changed_sources(&repo_root) {
                         Ok(paths) => {
                             let mut observed = HashMap::new();
@@ -290,6 +304,8 @@ async fn run_watcher(
                         }
                         Err(_) => { rescan.store(true, Ordering::Release); }
                     }
+                    probe_period = next_probe_period(probe_period,
+                        active || !pending.is_empty() || rescan.load(Ordering::Acquire));
                     last_probe = Instant::now();
                 }
                 let due = due || first_event.is_some_and(|first: Instant| first.elapsed() >= Duration::from_millis(MAX_BATCH_MS));
@@ -830,6 +846,16 @@ mod tests {
         let parents: Vec<_> = parent.iter().collect();
         repo.commit(Some("HEAD"), &sig, &sig, "c", &tree, &parents)
             .expect("commit")
+    }
+
+    #[test]
+    fn idle_reconciliation_backs_off_and_resets_on_activity() {
+        let mut period = MIN_IDLE_PROBE;
+        for seconds in [4, 8, 8] {
+            period = next_probe_period(period, false);
+            assert_eq!(period, Duration::from_secs(seconds));
+        }
+        assert_eq!(next_probe_period(period, true), MIN_IDLE_PROBE);
     }
 
     #[test]
