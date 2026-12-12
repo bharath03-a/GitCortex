@@ -12,6 +12,7 @@ use rmcp::ServiceExt;
 use tokio::io::AsyncReadExt;
 
 use crate::embeddings::{node_text, Embedder, SemanticIndex};
+use crate::mcp::maintenance;
 use crate::mcp::tools::{GitCortexServer, SemanticState};
 use gitcortex_core::store::GraphStore;
 use gitcortex_store::branch;
@@ -265,48 +266,76 @@ fn spawn_branch_maintenance(repo_root: &Path, handler: &GitCortexServer) {
     let repo_id = branch::storage_repo_id(&repo_root);
     let store = Arc::downgrade(&handler.store_context().store);
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval_at(
-            tokio::time::Instant::now() + Duration::from_secs(30),
-            Duration::from_secs(5 * 60),
-        );
+        let mut status = maintenance::Status::default();
+        let mut delay = maintenance::INITIAL_DELAY;
         loop {
-            interval.tick().await;
-            if !gitcortex_store::meta::branch_gc_due_now(&repo_id) {
-                continue;
-            }
+            tokio::time::sleep(delay).await;
             let Some(store) = store.upgrade() else {
                 return;
             };
             let repo_root = repo_root.clone();
-            let result = tokio::task::spawn_blocking(move || {
-                let Ok(mut store) = store.try_lock() else {
-                    return Ok(());
-                };
-                maintain_branches(&repo_root, &mut store)
+            let repo_id = repo_id.clone();
+            let outcome = tokio::task::spawn_blocking(move || {
+                let due = gitcortex_store::meta::branch_gc_due_now(&repo_id);
+                maintenance::attempt_with_store(&store, due, |store| {
+                    maintain_branches(&repo_root, store)
+                })
             })
-            .await;
-            match result {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => tracing::warn!(%error, "automatic branch cleanup failed"),
-                Err(error) => tracing::warn!(%error, "automatic branch cleanup task failed"),
-            }
+            .await
+            .unwrap_or_else(|error| {
+                let reason = if error.is_panic() {
+                    "panicked"
+                } else {
+                    "cancelled"
+                };
+                maintenance::Outcome::Failed(format!("branch cleanup task {reason}"))
+            });
+            let (next, next_delay) = status.record(outcome, maintenance::now_unix());
+            log_maintenance(&next, next_delay);
+            status = next;
+            delay = next_delay;
         }
     });
+}
+
+// Logs carry no repository paths.
+fn log_maintenance(status: &maintenance::Status, next: Duration) {
+    let last_attempt = status.last_attempt_unix.unwrap_or(0);
+    let failures = status.consecutive_failures;
+    let retry_secs = next.as_secs();
+    match &status.last_outcome {
+        Some(maintenance::Outcome::Completed { dropped }) => tracing::info!(
+            dropped,
+            last_attempt,
+            retry_secs,
+            "automatic branch cleanup completed"
+        ),
+        Some(maintenance::Outcome::SkippedBusy) => tracing::info!(
+            last_attempt,
+            failures,
+            retry_secs,
+            "automatic branch cleanup skipped: store busy"
+        ),
+        Some(maintenance::Outcome::Failed(error)) => tracing::warn!(
+            %error,
+            last_attempt,
+            failures,
+            retry_secs,
+            "automatic branch cleanup failed; backing off"
+        ),
+        Some(maintenance::Outcome::SkippedNotDue) | None => {
+            tracing::debug!(last_attempt, retry_secs, "automatic branch cleanup not due")
+        }
+    }
 }
 
 fn maintain_branches(
     repo_root: &Path,
     store: &mut gitcortex_store::kuzu::KuzuGraphStore,
-) -> Result<()> {
+) -> Result<usize> {
     let report = super::branch_gc::prune_stale_branches(repo_root, store)?;
     gitcortex_store::meta::mark_branch_gc_now(store.repo_id())?;
-    if !report.dropped.is_empty() {
-        tracing::info!(
-            dropped = report.dropped.len(),
-            "automatic branch cleanup completed"
-        );
-    }
-    Ok(())
+    Ok(report.dropped.len())
 }
 
 fn spawn_background_services(repo_root: &Path, handler: &GitCortexServer) {
@@ -547,6 +576,36 @@ mod tests {
                 );
             }
             assert!(!gitcortex_store::meta::branch_gc_due_now(store.repo_id()));
+        });
+    }
+
+    #[test]
+    fn daemon_maintenance_skips_busy_owner_without_pruning() {
+        run_async(|repo| async move {
+            let sha = commit_file(repo.path(), "fixture.rs", "fn target() {}\n", "base");
+            git(repo.path(), &["branch", "to-delete"]);
+            let handler = GitCortexServer::new_daemon(repo.path()).expect("server");
+            let context = handler.store_context();
+            {
+                let mut store = context.store.lock().expect("store");
+                super::super::tree_jobs::apply_tree_index(
+                    repo.path(),
+                    &mut *store,
+                    "to-delete",
+                    &sha,
+                )
+                .expect("index branch");
+            }
+            git(repo.path(), &["branch", "-D", "to-delete"]);
+            let held = context.store.lock().expect("owner holds store");
+            let outcome = maintenance::attempt_with_store(&context.store, true, |store| {
+                maintain_branches(repo.path(), store)
+            });
+            assert_eq!(outcome, maintenance::Outcome::SkippedBusy);
+            assert!(held.last_indexed_sha("to-delete").unwrap().is_some());
+            let repo_id = held.repo_id().to_owned();
+            drop(held);
+            assert!(gitcortex_store::meta::branch_gc_due_now(&repo_id));
         });
     }
 

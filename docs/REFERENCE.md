@@ -1577,6 +1577,8 @@ All graph data is machine-local and never committed.
 
 Use `gcx storage list [--all]`, `gcx storage prune`, `gcx storage gc`, and `gcx storage compact` to inspect or reclaim disk usage safely (dry-run by default unless `--apply` is passed).
 
+A running daemon applies the same branch GC rules once `last_branch_gc` is older than 24 hours. It first checks 30 s after startup and then every 5 minutes. If the store is busy serving a request, it skips that check and logs it. After a failed run it waits twice as long each time, up to 6 hours, and goes back to 5 minutes after a success. Each log line gives the last attempt time, the number of failures in a row and the seconds until the next try. Log lines do not include repository paths. GC aborts without deleting anything when the worktree list is unreadable, malformed or has a detached record with no path or HEAD. Git releases that reject `worktree list -z` keep every detached snapshot.
+
 Branch names are sanitised for use as KuzuDB table prefixes: `/` → `__`, `-` → `_`, leading digits escaped.
 
 ---
