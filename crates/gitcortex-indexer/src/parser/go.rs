@@ -807,7 +807,10 @@ impl<'src> FileVisitor<'src> {
     }
 
     /// Every identifier a function declares (parameters, receiver, results,
-    /// `:=`, `var`, `const`, `range`, type-switch alias), at any depth.
+    /// `:=`, `var`, `const`, `type`, `range`, select receive, type-switch
+    /// alias), at any depth. Function-wide on purpose: a block-scoped shadow
+    /// also suppresses qualification elsewhere in the function, which leaves
+    /// that call ambiguous rather than mis-linked.
     fn declared_names(&self, node: TsNode<'_>) -> HashSet<String> {
         let mut names = HashSet::new();
         let mut stack = vec![node];
@@ -816,8 +819,10 @@ impl<'src> FileVisitor<'src> {
                 "parameter_declaration"
                 | "variadic_parameter_declaration"
                 | "var_spec"
-                | "const_spec" => Some("name"),
-                "short_var_declaration" | "range_clause" => Some("left"),
+                | "const_spec"
+                | "type_spec"
+                | "type_alias" => Some("name"),
+                "short_var_declaration" | "range_clause" | "receive_statement" => Some("left"),
                 "type_switch_statement" => Some("alias"),
                 _ => None,
             };
@@ -834,13 +839,14 @@ impl<'src> FileVisitor<'src> {
     }
 
     fn collect_identifiers(&self, node: TsNode<'_>, out: &mut HashSet<String>) {
-        if node.kind() == "identifier" {
+        let is_name = |n: TsNode<'_>| matches!(n.kind(), "identifier" | "type_identifier");
+        if is_name(node) {
             out.insert(self.text(node).to_owned());
             return;
         }
         let mut cursor = node.walk();
         for child in node.named_children(&mut cursor) {
-            if child.kind() == "identifier" {
+            if is_name(child) {
                 out.insert(self.text(child).to_owned());
             }
         }
@@ -987,6 +993,12 @@ mod tests {
             call_targets(src),
             ["Validate", "New", "Charge", "Refund", "billing.Validate"]
         );
+    }
+
+    #[test]
+    fn select_receive_and_local_type_shadow_imports() {
+        let src = "package app\nimport \"example.com/x/billing\"\nfunc A(ch chan Svc) { select { case billing := <-ch: billing.Validate() } }\nfunc B() { type billing struct{}; billing.Charge() }";
+        assert_eq!(call_targets(src), ["Validate", "Charge"]);
     }
 
     #[test]

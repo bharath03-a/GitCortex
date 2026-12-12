@@ -759,14 +759,58 @@ fn load_reference_facts(
         .map_err(|e| GitCortexError::Store(format!("load reference facts: {e}")))?;
     let mut facts = Vec::new();
     for row in rows.by_ref() {
-        facts.push(RawReference {
-            id: str_val(&row[0])?,
-            src_id: str_val(&row[1])?,
-            src_file: str_val(&row[2])?,
-            target_name: str_val(&row[3])?,
-            kind: edge_kind_from_str(&str_val(&row[4])?),
-            line: i64_val(&row[5])?,
-        });
+        facts.push(reference_from_row(&row)?);
+    }
+    with_call_siblings(conn, rt, facts)
+}
+
+fn reference_from_row(row: &[kuzu::Value]) -> Result<RawReference> {
+    Ok(RawReference {
+        id: str_val(&row[0])?,
+        src_id: str_val(&row[1])?,
+        src_file: str_val(&row[2])?,
+        target_name: str_val(&row[3])?,
+        kind: edge_kind_from_str(&str_val(&row[4])?),
+        line: i64_val(&row[5])?,
+    })
+}
+
+/// Adds stored call facts from the same callers that share a leaf name with
+/// a loaded call fact (`Validate` / `auth.Validate`): clearing one deletes
+/// edges the other owns, so both must re-resolve together.
+fn with_call_siblings(
+    conn: &Connection,
+    rt: &str,
+    mut facts: Vec<RawReference>,
+) -> Result<Vec<RawReference>> {
+    let leaves: HashSet<(String, String)> = facts
+        .iter()
+        .filter(|fact| fact.kind == EdgeKind::Calls)
+        .map(|fact| (fact.src_id.clone(), fact.target().1.to_owned()))
+        .collect();
+    let sources: Vec<String> = leaves
+        .iter()
+        .map(|(src, _)| format!("'{}'", esc(src)))
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let mut seen: HashSet<String> = facts.iter().map(|fact| fact.id.clone()).collect();
+    let calls = esc(&EdgeKind::Calls.to_string());
+    for chunk in sources.chunks(DEFERRED_CHUNK) {
+        let list = chunk.join(",");
+        let mut rows = conn
+            .query(&format!(
+                "MATCH (ref:{rt}) WHERE ref.src_id IN [{list}] AND ref.kind = '{calls}' \
+                 RETURN ref.id, ref.src_id, ref.src_file, ref.target_name, ref.kind, ref.line"
+            ))
+            .map_err(|e| GitCortexError::Store(format!("load sibling reference facts: {e}")))?;
+        for row in rows.by_ref() {
+            let fact = reference_from_row(&row)?;
+            let sibling = leaves.contains(&(fact.src_id.clone(), fact.target().1.to_owned()));
+            if sibling && seen.insert(fact.id.clone()) {
+                facts.push(fact);
+            }
+        }
     }
     Ok(facts)
 }
