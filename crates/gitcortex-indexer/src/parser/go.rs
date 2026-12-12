@@ -810,7 +810,7 @@ impl<'src> FileVisitor<'src> {
     /// `:=`, `var`, `const`, `type`, `range`, select receive, type-switch
     /// alias), at any depth. Function-wide on purpose: a block-scoped shadow
     /// also suppresses qualification elsewhere in the function, which leaves
-    /// that call ambiguous rather than mis-linked.
+    /// that call ambiguous rather than linked to the wrong package.
     fn declared_names(&self, node: TsNode<'_>) -> HashSet<String> {
         let mut names = HashSet::new();
         let mut stack = vec![node];
