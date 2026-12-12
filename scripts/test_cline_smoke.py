@@ -556,6 +556,7 @@ class EndToEndFakeHostTests(unittest.TestCase):
             self.assertEqual(result["protocol_mode"], "native_use_mcp_tool")
             self.assertEqual(result["discovered_tools"], ["gcx", "search_code"])
             self.assertIsNone(result["concurrent_full_client_verified"])
+            self.assertEqual(result["wire_methods"], ["initialize", "tools/list", "tools/call"])
 
     def test_smoke_rejects_cli_fallback_via_canary(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -607,6 +608,127 @@ class EndToEndFakeHostTests(unittest.TestCase):
                     cline_bin="definitely-nonexistent-cline-binary-xyz",
                     with_full_client=False,
                 )
+
+
+class Cline3CompatTests(unittest.TestCase):
+    def _start_server(self, surface: str = "compact") -> cline_smoke.ClineLoopbackServer:
+        server = cline_smoke.ClineLoopbackServer(surface=surface)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        return server
+
+    def test_options_after_positional_binary_are_parsed(self) -> None:
+        args = cline_smoke._parse_args(
+            ["/x/gcx", "--cline-bin", "/x/cline", "--save-evidence", "/x/ev.json", "--timeout", "45"]
+        )
+        self.assertEqual(args.binary, Path("/x/gcx"))
+        self.assertEqual(args.cline_bin, "/x/cline")
+        self.assertEqual(args.save_evidence, Path("/x/ev.json"))
+        self.assertEqual(args.timeout, 45)
+
+    def test_options_before_positional_binary_are_parsed(self) -> None:
+        args = cline_smoke._parse_args(["--cline-bin", "/x/cline", "/x/gcx"])
+        self.assertEqual(args.binary, Path("/x/gcx"))
+        self.assertEqual(args.cline_bin, "/x/cline")
+
+    def _native_turns(self, server, tools):
+        _, body = _post_json(
+            server.server_port,
+            {
+                "model": cline_smoke.FIXTURE_MODEL,
+                "stream": False,
+                "tools": tools,
+                "messages": [
+                    {"role": "system", "content": "Connected MCP: gitcortex -> gcx"},
+                    {"role": "user", "content": cline_smoke.DEFAULT_PROMPT},
+                ],
+            },
+        )
+        call = json.loads(body)["choices"][0]["message"]["tool_calls"][0]
+        messages = [
+            {"role": "system", "content": "Connected MCP: gitcortex -> gcx"},
+            {"role": "user", "content": cline_smoke.DEFAULT_PROMPT},
+            {"role": "assistant", "tool_calls": [call]},
+            {"role": "tool", "tool_call_id": call["id"], "content": json.dumps({"symbol": cline_smoke.SENTINEL})},
+        ]
+        return messages
+
+    def test_submit_and_exit_accepted_as_completion_tool(self) -> None:
+        server = self._start_server("compact")
+        tools = [
+            {"type": "function", "function": {"name": "use_mcp_tool", "parameters": {"type": "object"}}},
+            {
+                "type": "function",
+                "function": {
+                    "name": "submit_and_exit",
+                    "parameters": {"type": "object", "properties": {"result": {"type": "string"}}},
+                },
+            },
+        ]
+        messages = self._native_turns(server, tools)
+        _, body2 = _post_json(
+            server.server_port,
+            {"model": cline_smoke.FIXTURE_MODEL, "stream": False, "tools": tools, "messages": messages},
+        )
+        choice = json.loads(body2)["choices"][0]
+        comp = choice["message"]["tool_calls"][0]
+        self.assertEqual(comp["function"]["name"], "submit_and_exit")
+        self.assertIn(cline_smoke.SENTINEL, json.loads(comp["function"]["arguments"])["result"])
+        self.assertTrue(server.verified.is_set())
+
+    def test_turn_limit_emits_completion_tool_call_not_plain_text(self) -> None:
+        server = self._start_server("compact")
+        tools = [
+            {"type": "function", "function": {"name": "use_mcp_tool", "parameters": {"type": "object"}}},
+            {"type": "function", "function": {"name": "submit_and_exit", "parameters": {"type": "object"}}},
+        ]
+        messages = self._native_turns(server, tools)
+        server.turns = cline_smoke.MAX_LOOPBACK_TURNS
+        _, body = _post_json(
+            server.server_port,
+            {"model": cline_smoke.FIXTURE_MODEL, "stream": False, "tools": tools, "messages": messages},
+        )
+        choice = json.loads(body)["choices"][0]
+        self.assertEqual(choice["finish_reason"], "tool_calls")
+        call = choice["message"]["tool_calls"][0]
+        self.assertEqual(call["function"]["name"], "submit_and_exit")
+        self.assertIn(call["id"], server.expected_call_ids)
+
+    def test_turn_limit_without_completion_tool_stops_with_text(self) -> None:
+        server = self._start_server("compact")
+        server.turns = cline_smoke.MAX_LOOPBACK_TURNS
+        _, body = _post_json(
+            server.server_port,
+            {
+                "model": cline_smoke.FIXTURE_MODEL,
+                "stream": False,
+                "messages": [{"role": "user", "content": cline_smoke.DEFAULT_PROMPT}],
+            },
+        )
+        self.assertEqual(json.loads(body)["choices"][0]["finish_reason"], "stop")
+
+    def test_run_command_passes_bounded_timeout(self) -> None:
+        cmd = cline_smoke.build_cline_run_command(
+            "cline",
+            Path("/tmp/c"),
+            Path("/tmp/r"),
+            "prompt",
+            "--config -y --json -c, --cwd <path> -t, --timeout <seconds>",
+            timeout_s=120,
+        )
+        idx = cmd.index("-t")
+        value = int(cmd[idx + 1])
+        self.assertGreater(value, 0)
+        self.assertLess(value, 120)
+        self.assertEqual(cmd[-1], "prompt")
+
+    def test_run_command_omits_timeout_when_unsupported(self) -> None:
+        cmd = cline_smoke.build_cline_run_command(
+            "cline", Path("/tmp/c"), Path("/tmp/r"), "prompt", "--config -y", timeout_s=120
+        )
+        self.assertNotIn("-t", cmd)
 
 
 class OptInLiveClineSmokeTest(unittest.TestCase):

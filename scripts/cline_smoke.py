@@ -41,6 +41,12 @@ DEFAULT_PROMPT = (
     "GitCortex MCP tool only. Do not run shell commands or read files directly."
 )
 
+# Cline 2.x offers attempt_completion; Cline 3.x renamed it submit_and_exit.
+COMPLETION_TOOL_NAMES = ("attempt_completion", "submit_and_exit")
+MAX_LOOPBACK_TURNS = 5
+# Cline's own -t fires before the subprocess timeout so it exits cleanly.
+CLINE_TIMEOUT_MARGIN_S = 15
+
 FORBIDDEN_TOOL_NAMES = frozenset({
     "execute_command",
     "read_file",
@@ -132,6 +138,10 @@ def _use_mcp_arguments_is_object(tool_spec: dict[str, Any]) -> bool:
     if not isinstance(arg_spec, dict):
         return False
     return arg_spec.get("type") == "object"
+
+
+def _completion_tool_name(tool_map: dict[str, dict[str, Any]]) -> str | None:
+    return next((name for name in COMPLETION_TOOL_NAMES if name in tool_map), None)
 
 
 def _find_forbidden_fallback(
@@ -272,6 +282,34 @@ class ClineLoopbackHandler(BaseHTTPRequestHandler):
             },
         )
 
+    def _send_completion_call(self, stream: bool, tool_name: str, summary: str) -> None:
+        self.server.expected_call_ids.add(self.server.completion_call_id)
+        self._send_chat_response(
+            stream,
+            tool_calls=[{
+                "index": 0,
+                "id": self.server.completion_call_id,
+                "type": "function",
+                "function": {
+                    "name": tool_name,
+                    "arguments": json.dumps({"result": summary}),
+                },
+            }],
+            finish_reason="tool_calls",
+        )
+
+    def _send_turn_limit_response(self, stream: bool, tool_map: dict[str, dict[str, Any]]) -> None:
+        # Plain text never ends a Cline 3.x task; only a completion tool call does.
+        summary = "Stopped after turn limit."
+        if self.server.verified.is_set():
+            summary = f"Verified {SENTINEL} via GitCortex MCP."
+        completion_tool = _completion_tool_name(tool_map)
+        if completion_tool is not None:
+            self.server.completion_sent = True
+            self._send_completion_call(stream, completion_tool, summary)
+            return
+        self._send_chat_response(stream, content=summary, finish_reason="stop")
+
     def do_GET(self) -> None:
         if self.path.rstrip("/") in ("/v1/models", "/models"):
             self._send_json(
@@ -329,8 +367,8 @@ class ClineLoopbackHandler(BaseHTTPRequestHandler):
                 )
                 return
 
-            if turn > 5:
-                self._send_chat_response(stream, content="Stopped after turn limit.", finish_reason="stop")
+            if turn > MAX_LOOPBACK_TURNS:
+                self._send_turn_limit_response(stream, tool_map)
                 return
 
             # Before MCP tool has been requested, sentinel must never already be present.
@@ -436,21 +474,9 @@ class ClineLoopbackHandler(BaseHTTPRequestHandler):
                     self._send_chat_response(stream, content=summary, finish_reason="stop")
                     return
                 self.server.completion_sent = True
-                if "attempt_completion" in tool_map:
-                    self.server.expected_call_ids.add(self.server.completion_call_id)
-                    self._send_chat_response(
-                        stream,
-                        tool_calls=[{
-                            "index": 0,
-                            "id": self.server.completion_call_id,
-                            "type": "function",
-                            "function": {
-                                "name": "attempt_completion",
-                                "arguments": json.dumps({"result": summary}),
-                            },
-                        }],
-                        finish_reason="tool_calls",
-                    )
+                completion_tool = _completion_tool_name(tool_map)
+                if completion_tool is not None:
+                    self._send_completion_call(stream, completion_tool, summary)
                     return
                 if self.server.protocol_mode == "xml":
                     xml_done = f"<attempt_completion>\n<result>{summary}</result>\n</attempt_completion>"
@@ -775,6 +801,7 @@ def build_cline_run_command(
     repo: Path,
     prompt: str,
     root_help: str,
+    timeout_s: int | None = None,
 ) -> list[str]:
     """Build headless isolated `cline` execution command adapted to CLI help."""
     cmd = [cline_bin]
@@ -788,6 +815,8 @@ def build_cline_run_command(
         cmd.append("--json")
     if "--cwd" in root_help or re.search(r"(^|\s)-c(\s|,|$)", root_help):
         cmd.extend(["-c", str(repo)])
+    if timeout_s is not None and "--timeout" in root_help:
+        cmd.extend(["-t", str(max(1, timeout_s - CLINE_TIMEOUT_MARGIN_S))])
     cmd.append(prompt)
     return cmd
 
@@ -844,6 +873,7 @@ def verify_mcp_trace(trace_path: Path, surface: str) -> dict[str, Any]:
     return {
         "discovered_tools": discovered_tools,
         "called_tools": called_summary,
+        "wire_methods": ["initialize", "tools/list", "tools/call"],
         "wire_events": len(events),
     }
 
@@ -1067,7 +1097,7 @@ def smoke(
 
             root_help = _probe_help([resolved_cline, "--help"], cline_env, repo)
             run_cmd = build_cline_run_command(
-                resolved_cline, cline_dir, repo, DEFAULT_PROMPT, root_help
+                resolved_cline, cline_dir, repo, DEFAULT_PROMPT, root_help, timeout_s=timeout_s
             )
             started = time.monotonic()
             proc = subprocess.run(
@@ -1131,6 +1161,7 @@ def smoke(
         "cli_fallback_attempts": 0,
         "discovered_tools": wire["discovered_tools"],
         "called_tools": wire["called_tools"],
+        "wire_methods": wire["wire_methods"],
         "concurrent_full_client_verified": full_verified if with_full_client else None,
         "concurrent_full_tools_count": len(full_tools) if with_full_client else None,
         "elapsed_s": elapsed_s,
@@ -1159,8 +1190,6 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         type=Path,
         help="Write redacted JSON evidence summary (no secrets or source bodies) to PATH",
     )
-    parser.add_argument("--mcp-tap", type=Path, help=argparse.SUPPRESS)
-    parser.add_argument("tap_cmd", nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
     return parser.parse_args(argv)
 
 
