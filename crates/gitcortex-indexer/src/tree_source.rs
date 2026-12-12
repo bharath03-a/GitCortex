@@ -1,4 +1,4 @@
-use crate::{differ::FileChange, IncrementalIndexer};
+use crate::{differ::FileChange, parse_cache::ParseCache, IncrementalIndexer};
 use git2::{FileMode, Repository};
 use gitcortex_core::error::{GitCortexError, Result};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
@@ -53,6 +53,10 @@ fn tree_ignore(repo: &Repository, tree: &git2::Tree<'_>, root: &Path) -> Result<
 /// Bytes of a repository-relative source; `None` means intentionally skipped.
 pub(crate) trait SourceProvider: Sync {
     fn read(&self, path: &Path) -> Result<Option<Vec<u8>>>;
+    /// Only immutable committed blobs may be served from the parse cache.
+    fn parse_cache(&self) -> Option<&ParseCache> {
+        None
+    }
 }
 pub(crate) struct DiskSource<'a>(pub &'a IncrementalIndexer);
 impl SourceProvider for DiskSource<'_> {
@@ -82,10 +86,12 @@ pub(crate) struct TreeSource {
     tree: git2::Oid,
     pub sha: String,
     ignore: Gitignore,
+    cache: Option<ParseCache>,
 }
 impl TreeSource {
-    pub fn new(root: &Path, rev: &str) -> Result<Self> {
+    pub fn new(root: &Path, rev: &str, cache_root: Option<&Path>) -> Result<Self> {
         let repo = Repository::open(root).map_err(git)?;
+        let cache = cache_root.and_then(|dir| ParseCache::open(dir, &repo));
         let (tree, sha, ignore) = {
             let commit = repo
                 .revparse_single(rev)
@@ -100,6 +106,7 @@ impl TreeSource {
             tree,
             sha,
             ignore,
+            cache,
         })
     }
     fn repo(&self) -> Result<MutexGuard<'_, Repository>> {
@@ -181,6 +188,9 @@ impl SourceProvider for TreeSource {
         }
         let blob = repo.find_blob(entry.id()).map_err(git)?;
         Ok(Some(blob.content().to_vec()))
+    }
+    fn parse_cache(&self) -> Option<&ParseCache> {
+        self.cache.as_ref()
     }
 }
 #[cfg(test)]

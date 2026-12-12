@@ -155,3 +155,28 @@ for change in changes {
 MIT — free for commercial and open-source use.
 
 [GitHub](https://github.com/bharath03-a/GitCortex) · [Issues](https://github.com/bharath03-a/GitCortex/issues)
+
+### Experimental committed-tree cache
+
+On the experimental reuse branch only, set `GCX_PARSE_CACHE_DIR` to an absolute
+path in a trusted, private local directory. Leave it unset to disable. The cache
+contains extracted source data in plaintext. Keep it outside Git and outside
+store maintenance roots. Do not share it between users. It is disposable and
+separate from graph databases.
+
+Only committed tree reads opt in. The common Git directory, relative file path,
+blob content, package version and extraction version determine the key. The
+path matters because symbol facts and IDs depend on it. Parser and grammar
+changes require an extraction version bump. Resolution still runs for each
+snapshot. Dirty files use the original parser.
+
+Across one configured root, 4096 direct-mapped slots hold up to 64 KiB of payload
+each, plus headers and filesystem overhead. A crash can leave one temporary
+file per slot, at most doubling the payload bound and preventing new writes
+in those slots. A checksum mismatch or collision causes a miss. This experiment
+does not reclaim graph storage or promise good hit rates on large trees.
+
+Compare an uncached run with a cold and warm run of
+`cargo run -p gitcortex-indexer --example replay_tree -- <repo>` at the same commit.
+Report extra allocated bytes alongside wall time. Record compiler profile and
+worker count. Node counts alone cannot prove graph equality.

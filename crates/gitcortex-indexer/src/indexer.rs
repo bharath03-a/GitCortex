@@ -92,7 +92,17 @@ impl IncrementalIndexer {
 
     /// Index a commit's blobs without reading the checkout or HEAD.
     pub fn run_tree(&self, rev: &str, from_sha: Option<&str>) -> Result<(GraphDiff, String)> {
-        let source = TreeSource::new(&self.repo_root, rev)?;
+        let cache_root = std::env::var_os(crate::parse_cache::ENV_VAR).map(PathBuf::from);
+        self.run_tree_cached(rev, from_sha, cache_root.as_deref())
+    }
+
+    pub(crate) fn run_tree_cached(
+        &self,
+        rev: &str,
+        from_sha: Option<&str>,
+        cache_root: Option<&Path>,
+    ) -> Result<(GraphDiff, String)> {
+        let source = TreeSource::new(&self.repo_root, rev, cache_root)?;
         let changes = source.changes(from_sha, &self.supported_extensions())?;
         self.run_source(changes, source.sha.clone(), from_sha, &source)
     }
@@ -552,8 +562,18 @@ impl IncrementalIndexer {
             None => return Ok(empty()),
         };
 
-        let mut parsed = parser.parse(repo_relative_path, source)?;
-        stabilize_parse_result(&mut parsed);
+        let cache = provider.parse_cache();
+        let parsed = match cache.and_then(|c| c.get(repo_relative_path, &bytes)) {
+            Some(hit) => hit,
+            None => {
+                let mut parsed = parser.parse(repo_relative_path, source)?;
+                stabilize_parse_result(&mut parsed);
+                if let Some(cache) = cache {
+                    cache.put(repo_relative_path, &bytes, &parsed);
+                }
+                parsed
+            }
+        };
         let ParseResult {
             nodes,
             edges,
