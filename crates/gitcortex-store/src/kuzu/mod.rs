@@ -6,7 +6,10 @@ use std::{
 use gitcortex_core::{
     error::{GitCortexError, Result},
     graph::{Edge, GraphDiff, Node, NodeId},
-    resolution::{database_candidate_count_is_resolvable, target_kind_labels},
+    resolution::{
+        database_candidate_count_is_resolvable, file_in_package_dir, package_call_target,
+        split_call_target, target_kind_labels,
+    },
     schema::{EdgeConfidence, EdgeKind, NodeKind, SCHEMA_VERSION},
     store::{
         AttributeFilter, CallSite, CallersDeep, GraphStats, GraphStore, SubGraph, SymbolContext,
@@ -372,6 +375,23 @@ fn resolvable_target_ids(
     edge_kind: &EdgeKind,
     scope_clause: &str,
 ) -> Result<HashMap<String, Vec<String>>> {
+    let mut by_name: HashMap<String, Vec<String>> =
+        target_candidates(conn, nt, names, edge_kind, scope_clause)?
+            .into_iter()
+            .map(|(name, found)| (name, found.into_iter().map(|(id, _)| id).collect()))
+            .collect();
+    by_name.retain(|_, ids| database_candidate_count_is_resolvable(ids.len() as i64));
+    Ok(by_name)
+}
+
+/// Every `(id, file)` definition named in `names`, before fan-out limits.
+fn target_candidates(
+    conn: &Connection,
+    nt: &str,
+    names: &HashSet<String>,
+    edge_kind: &EdgeKind,
+    scope_clause: &str,
+) -> Result<HashMap<String, Vec<(String, String)>>> {
     if names.is_empty() {
         return Ok(HashMap::new());
     }
@@ -386,7 +406,7 @@ fn resolvable_target_ids(
         })
         .unwrap_or_default();
     let all_names: Vec<&String> = names.iter().collect();
-    let mut by_name: HashMap<String, Vec<String>> = HashMap::new();
+    let mut by_name: HashMap<String, Vec<(String, String)>> = HashMap::new();
     for chunk in all_names.chunks(DEFERRED_CHUNK) {
         let name_list = chunk
             .iter()
@@ -397,17 +417,16 @@ fn resolvable_target_ids(
             .query(&format!(
                 "MATCH (tgt:{nt}) \
                  WHERE tgt.name IN [{name_list}]{kind_and}{scope_clause} \
-                 RETURN tgt.name, tgt.id"
+                 RETURN tgt.name, tgt.id, tgt.file"
             ))
             .map_err(|e| GitCortexError::Store(format!("resolve deferred candidates: {e}")))?;
         for row in rows.by_ref() {
             by_name
                 .entry(str_val(&row[0])?)
                 .or_default()
-                .push(str_val(&row[1])?);
+                .push((str_val(&row[1])?, str_val(&row[2])?));
         }
     }
-    by_name.retain(|_, ids| database_candidate_count_is_resolvable(ids.len() as i64));
     Ok(by_name)
 }
 
@@ -544,20 +563,42 @@ fn resolve_calls_batch(
             .push((src_str, tgt_name.clone(), *line));
     }
     for (scope_clause, group) in &by_scope {
-        let names: HashSet<String> = group.iter().map(|(_, name, _)| name.clone()).collect();
-        let targets = resolvable_target_ids(conn, nt, &names, &EdgeKind::Calls, scope_clause)?;
-        if targets.is_empty() {
+        let targets_of = |src: &str, tgt_name: &str| -> (Option<String>, String) {
+            let file = caller_file.get(src).map(String::as_str).unwrap_or_default();
+            let (package, name) = split_call_target(file, tgt_name);
+            (package.map(str::to_owned), name.to_owned())
+        };
+        let names: HashSet<String> = group
+            .iter()
+            .map(|(src, name, _)| targets_of(src, name).1)
+            .collect();
+        let candidates = target_candidates(conn, nt, &names, &EdgeKind::Calls, scope_clause)?;
+        if candidates.is_empty() {
             continue;
         }
         let mut rows = Vec::new();
         for (src, tgt_name, line) in group {
-            let Some(tgt_ids) = targets.get(tgt_name) else {
+            let (package, name) = targets_of(src, tgt_name);
+            let Some(found) = candidates.get(&name) else {
                 continue;
             };
-            let verified = caller_file
-                .get(src.as_str())
-                .and_then(|file| imported_by_file.get(file))
-                .is_some_and(|names| names.contains(tgt_name));
+            let tgt_ids: Vec<&String> = found
+                .iter()
+                .filter(|(_, file)| {
+                    package
+                        .as_deref()
+                        .map_or(true, |dir| file_in_package_dir(file, dir))
+                })
+                .map(|(id, _)| id)
+                .collect();
+            if tgt_ids.is_empty() || !database_candidate_count_is_resolvable(tgt_ids.len() as i64) {
+                continue;
+            }
+            let verified = (package.is_some() && tgt_ids.len() == 1)
+                || caller_file
+                    .get(src.as_str())
+                    .and_then(|file| imported_by_file.get(file))
+                    .is_some_and(|names| names.contains(&name));
             let conf = if verified { "resolved" } else { "inferred" };
             for tgt_id in tgt_ids {
                 rows.push(format!(
@@ -588,6 +629,22 @@ pub(super) struct RawReference {
     pub(super) target_name: String,
     pub(super) kind: EdgeKind,
     pub(super) line: i64,
+}
+
+impl RawReference {
+    /// `(package dir, name)` this reference resolves against.
+    pub(super) fn target(&self) -> (Option<&str>, &str) {
+        if self.kind == EdgeKind::Calls {
+            split_call_target(&self.src_file, &self.target_name)
+        } else {
+            (None, &self.target_name)
+        }
+    }
+}
+
+/// Stored reference target names that may resolve to the definition `name` in `file`.
+fn reference_names(file: &str, name: &str) -> impl Iterator<Item = String> {
+    std::iter::once(name.to_owned()).chain(package_call_target(file, name))
 }
 
 fn raw_reference_id(
@@ -762,11 +819,12 @@ fn reconcile_reference_facts(
         .iter()
         .filter_map(|fact| {
             let kind = fact.kind.to_string();
-            if clear_seen.insert((fact.src_id.clone(), fact.target_name.clone(), kind.clone())) {
+            let name = fact.target().1;
+            if clear_seen.insert((fact.src_id.clone(), name.to_owned(), kind.clone())) {
                 Some(format!(
                     "{{s:'{}',t:'{}',k:'{}'}}",
                     esc(&fact.src_id),
-                    esc(&fact.target_name),
+                    esc(name),
                     esc(&kind),
                 ))
             } else {
@@ -1226,7 +1284,7 @@ impl GraphStore for KuzuGraphStore {
                 let affected_names = diff
                     .added_nodes
                     .iter()
-                    .map(|node| node.name.clone())
+                    .flat_map(|node| reference_names(&node.file.to_string_lossy(), &node.name))
                     .chain(
                         new_reference_facts
                             .iter()
@@ -1340,7 +1398,7 @@ impl GraphStore for KuzuGraphStore {
 
         let mut changed_def_names: HashSet<String> = before_defs
             .symmetric_difference(&after_defs)
-            .map(|(_, name, _, _)| name.clone())
+            .flat_map(|(_, name, _, file)| reference_names(file, name))
             .collect();
         // If any replaced file has duplicate (file, qualified_name, kind) nodes,
         // `restore_incoming_edges` skips them; include their names so reconciliation
@@ -1355,7 +1413,7 @@ impl GraphStore for KuzuGraphStore {
                 node.kind.to_string(),
             );
             if added_qname_counts.get(&key).copied().unwrap_or(0) > 1 {
-                changed_def_names.insert(node.name.clone());
+                changed_def_names.extend(reference_names(&key.0, &node.name));
             }
         }
 

@@ -823,9 +823,13 @@ impl GitCortexServer {
     }
 
     fn blast_radius_inner(&self, p: BlastRadiusParams) -> CallToolResult {
-        let resolve = |rev: &str| super::tree_jobs::resolve_commit(&self.repo_root, rev);
+        let resolve = |rev: &str| super::revision::resolve_exact_revision(&self.repo_root, rev);
         let (base, head) = match (resolve(&p.base), resolve(&p.head)) {
             (Ok(base), Ok(head)) => (base, head),
+            (Err(err @ super::revision::RevisionError::Ambiguous(_)), _)
+            | (_, Err(err @ super::revision::RevisionError::Ambiguous(_))) => {
+                return CallToolResult::error(vec![Content::text(format!("{err}."))])
+            }
             _ => {
                 return CallToolResult::error(vec![Content::text(
                     "Invalid Git base or head revision.",

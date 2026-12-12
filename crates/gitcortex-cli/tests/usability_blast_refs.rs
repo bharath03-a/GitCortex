@@ -65,3 +65,84 @@ fn invalid_blast_ref_exits_2_without_opening_store() {
     assert!(message(&o).contains("invalid"), "{}", message(&o));
     assert_eq!(std::fs::read_dir(f.data.path()).unwrap().count(), 0);
 }
+
+fn commit(f: &Fixture, file: &str, contents: &str) -> String {
+    std::fs::write(f.repo.path().join(file), contents).unwrap();
+    f.git(&["add", "."]);
+    f.git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=t@t",
+        "commit",
+        "-m",
+        file,
+    ]);
+    f.git(&["rev-parse", "HEAD"])
+}
+
+#[test]
+fn ref_colliding_with_short_sha_is_rejected_as_ambiguous() {
+    let f = Fixture::new();
+    f.git(&["config", "core.hooksPath", "/dev/null"]);
+    let base = f.git(&["rev-parse", "HEAD"]);
+    let head = commit(&f, "other.rs", "pub fn other() {}\n");
+    f.git(&["branch", &base[..7], &head]);
+    let o = f.run(&[
+        "blast-radius",
+        "--base",
+        &base[..7],
+        "--head",
+        &head,
+        "--format",
+        "json",
+    ]);
+    assert_eq!(o.status.code(), Some(2), "{}", message(&o));
+    assert!(message(&o).contains("ambiguous"), "{}", message(&o));
+    assert!(!message(&o).contains("NONE"), "{}", message(&o));
+    assert_eq!(std::fs::read_dir(f.data.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn json_echoes_resolved_full_ids_and_labels_potential_callers() {
+    let f = Fixture::new();
+    let base = commit(&f, "caller.rs", "pub fn caller() { greet(); }\n");
+    f.init();
+    f.git(&["config", "core.hooksPath", "/dev/null"]);
+    let same = f.run(&[
+        "blast-radius",
+        "--base",
+        "main",
+        "--head",
+        "HEAD",
+        "--format",
+        "json",
+    ]);
+    assert!(same.status.success(), "{}", message(&same));
+    let same: serde_json::Value = serde_json::from_slice(&same.stdout).unwrap();
+    assert_eq!(same["base"], base.as_str());
+    assert_eq!(same["head"], base.as_str());
+
+    f.git(&["switch", "-c", "feat"]);
+    let head = commit(&f, "sample.rs", "pub fn greet() { let _ = 1; }\n");
+    f.git(&["switch", "main"]);
+    let o = f.run(&["index", "--branch", "feat"]);
+    assert!(o.status.success(), "{}", message(&o));
+    let o = f.run(&[
+        "blast-radius",
+        "--base",
+        "main",
+        "--head",
+        "feat",
+        "--format",
+        "json",
+    ]);
+    assert!(o.status.success(), "{}", message(&o));
+    let report: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(report["base"], base.as_str());
+    assert_eq!(report["head"], head.as_str());
+    let callers = report["affected_callers"].as_array().unwrap();
+    let caller = callers.iter().find(|c| c["name"] == "caller").unwrap();
+    assert_eq!(caller["confidence"], "inferred", "{report}");
+    assert_eq!(caller["potential"], true, "{report}");
+}

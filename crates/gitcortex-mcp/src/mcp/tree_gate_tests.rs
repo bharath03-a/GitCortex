@@ -498,15 +498,31 @@ fn blast_radius_is_discoverable_and_requires_exact_snapshots() {
             .unwrap()
             .iter()
             .any(|n| n["name"] == "target"));
-        assert!(ready["affected_callers"]
+        let caller = ready["affected_callers"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|n| n["name"] == "caller"));
+            .find(|n| n["name"] == "caller")
+            .cloned()
+            .expect("caller");
+        assert_eq!(caller["confidence"], "extracted", "{caller}");
+        assert_eq!(caller["potential"], false, "{caller}");
         let empty = live
             .call("blast_radius", json!({"base": head, "head": head}))
             .await;
         assert_eq!(empty["risk"], "NONE");
+
+        git(live.repo.path(), &["branch", &base[..7], &head]);
+        let ambiguous = live
+            .client
+            .call_tool(live.request("blast_radius", json!({"base": &base[..7], "head": head})))
+            .await
+            .expect("call");
+        assert_eq!(ambiguous.is_error, Some(true), "{ambiguous:?}");
+        assert!(
+            format!("{ambiguous:?}").contains("ambiguous"),
+            "{ambiguous:?}"
+        );
         live.stop().await;
     });
 }

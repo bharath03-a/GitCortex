@@ -2,7 +2,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use gitcortex_core::{graph::Node, store::GraphStore};
-use gitcortex_mcp::mcp::impact::{analyze, report_json, Impact};
+use gitcortex_mcp::mcp::impact::{analyze, report_json, AffectedCaller, Impact};
+use gitcortex_mcp::mcp::revision::{resolve_exact_revision, RevisionError};
 use gitcortex_store::kuzu::KuzuGraphStore;
 use serde_json::json;
 
@@ -18,20 +19,27 @@ pub enum BlastFormat {
 
 pub fn run(base: String, head: String, depth: u8, format: BlastFormat) -> Result<()> {
     let repo_root = repo_root()?;
-    for reference in [&base, &head] {
-        verify_ref(&repo_root, reference)?;
-    }
+    let base_oid = resolve_ref(&repo_root, &base)?;
+    let head_oid = resolve_ref(&repo_root, &head)?;
 
     let store = KuzuGraphStore::open(&repo_root).context("failed to open graph store")?;
     let base_key = resolve_graph_key(&repo_root, &store, &base)?;
     let head_key = resolve_graph_key(&repo_root, &store, &head)?;
 
-    for branch in [&base_key, &head_key] {
+    for (branch, oid) in [(&base_key, &base_oid), (&head_key, &head_oid)] {
         let index = gitcortex_mcp::mcp::readiness::inspect(&repo_root, &store, branch);
         if index.state != "ready" {
             return Err(anyhow::Error::new(CliExit::NotReady).context(format!(
                 "index {} on branch '{}': {}",
                 index.state, index.branch, index.next_action
+            )));
+        }
+        // A graph key that names another commit must never yield an all-clear.
+        if index.indexed_revision.as_deref() != Some(oid.as_str()) {
+            return Err(anyhow::Error::new(CliExit::NotReady).context(format!(
+                "index on branch '{}' is at {} but the requested revision is {oid}; index the requested commit and retry",
+                index.branch,
+                index.indexed_revision.as_deref().unwrap_or("nothing"),
             )));
         }
     }
@@ -50,7 +58,7 @@ pub fn run(base: String, head: String, depth: u8, format: BlastFormat) -> Result
             }
             BlastFormat::Json => {
                 let out = json!({
-                    "base": base, "head": head,
+                    "base": base_oid, "head": head_oid,
                     "risk": "NONE", "changed_count": 0, "affected_count": 0,
                     "changed_nodes": [], "affected_callers": []
                 });
@@ -70,8 +78,8 @@ pub fn run(base: String, head: String, depth: u8, format: BlastFormat) -> Result
             serde_json::to_string_pretty(&report_json(
                 &changed_nodes,
                 &affected,
-                &base,
-                &head,
+                &base_oid,
+                &head_oid,
                 risk
             ))?
         ),
@@ -80,7 +88,7 @@ pub fn run(base: String, head: String, depth: u8, format: BlastFormat) -> Result
     Ok(())
 }
 
-fn print_text(changed: &[Node], affected: &[(Node, u8, &str)], base: &str, head: &str, risk: &str) {
+fn print_text(changed: &[Node], affected: &[AffectedCaller], base: &str, head: &str, risk: &str) {
     let sep = "─".repeat(52);
     println!("Blast Radius Report");
     println!("{sep}");
@@ -107,14 +115,17 @@ fn print_text(changed: &[Node], affected: &[(Node, u8, &str)], base: &str, head:
 
     if !affected.is_empty() {
         println!("\nAffected callers:");
-        for (n, hop, item_risk) in affected {
+        for caller in affected {
+            let n = &caller.node;
             println!(
-                "  [hop {}] [{item_risk:8}]  {:10}  {:<30}  {}:{}",
-                hop,
+                "  [hop {}] [{:8}]  {:10}  {:<30}  {}:{}{}",
+                caller.hop,
+                caller.risk,
                 n.kind,
                 n.name,
                 n.file.display(),
-                n.span.start_line
+                n.span.start_line,
+                potential_label(caller)
             );
         }
     }
@@ -122,7 +133,7 @@ fn print_text(changed: &[Node], affected: &[(Node, u8, &str)], base: &str, head:
 
 fn print_github_comment(
     changed: &[Node],
-    affected: &[(Node, u8, &str)],
+    affected: &[AffectedCaller],
     base: &str,
     head: &str,
     risk: &str,
@@ -163,15 +174,17 @@ fn print_github_comment(
         println!("### Affected callers");
         println!("| Hop | Item risk | Kind | Name | File |");
         println!("|-----|-----------|------|------|------|");
-        for (n, hop, item_risk) in affected {
+        for caller in affected {
+            let n = &caller.node;
             println!(
-                "| {} | {} | `{}` | `{}` | `{}:{}` |",
-                hop,
-                item_risk,
+                "| {} | {} | `{}` | `{}` | `{}:{}`{} |",
+                caller.hop,
+                caller.risk,
                 n.kind,
                 n.name,
                 n.file.display(),
-                n.span.start_line
+                n.span.start_line,
+                potential_label(caller)
             );
         }
         println!();
@@ -179,6 +192,14 @@ fn print_github_comment(
 
     println!("---");
     println!("_Generated by [GitCortex](https://github.com/bharath03-a/GitCortex)_");
+}
+
+fn potential_label(caller: &AffectedCaller) -> &'static str {
+    if caller.is_potential() {
+        " (potential: name match only)"
+    } else {
+        ""
+    }
 }
 
 fn git_output(root: &Path, args: &[&str]) -> Result<std::process::Output> {
@@ -189,21 +210,13 @@ fn git_output(root: &Path, args: &[&str]) -> Result<std::process::Output> {
         .with_context(|| format!("git {} failed", args.first().copied().unwrap_or("")))
 }
 
-fn verify_ref(root: &Path, reference: &str) -> Result<()> {
-    let out = git_output(
-        root,
-        &[
-            "rev-parse",
-            "--verify",
-            "--end-of-options",
-            &format!("{reference}^{{commit}}"),
-        ],
-    )?;
-    if !out.status.success() {
-        return Err(anyhow::Error::new(CliExit::InvalidInput)
-            .context(format!("invalid git ref '{reference}'")));
-    }
-    Ok(())
+fn resolve_ref(root: &Path, reference: &str) -> Result<String> {
+    resolve_exact_revision(root, reference).map_err(|err| match err {
+        RevisionError::Repository(_) => anyhow::Error::new(err),
+        RevisionError::Invalid(_) | RevisionError::Ambiguous(_) => {
+            anyhow::Error::new(CliExit::InvalidInput).context(err.to_string())
+        }
+    })
 }
 
 /// Chase chained symbolic refs (up to 8 hops) to their canonical target ref.

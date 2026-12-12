@@ -12,8 +12,23 @@ use super::agent::weighted_risk_band;
 
 pub struct Impact {
     pub changed: Vec<Node>,
-    pub affected: Vec<(Node, u8, &'static str)>,
+    pub affected: Vec<AffectedCaller>,
     pub risk: &'static str,
+}
+
+pub struct AffectedCaller {
+    pub node: Node,
+    pub hop: u8,
+    pub risk: &'static str,
+    /// Weakest edge confidence on the strongest shortest path from a change.
+    pub confidence: EdgeConfidence,
+}
+
+impl AffectedCaller {
+    /// Name-match-only evidence: the caller may target another same-named symbol.
+    pub fn is_potential(&self) -> bool {
+        self.confidence == EdgeConfidence::Inferred
+    }
 }
 
 pub fn analyze(
@@ -55,44 +70,8 @@ pub fn analyze(
     // Reverse call graph: callee → [(caller, edge confidence)] (Calls edges only)
     let reverse_calls = build_reverse_calls(&base_edges, &all_edges);
 
-    // BFS from each changed node up to `depth` hops through the reverse call graph.
     let changed_ids: HashSet<NodeId> = changed_nodes.iter().map(|n| n.id.clone()).collect();
-    let mut visited = HashMap::new();
-    let mut queue: VecDeque<(NodeId, u8)> = VecDeque::new();
-
-    for id in &changed_ids {
-        queue.push_back((id.clone(), 0));
-    }
-
-    let mut affected: Vec<(Node, u8, &'static str)> = Vec::new();
-    // Confidence mix of the edges that pulled each affected node into the
-    // blast radius, accumulated for the PR-level risk band below.
-
-    while let Some((node_id, hop)) = queue.pop_front() {
-        if hop >= depth {
-            continue;
-        }
-        if let Some(callers) = reverse_calls.get(&node_id) {
-            for (caller_id, confidence) in callers {
-                if !changed_ids.contains(caller_id)
-                    && record_path(&mut visited, caller_id, hop + 1, *confidence)
-                {
-                    if let Some(&node) = node_map.get(caller_id) {
-                        // This affected node's own direct-caller fan-in: a
-                        // hub that's itself widely called makes the cascade
-                        // through it riskier than a leaf caller, independent
-                        // of how far it sits from the actual change.
-                        let own_mix = confidence_mix(reverse_calls.get(caller_id));
-                        let (_, item_risk) = weighted_risk_band(own_mix.0, own_mix.1, own_mix.2);
-                        affected.push((node.clone(), hop + 1, item_risk));
-                    }
-                    queue.push_back((caller_id.clone(), hop + 1));
-                }
-            }
-        }
-    }
-
-    affected.sort_by_cached_key(|(node, hop, _)| (*hop, node.id.as_str()));
+    let (affected, visited) = walk_callers(&changed_ids, &reverse_calls, &node_map, depth);
     let mut overall_mix = (0usize, 0usize, 0usize);
     for (_, confidence) in visited.values() {
         match confidence {
@@ -112,6 +91,84 @@ pub fn analyze(
         affected,
         risk,
     })
+}
+
+type ReverseCalls = HashMap<NodeId, Vec<(NodeId, EdgeConfidence)>>;
+type VisitedPaths = HashMap<NodeId, (u8, EdgeConfidence)>;
+
+/// BFS from each changed node up to `depth` hops through the reverse call graph.
+fn walk_callers(
+    changed_ids: &HashSet<NodeId>,
+    reverse_calls: &ReverseCalls,
+    node_map: &HashMap<NodeId, &Node>,
+    depth: u8,
+) -> (Vec<AffectedCaller>, VisitedPaths) {
+    let mut visited = HashMap::new();
+    let mut queue: VecDeque<(NodeId, u8)> = changed_ids.iter().map(|id| (id.clone(), 0)).collect();
+    let mut affected: Vec<(Node, u8, &'static str)> = Vec::new();
+    let mut path_confidence: HashMap<NodeId, EdgeConfidence> = HashMap::new();
+
+    while let Some((node_id, hop)) = queue.pop_front() {
+        if hop >= depth {
+            continue;
+        }
+        let Some(callers) = reverse_calls.get(&node_id) else {
+            continue;
+        };
+        let inherited = path_confidence
+            .get(&node_id)
+            .copied()
+            .unwrap_or(EdgeConfidence::Extracted);
+        for (caller_id, confidence) in callers {
+            if changed_ids.contains(caller_id) {
+                continue;
+            }
+            let first = record_path(&mut visited, caller_id, hop + 1, *confidence);
+            if visited.get(caller_id).is_some_and(|(d, _)| *d == hop + 1) {
+                let via = weakest(*confidence, inherited);
+                let best = path_confidence.entry(caller_id.clone()).or_insert(via);
+                if strength(via) > strength(*best) {
+                    *best = via;
+                }
+            }
+            if !first {
+                continue;
+            }
+            if let Some(&node) = node_map.get(caller_id) {
+                // This affected node's own direct-caller fan-in: a
+                // hub that's itself widely called makes the cascade
+                // through it riskier than a leaf caller, independent
+                // of how far it sits from the actual change.
+                let own_mix = confidence_mix(reverse_calls.get(caller_id));
+                let (_, item_risk) = weighted_risk_band(own_mix.0, own_mix.1, own_mix.2);
+                affected.push((node.clone(), hop + 1, item_risk));
+            }
+            queue.push_back((caller_id.clone(), hop + 1));
+        }
+    }
+
+    affected.sort_by_cached_key(|(node, hop, _)| (*hop, node.id.as_str()));
+    let affected = affected
+        .into_iter()
+        .map(|(node, hop, risk)| AffectedCaller {
+            confidence: path_confidence
+                .get(&node.id)
+                .copied()
+                .unwrap_or(EdgeConfidence::Inferred),
+            node,
+            hop,
+            risk,
+        })
+        .collect();
+    (affected, visited)
+}
+
+fn weakest(a: EdgeConfidence, b: EdgeConfidence) -> EdgeConfidence {
+    if strength(a) <= strength(b) {
+        a
+    } else {
+        b
+    }
 }
 
 fn strength(c: EdgeConfidence) -> u8 {
@@ -221,7 +278,7 @@ fn confidence_mix(callers: Option<&Vec<(NodeId, EdgeConfidence)>>) -> (usize, us
 
 pub fn report_json(
     changed: &[Node],
-    affected: &[(Node, u8, &str)],
+    affected: &[AffectedCaller],
     base: &str,
     head: &str,
     risk: &str,
@@ -229,10 +286,12 @@ pub fn report_json(
     let changed_json: Vec<Value> = changed.iter().map(node_to_json).collect();
     let affected_json: Vec<Value> = affected
         .iter()
-        .map(|(n, hop, item_risk)| {
-            let mut v = node_to_json(n);
-            v["hop"] = json!(hop);
-            v["risk"] = json!(item_risk);
+        .map(|caller| {
+            let mut v = node_to_json(&caller.node);
+            v["hop"] = json!(caller.hop);
+            v["risk"] = json!(caller.risk);
+            v["confidence"] = json!(caller.confidence.to_string());
+            v["potential"] = json!(caller.is_potential());
             v
         })
         .collect();
@@ -365,5 +424,45 @@ mod tests {
         let reverse = build_reverse_calls(&[removed_call], &[]);
         assert_eq!(reverse.get(&callee.id).map(Vec::len), Some(1));
         assert_eq!(reverse[&callee.id][0].0, caller.id);
+    }
+
+    #[test]
+    fn affected_callers_carry_weakest_path_confidence() {
+        use EdgeConfidence::*;
+        let changed = test_node("changed");
+        let direct = test_node("direct");
+        let guessed = test_node("guessed");
+        let through_guess = test_node("through_guess");
+        let edge = |src: &Node, dst: &Node, confidence| {
+            Edge::call(src.id.clone(), dst.id.clone(), 1).with_confidence(confidence)
+        };
+        let reverse = build_reverse_calls(
+            &[
+                edge(&direct, &changed, Extracted),
+                edge(&guessed, &changed, Inferred),
+                edge(&through_guess, &guessed, Extracted),
+            ],
+            &[],
+        );
+        let nodes = [&changed, &direct, &guessed, &through_guess];
+        let node_map = nodes.iter().map(|n| (n.id.clone(), *n)).collect();
+        let changed_ids = HashSet::from([changed.id.clone()]);
+        let (affected, _) = walk_callers(&changed_ids, &reverse, &node_map, 2);
+        let by_name: HashMap<_, _> = affected
+            .iter()
+            .map(|a| (a.node.name.as_str(), (a.confidence, a.is_potential())))
+            .collect();
+        assert_eq!(by_name["direct"], (Extracted, false));
+        assert_eq!(by_name["guessed"], (Inferred, true));
+        assert_eq!(by_name["through_guess"], (Inferred, true));
+
+        let report = report_json(std::slice::from_ref(&changed), &affected, "b", "h", "LOW");
+        let guessed_json = report["affected_callers"]
+            .as_array()
+            .and_then(|a| a.iter().find(|c| c["name"] == "guessed"))
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(guessed_json["confidence"], "inferred");
+        assert_eq!(guessed_json["potential"], true);
     }
 }

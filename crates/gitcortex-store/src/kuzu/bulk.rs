@@ -17,7 +17,9 @@ use std::io::{BufWriter, Write};
 use gitcortex_core::{
     error::{GitCortexError, Result},
     graph::{Edge, Node, NodeId},
-    resolution::{database_candidate_count_is_resolvable, target_kind_is_valid},
+    resolution::{
+        database_candidate_count_is_resolvable, file_in_package_dir, target_kind_is_valid,
+    },
     schema::{EdgeConfidence, EdgeKind},
 };
 use kuzu::Connection;
@@ -128,7 +130,7 @@ pub(super) fn reconcile_full_index_edges(
     // (`src.id = fact.src_id AND dst.name = fact.target_name AND e.kind = fact.kind`).
     let cleared: HashSet<(&str, &str, &EdgeKind)> = unique_refs
         .iter()
-        .map(|fact| (fact.src_id.as_str(), fact.target_name.as_str(), &fact.kind))
+        .map(|fact| (fact.src_id.as_str(), fact.target().1, &fact.kind))
         .collect();
 
     let mut out: Vec<Edge> = Vec::with_capacity(edges.len());
@@ -159,31 +161,35 @@ pub(super) fn reconcile_full_index_edges(
         out.push(e.clone());
     }
 
-    let resolve_targets =
-        |target_name: &str, edge_kind: &EdgeKind, caller_file: &str| -> Vec<usize> {
-            let Some(candidates) = nodes_by_name.get(target_name) else {
-                return Vec::new();
-            };
-            let exts = language_extensions(caller_file);
-            let matched: Vec<usize> = candidates
-                .iter()
-                .copied()
-                .filter(|&idx| {
-                    let node = &dedup_nodes[idx];
-                    if !target_kind_is_valid(edge_kind, &node.kind) {
-                        return false;
-                    }
-                    match exts {
-                        Some(exts) => exts.iter().any(|ext| node.file.ends_with(ext)),
-                        None => true,
-                    }
-                })
-                .collect();
-            if matched.is_empty() || !database_candidate_count_is_resolvable(matched.len() as i64) {
-                return Vec::new();
-            }
-            matched
+    let resolve_targets = |(package, target_name): (Option<&str>, &str),
+                           edge_kind: &EdgeKind,
+                           caller_file: &str|
+     -> Vec<usize> {
+        let Some(candidates) = nodes_by_name.get(target_name) else {
+            return Vec::new();
         };
+        let exts = language_extensions(caller_file);
+        let matched: Vec<usize> = candidates
+            .iter()
+            .copied()
+            .filter(|&idx| {
+                let node = &dedup_nodes[idx];
+                if !target_kind_is_valid(edge_kind, &node.kind)
+                    || package.is_some_and(|dir| !file_in_package_dir(&node.file, dir))
+                {
+                    return false;
+                }
+                match exts {
+                    Some(exts) => exts.iter().any(|ext| node.file.ends_with(ext)),
+                    None => true,
+                }
+            })
+            .collect();
+        if matched.is_empty() || !database_candidate_count_is_resolvable(matched.len() as i64) {
+            return Vec::new();
+        }
+        matched
+    };
 
     // Pass 1: resolve `Imports` facts first so later edge kinds see all
     // import-verified targets in `imported_by_file`.
@@ -192,7 +198,11 @@ pub(super) fn reconcile_full_index_edges(
         let Some(&src_idx) = node_index_by_id.get(&fact.src_id) else {
             continue;
         };
-        let targets = resolve_targets(&fact.target_name, &EdgeKind::Imports, &fact.src_file);
+        let targets = resolve_targets(
+            (None, &fact.target_name),
+            &EdgeKind::Imports,
+            &fact.src_file,
+        );
         if targets.is_empty() {
             continue;
         }
@@ -242,13 +252,15 @@ pub(super) fn reconcile_full_index_edges(
         let Some(&src_idx) = node_index_by_id.get(&fact.src_id) else {
             continue;
         };
-        let targets = resolve_targets(&fact.target_name, &fact.kind, &fact.src_file);
+        let (package, target_name) = fact.target();
+        let targets = resolve_targets((package, target_name), &fact.kind, &fact.src_file);
         if targets.is_empty() {
             continue;
         }
-        let verified = imported_by_file
-            .get(&dedup_nodes[src_idx].file)
-            .is_some_and(|names| names.contains(&fact.target_name));
+        let verified = (package.is_some() && targets.len() == 1)
+            || imported_by_file
+                .get(&dedup_nodes[src_idx].file)
+                .is_some_and(|names| names.contains(target_name));
         let confidence = if verified {
             EdgeConfidence::Resolved
         } else {

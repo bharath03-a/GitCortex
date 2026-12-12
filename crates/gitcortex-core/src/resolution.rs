@@ -3,6 +3,8 @@
 /// edges and must be left unresolved.
 pub const MAX_RESOLVE_FANOUT: usize = 8;
 
+use std::path::Path;
+
 use crate::schema::{EdgeKind, NodeKind};
 
 /// Whether a name-only candidate set is precise enough to resolve.
@@ -62,9 +64,69 @@ pub fn target_kind_labels(edge: &EdgeKind) -> Option<&'static [&'static str]> {
     }
 }
 
+/// Go calls through an imported package are recorded as `<package dir>.<Name>`
+/// (the import path's last segment), so resolution can stay inside that
+/// package. Returns `(package dir, name)`; other targets are unqualified.
+pub fn split_call_target<'a>(caller_file: &str, target: &'a str) -> (Option<&'a str>, &'a str) {
+    if !caller_file.ends_with(".go") {
+        return (None, target);
+    }
+    match target.rsplit_once('.') {
+        Some((dir, name)) if !dir.is_empty() && !name.is_empty() => (Some(dir), name),
+        _ => (None, target),
+    }
+}
+
+/// Whether `file` lives directly in a directory named `dir`.
+pub fn file_in_package_dir(file: &str, dir: &str) -> bool {
+    Path::new(file)
+        .parent()
+        .and_then(Path::file_name)
+        .is_some_and(|name| name == dir)
+}
+
+/// The qualified call target under which other Go files reach `name` in `file`.
+pub fn package_call_target(file: &str, name: &str) -> Option<String> {
+    if !file.ends_with(".go") {
+        return None;
+    }
+    let dir = Path::new(file).parent()?.file_name()?.to_str()?;
+    Some(format!("{dir}.{name}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn go_package_calls_split_on_the_last_dot_only_for_go_callers() {
+        assert_eq!(
+            split_call_target("app/bill.go", "billing.Validate"),
+            (Some("billing"), "Validate")
+        );
+        assert_eq!(
+            split_call_target("app/a.go", "yaml.v3.Marshal"),
+            (Some("yaml.v3"), "Marshal")
+        );
+        assert_eq!(
+            split_call_target("app/a.go", "Validate"),
+            (None, "Validate")
+        );
+        assert_eq!(split_call_target("a.py", "os.path"), (None, "os.path"));
+    }
+
+    #[test]
+    fn package_dir_matches_the_parent_directory() {
+        assert!(file_in_package_dir("billing/billing.go", "billing"));
+        assert!(file_in_package_dir("internal/billing/b.go", "billing"));
+        assert!(!file_in_package_dir("auth/auth.go", "billing"));
+        assert!(!file_in_package_dir("billing.go", "billing"));
+        assert_eq!(
+            package_call_target("internal/billing/b.go", "Validate").as_deref(),
+            Some("billing.Validate")
+        );
+        assert_eq!(package_call_target("lib.rs", "validate"), None);
+    }
 
     #[test]
     fn candidate_count_at_limit_is_resolvable() {

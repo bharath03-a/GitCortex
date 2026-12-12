@@ -733,3 +733,78 @@ fn incremental_file_edit_preserves_repeated_incoming_calls_and_import_verificati
     drop(store);
     branch::wipe_repo_data(&repo_id).expect("clean test data");
 }
+
+#[test]
+fn go_package_qualified_calls_stay_in_their_package_on_every_store_path() {
+    let dir_bulk = tempfile::tempdir().expect("bulk tempdir");
+    let dir_incr = tempfile::tempdir().expect("incr tempdir");
+    let repo_ids = [
+        branch::repo_id(dir_bulk.path()),
+        branch::repo_id(dir_incr.path()),
+    ];
+    let mut store_bulk = KuzuGraphStore::open_for_init(dir_bulk.path()).expect("open bulk");
+    let mut store_incr = KuzuGraphStore::open_for_init(dir_incr.path()).expect("open incr");
+
+    let auth = make_node("Validate", NodeKind::Function, "auth/auth.go", 2);
+    let billing = make_node("Validate", NodeKind::Function, "billing/billing.go", 2);
+    let login = make_node("Login", NodeKind::Function, "app/login.go", 3);
+    let bill = make_node("Bill", NodeKind::Function, "app/bill.go", 3);
+    let full_diff = GraphDiff {
+        added_nodes: vec![auth.clone(), login.clone(), bill.clone()],
+        deferred_calls: vec![
+            (login.id.clone(), "auth.Validate".into(), 3),
+            (bill.id.clone(), "billing.Validate".into(), 3),
+            (bill.id.clone(), "fmt.Println".into(), 4),
+        ],
+        ..Default::default()
+    };
+    store_bulk.apply_diff("main", &full_diff).expect("bulk");
+    let sentinel = make_node("sentinel", NodeKind::Function, "sentinel.go", 1);
+    store_incr
+        .apply_diff(
+            "main",
+            &GraphDiff {
+                added_nodes: vec![sentinel.clone()],
+                ..Default::default()
+            },
+        )
+        .expect("seed sentinel");
+    let mut incr_diff = full_diff.clone();
+    incr_diff.removed_node_ids.push(sentinel.id.clone());
+    store_incr.apply_diff("main", &incr_diff).expect("incr");
+
+    // The billing package appears later: stored `billing.Validate` facts must
+    // reconcile against it and never against `auth.Validate`.
+    for store in [&mut store_bulk, &mut store_incr] {
+        store
+            .apply_diff(
+                "main",
+                &GraphDiff {
+                    added_nodes: vec![billing.clone()],
+                    ..Default::default()
+                },
+            )
+            .expect("add billing");
+        let calls: Vec<(String, String, String)> = store
+            .list_edges_page("main", 0, 500)
+            .expect("edges")
+            .into_iter()
+            .filter(|e| e.kind == EdgeKind::Calls)
+            .map(|e| (e.src.as_str(), e.dst.as_str(), e.confidence.to_string()))
+            .collect();
+        let mut want = vec![
+            (login.id.as_str(), auth.id.as_str(), "resolved".to_owned()),
+            (bill.id.as_str(), billing.id.as_str(), "resolved".to_owned()),
+        ];
+        want.sort();
+        let mut calls = calls;
+        calls.sort();
+        assert_eq!(calls, want);
+    }
+
+    drop(store_bulk);
+    drop(store_incr);
+    for repo_id in repo_ids {
+        branch::wipe_repo_data(&repo_id).expect("clean test data");
+    }
+}

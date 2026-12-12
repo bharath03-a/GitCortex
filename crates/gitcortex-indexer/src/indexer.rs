@@ -7,7 +7,9 @@ use std::{
 use gitcortex_core::{
     error::{GitCortexError, Result},
     graph::{Edge, GraphDiff, Node, NodeId, NodeMetadata, Span},
-    resolution::{candidate_count_is_resolvable, target_kind_is_valid},
+    resolution::{
+        candidate_count_is_resolvable, file_in_package_dir, split_call_target, target_kind_is_valid,
+    },
     schema::{EdgeConfidence, EdgeKind, NodeKind, Visibility},
 };
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
@@ -790,8 +792,12 @@ fn resolve_calls(
     for (src_id, target_name, line) in deferred {
         let src_file = id_to_file.get(src_id).copied();
         let src_exts = src_file.and_then(language_extensions_for_path);
+        let (package, callee) = split_call_target(
+            &src_file.map(Path::to_string_lossy).unwrap_or_default(),
+            target_name,
+        );
 
-        let Some(dst_ids) = name_to_ids.get(target_name.as_str()) else {
+        let Some(dst_ids) = name_to_ids.get(callee) else {
             unresolved.push((src_id.clone(), target_name.clone(), *line));
             continue;
         };
@@ -800,7 +806,8 @@ fn resolve_calls(
             .iter()
             .copied()
             .filter(|dst_id| {
-                let language_matches = match (src_exts, id_to_file.get(*dst_id)) {
+                let dst_path = id_to_file.get(*dst_id);
+                let language_matches = match (src_exts, dst_path) {
                     (Some(exts), Some(dst_path)) => language_extensions_for_path(dst_path)
                         .map(|dst_exts| dst_exts.first() == exts.first())
                         .unwrap_or(true),
@@ -810,7 +817,10 @@ fn resolve_calls(
                     .get(*dst_id)
                     .map(|target| target_kind_is_valid(&EdgeKind::Calls, target))
                     .unwrap_or(true);
-                language_matches && kind_matches
+                let package_matches = package.map_or(true, |dir| {
+                    dst_path.is_some_and(|p| file_in_package_dir(&p.to_string_lossy(), dir))
+                });
+                language_matches && kind_matches && package_matches
             })
             .collect();
 
@@ -818,17 +828,16 @@ fn resolve_calls(
             continue;
         }
 
-        // Promote to Resolved when the callee was explicitly imported in this file.
-        let confidence = src_file
+        // Resolved when the import pins one package definition, or the callee
+        // was explicitly imported in this file.
+        let imported = src_file
             .and_then(|f| imported_by_file.get(f))
-            .map(|imports| {
-                if imports.contains(target_name.as_str()) {
-                    EdgeConfidence::Resolved
-                } else {
-                    EdgeConfidence::Inferred
-                }
-            })
-            .unwrap_or(EdgeConfidence::Inferred);
+            .is_some_and(|imports| imports.contains(callee));
+        let confidence = if imported || (package.is_some() && candidates.len() == 1) {
+            EdgeConfidence::Resolved
+        } else {
+            EdgeConfidence::Inferred
+        };
 
         let mut matched_any = false;
         for dst_id in candidates {
@@ -1081,5 +1090,91 @@ mod tests {
             .source_path(Path::new("src/secret.rs"))
             .expect("a symlinked parent is skipped, not an error");
         assert_eq!(resolved, None);
+    }
+
+    fn go_package_fixture() -> tempfile::TempDir {
+        let repo = tempfile::tempdir().expect("repo");
+        let files = [
+            ("go.mod", "module example.com/fixture\n"),
+            ("auth/auth.go", "package auth\nfunc Validate(user string) bool { return user != \"\" }\n"),
+            (
+                "billing/billing.go",
+                "package billing\nfunc Validate(amount int) bool { return amount > 0 }\nfunc Charge(amount int) bool { return Validate(amount) }\n",
+            ),
+            (
+                "app/login.go",
+                "package app\nimport \"example.com/fixture/auth\"\nfunc Login(user string) bool { return auth.Validate(user) }\n",
+            ),
+            (
+                "app/bill.go",
+                "package app\nimport pay \"example.com/fixture/billing\"\nfunc Bill(amount int) bool { return pay.Validate(amount) }\n",
+            ),
+        ];
+        for (rel, contents) in files {
+            let path = repo.path().join(rel);
+            fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            fs::write(path, contents).expect("source");
+        }
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["add", "-A"],
+            &[
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "fixture",
+            ],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo.path())
+                .status()
+                .expect("git");
+            assert!(status.success(), "git {args:?}");
+        }
+        repo
+    }
+
+    #[test]
+    fn go_package_qualified_calls_resolve_only_into_the_imported_package() {
+        let repo = go_package_fixture();
+        let (diff, _) = IncrementalIndexer::new(repo.path())
+            .expect("indexer")
+            .run(None)
+            .expect("index");
+        let node = |name: &str, file: &str| {
+            diff.added_nodes
+                .iter()
+                .find(|n| n.name == name && n.file == Path::new(file))
+                .unwrap_or_else(|| panic!("{file}:{name}"))
+                .id
+                .clone()
+        };
+        let callees = |caller: &NodeId| -> Vec<(NodeId, EdgeConfidence)> {
+            diff.added_edges
+                .iter()
+                .filter(|e| e.kind == EdgeKind::Calls && &e.src == caller)
+                .map(|e| (e.dst.clone(), e.confidence))
+                .collect()
+        };
+        let auth = node("Validate", "auth/auth.go");
+        let billing = node("Validate", "billing/billing.go");
+        assert_eq!(
+            callees(&node("Login", "app/login.go")),
+            [(auth, EdgeConfidence::Resolved)]
+        );
+        assert_eq!(
+            callees(&node("Bill", "app/bill.go")),
+            [(billing.clone(), EdgeConfidence::Resolved)]
+        );
+        assert_eq!(
+            callees(&node("Charge", "billing/billing.go")),
+            [(billing, EdgeConfidence::Extracted)]
+        );
     }
 }

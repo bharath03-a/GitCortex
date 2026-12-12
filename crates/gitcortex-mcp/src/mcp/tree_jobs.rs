@@ -18,11 +18,7 @@ pub const RETRY_AFTER: Duration = Duration::from_secs(60);
 
 /// Resolve `rev^{commit}` to a full SHA without consulting HEAD or a checkout.
 pub fn resolve_commit(root: &Path, rev: &str) -> anyhow::Result<String> {
-    Ok(git2::Repository::open(root)?
-        .revparse_single(rev)?
-        .peel_to_commit()?
-        .id()
-        .to_string())
+    Ok(super::revision::resolve_exact_revision(root, rev)?)
 }
 /// Full SHA of the local branch `name`; `None` when no such branch exists.
 /// Unlike [`resolve_commit`], revision syntax such as `main~1` is not a branch.
