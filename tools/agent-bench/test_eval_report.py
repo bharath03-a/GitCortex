@@ -238,6 +238,30 @@ class SummaryTests(unittest.TestCase):
             md = render_markdown(summary)
             self.assertIn("codex-unforced", md)
             self.assertIn("codex-continuous", md)
+            self.assertIn("voluntary", summary["groups"]["trial_mode"])
+            self.assertIn("### By trial mode", md)
+            self.assertIn("### By transport", md)
+
+    def test_voluntary_cli_fallback_is_separated_from_mcp_and_flagged(self) -> None:
+        base = run("cobra-impact-add-command", "cobra", "graph", "baseline", 1, total=1000, uncached=200, cost=None)
+        cli_run = run(
+            "cobra-impact-add-command", "cobra", "graph", "gcx-guide", 1, total=800, uncached=150, cost=None,
+            adopted=True, calls=2, first=1, connected=None,
+        )
+        cli_run["metrics"].update(gcx_mcp_calls=0, gcx_cli_calls=2, gcx_transport="cli")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write_trace(Path(tmp), [base, cli_run], label="codex-cli-fb", lane="codex-unforced")
+            raw = [json.loads(line) for line in path.read_text().splitlines()]
+            raw[0].update(client="codex", client_version="codex-cli 0.171.0", model_requested="gpt-5.4-mini")
+            path.write_text("\n".join(json.dumps(x) for x in raw) + "\n")
+            summary = build_summary([load_trace(path)], "fb-unit")
+        disc = summary["groups"]["lane"]["codex-unforced"]["arms"]["gcx-guide"]["discoverability"]
+        self.assertEqual(disc["mcp_adoption"]["num"], 0)
+        self.assertEqual(disc["cli_adoption"]["num"], 1)
+        self.assertIn("cli", summary["groups"]["transport"])
+        self.assertEqual(summary["traces"][0]["trial_mode"], "voluntary")
+        self.assertEqual(summary["traces"][0]["observed_transports"], ["cli"])
+        self.assertTrue(any(n["metric"] == "cli_fallback" for n in summary["negative_results"]))
 
 
 class RenderTests(unittest.TestCase):

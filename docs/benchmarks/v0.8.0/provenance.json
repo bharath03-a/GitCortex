@@ -3,14 +3,31 @@
   "archived_date": "2026-11-25",
   "base_commit_before_release_pr": "869a0ad",
   "suites": {
-    "det_35": "tools/agent-bench/suite.toml (35 tasks across ripgrep, requests, hono, cobra, gson)",
-    "det_big_10": "10 tasks across tokio, django, next.js, moby, spring-boot",
-    "codex_35": "Codex CLI gpt-6.1-sol (low reasoning), 35 tasks \u00d7 2 arms (baseline vs GitCortex MCP)",
-    "vs_graphify_15": "Codex CLI gpt-6.1-sol (low reasoning), 15 tasks across 5 core repos vs Graphify 0.9.44",
-    "vs_codegraph_10": "Codex CLI gpt-6.1-sol (low reasoning), 10 tasks across 5 large repos vs CodeGraph 1.5.0",
-    "unforced_48": "48 runs (16 tasks = 10 graph + 6 restraint \u00d7 3 arms: baseline, gcx-bare, gcx-guide)",
-    "continuous_episodes": "2 multi-step continuous coding episodes (requests-auth-redirect, cobra-find-flags) with hidden behavioral tests",
-    "ops": "10-repo cold full-index, incremental gcx hook latency, and 5-deleted-branch storage gc + compact reclaim"
+    "det_35": "Model-free deterministic CLI retrieval — tools/agent-bench/suite.toml (35 tasks across ripgrep, requests, hono, cobra, gson)",
+    "det_big_10": "Model-free deterministic CLI retrieval — 10 tasks across tokio, django, next.js, moby, spring-boot",
+    "codex_35": "Forced CLI trial (codex-graph-cli, not MCP) — Codex CLI gpt-6.1-sol (low reasoning), 35 tasks \u00d7 2 arms (baseline shell/grep vs shell/grep + gcx CLI)",
+    "vs_graphify_15": "Forced CLI trial (not MCP) — Codex CLI gpt-6.1-sol (low reasoning), 15 tasks across 5 core repos (gcx CLI vs Graphify 0.9.44 CLI)",
+    "vs_codegraph_10": "Forced CLI trial (not MCP) — Codex CLI gpt-6.1-sol (low reasoning), 10 tasks across 5 large repos (gcx CLI vs CodeGraph 1.5.0 CLI)",
+    "unforced_48": "Voluntary (unforced) CLI trial (not MCP) — Codex CLI gpt-6.1-sol (medium reasoning), 48 runs (16 tasks = 10 graph + 6 restraint \u00d7 3 arms: baseline, gcx-bare, gcx-guide)",
+    "continuous_episodes": "Voluntary (unforced) CLI continuous episodes (not MCP) — Codex CLI gpt-6.1-sol (medium reasoning), 2 multi-step episodes (requests-auth-redirect, cobra-find-flags) with hidden behavioral tests",
+    "ops": "Operational CLI measurements — 10-repo cold full-index, incremental gcx hook latency, and 5-deleted-branch storage gc + compact reclaim"
+  },
+  "trial_categories": {
+    "deterministic_cli": [
+      "det_35",
+      "det_big_10"
+    ],
+    "forced_cli": [
+      "codex_35",
+      "vs_graphify_15",
+      "vs_codegraph_10"
+    ],
+    "voluntary_cli": [
+      "unforced_48",
+      "continuous_episodes"
+    ],
+    "mcp": [],
+    "mcp_note": "No v0.8.0 MCP-transport agent benchmark traces are archived in this directory. Native MCP lanes (claude-code-mcp, claude-code-unforced, agy-mcp) and host MCP discovery/invocation checks require tools/list and tools/call traces with no CLI fallback and are tracked separately. scripts/opencode_smoke.py is verified against a real OpenCode host; scripts/cline_smoke.py is a harness only, and live Cline MCP verification is pending/unverified (no Cline traces archived)."
   },
   "artifacts": {
     "master.json": {

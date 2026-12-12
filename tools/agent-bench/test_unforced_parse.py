@@ -91,6 +91,9 @@ class AdoptionTests(unittest.TestCase):
         self.assertEqual(metrics.first_gcx_position, 2)
         self.assertEqual(metrics.gcx_actions, ("find_callers",))
         self.assertEqual(metrics.gcx_states, ("ready",))
+        self.assertEqual(metrics.gcx_mcp_calls, 1)
+        self.assertEqual(metrics.gcx_cli_calls, 0)
+        self.assertEqual(metrics.gcx_transport, "mcp")
         self.assertIsNone(metrics.not_ready)
 
     def test_tokens_before_first_gcx_cover_messages_through_the_call(self) -> None:
@@ -386,6 +389,43 @@ class CodexTranscriptTests(unittest.TestCase):
         self.assertEqual(metrics.first_gcx_position, 2)
         self.assertEqual(metrics.gcx_actions, ("find-callers",))
         self.assertEqual(metrics.gcx_states, ("ready",))
+        self.assertEqual(metrics.gcx_mcp_calls, 0)
+        self.assertEqual(metrics.gcx_cli_calls, 1)
+        self.assertEqual(metrics.gcx_transport, "cli")
+
+    def test_mixed_mcp_and_cli_calls_are_reported_separately(self) -> None:
+        raw = stream(
+            {"type": "thread.started", "thread_id": "t-mix"},
+            {"type": "turn.started"},
+            {
+                "type": "item.completed",
+                "item": {
+                    "type": "mcp_tool_call",
+                    "server": "gcx",
+                    "tool": "gcx",
+                    "arguments": {"action": "search_code"},
+                    "result": {"content": [{"type": "text", "text": json.dumps({"index": {"state": "ready"}})}]},
+                    "status": "completed",
+                },
+            },
+            {
+                "type": "item.completed",
+                "item": {
+                    "type": "command_execution",
+                    "command": "gcx query find-callers Foo",
+                    "aggregated_output": "{}",
+                    "exit_code": 0,
+                    "status": "completed",
+                },
+            },
+            {"type": "item.completed", "item": {"type": "agent_message", "text": "Done."}},
+            {"type": "turn.completed", "usage": {"input_tokens": 100, "cached_input_tokens": 0, "output_tokens": 10}},
+        )
+        metrics = parse_transcript(raw, client="codex", model="gpt-5.4-mini")
+        self.assertEqual(metrics.gcx_calls, 2)
+        self.assertEqual(metrics.gcx_mcp_calls, 1)
+        self.assertEqual(metrics.gcx_cli_calls, 1)
+        self.assertEqual(metrics.gcx_transport, "mixed")
 
     def test_non_gcx_commands_file_change_web_search_and_repeats(self) -> None:
         raw = stream(

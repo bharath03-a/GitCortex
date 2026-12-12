@@ -37,7 +37,7 @@ When you ask an AI assistant to work on a large codebase, ordinary grep and file
 - **5 languages**: Rust, Python, TypeScript/JavaScript, Go, Java ([coverage matrix](#supported-languages)).
 - **Fast bulk indexing & sub-second incremental updates**: `hono` in `0.44s`, `ripgrep` in `1.68s` (**13.1× faster** than pre-0.8.0), `django` (3,049 files / 48.5k nodes / 267.5k edges) in `5.06s` (**>118× faster**); single-file incremental `gcx hook` updates run in **821 ms** median across 10 repos.
 - **Branch-aware graphs & storage lifecycle**: index local branches without checkout, track uncommitted edits with a persisted overlay checkpoint, and reclaim **83.4–84.6%** disk space after deleting feature branches via dry-run-first `gcx storage list / prune / gc / compact`.
-- **Verified retrieval accuracy & agent savings (v0.8.0)**: **45/45** deterministic pass (**100% Hit@1**, **1.000 MRR**, **0.971 NDCG@10**, **1.000 File Recall**); **-27.7%** uncached tokens (`-19.4%` total) with answer quality lifted from `0.943 → 0.986` across 35 paired Codex CLI tasks ([benchmark below](#benchmark)).
+- **Verified retrieval accuracy & forced CLI agent savings (v0.8.0)**: **45/45** deterministic CLI pass (**100% Hit@1**, **1.000 MRR**, **0.971 NDCG@10**, **1.000 File Recall**); **-27.7%** uncached tokens (`-19.4%` total) with answer quality lifted from `0.943 → 0.986` across 35 paired forced Codex CLI tasks (`codex-graph-cli`, not MCP; [benchmark below](#benchmark)).
 - **Works in Codex, Claude Code, Cursor, Windsurf, GitHub Copilot, Google Antigravity** via MCP, with a shared cross-editor Agent Guide installed by `gcx init`.
 - **One smart dispatch tool by default**: `gcx` is a single compact MCP schema for common graph operations. Use `gcx serve --full` to expose the individual tools.
 - **PR blast-radius workflow**: `gcx init --ci` writes `.github/workflows/gcx-blast-radius.yml` with a read-only `blast-radius` job (exact base/head SHA indexing via `GCX_BRANCH_OVERRIDE`, pinned action SHAs, `persist-credentials: false`) and a same-repo `comment` job that posts a sticky PR comment — changed nodes, affected callers, and a 🟢🟡🟠🔴 risk band — via `gcx blast-radius --format github-comment` ([full section below](#ci--pr-blast-radius-bot)). Example comment output:
@@ -83,26 +83,28 @@ All v0.8.0 results come from pinned commits, assistant-reported token usage (no 
 
 ### v0.8.0 headline results
 
-| Lane | Scope | Key Result |
-| ---- | ----- | ---------- |
-| **Deterministic IR retrieval** | 45 tasks across 10 repos (up to 270k LOC) | **45/45 pass**, **Hit@1 100%**, **MRR 1.000**, **NDCG@5 0.925**, **NDCG@10 0.971**, **MAP@5 0.897**, **File Recall 1.000** |
-| **Paired Codex CLI suite** | 35 tasks × 2 arms (`gpt-6.1-sol`, low) | Quality **0.943 → 0.986** (35/35 pass, 0 regressions); **-27.7%** uncached tokens (`1.38×`), **-19.4%** total (`1.22×`) |
-| **Cold full-index speed** | 10 real OSS repos (123–4,606 files) | `hono` **0.44s**, `ripgrep` **1.68s** (`13.1×`), `tokio` **2.85s**, `django` **5.06s** (`>118×`), `moby` **18.19s** |
-| **Day-2 hooks & storage GC** | 10 repos (1-file edit; 5 deleted branches) | Incremental `gcx hook` **821 ms** median; `gcx storage gc + compact` reclaims **83.4–84.6%** disk space |
-| **vs. Graphify `0.9.44`** | 15 tasks across 5 core repos (Codex) | GitCortex **1.000** (15/15, **-32.9%** uncached) vs. Graphify **0.533** (6/15; 5 symbol errors; faster on its 6 passing tasks: 77k vs 91k) |
-| **vs. CodeGraph `1.5.0`** | 10 tasks across 5 large repos (Codex) | GitCortex **0.950** (9/10, **-27.7%** uncached) vs. CodeGraph **0.750** (6/10, **+10.5%** uncached; CodeGraph indexed `moby` faster: 8.32s vs 18.19s) |
-| **Unforced adoption & restraint** | 48 runs (10 graph + 6 restraint × 3 arms) | `gcx-guide`: **16/16** pass, **10/10** voluntary graph adoption, **6/6** restraint (`0` false calls); unbudgeted runs used 321k vs 196k uncached tokens (pair with `--budget-tokens`) |
+Forced CLI trials, voluntary (unforced) CLI trials, model-free CLI retrieval, and MCP-transport trials are kept strictly separate. All v0.8.0 agent suites below exercised the **CLI** transport (`codex-graph-cli` and voluntary Codex CLI), **not MCP**.
 
-> **Full charts & methodology:** See [benchmarks.html](https://bharath03-a.github.io/GitCortex/benchmarks.html), [compare.html](https://bharath03-a.github.io/GitCortex/compare.html), and [`docs/benchmarks/v0.8.0/README.md`](docs/benchmarks/v0.8.0/README.md). Pre-0.8.0 historical records (v0.6.2 / v0.7.6) remain archived separately and dated.
+| Lane | Trial Type / Transport | Scope | Key Result |
+| ---- | ---------------------- | ----- | ---------- |
+| **Deterministic IR retrieval** | Model-free CLI (`gcx query`) | 45 tasks across 10 repos (up to 270k LOC) | **45/45 pass**, **Hit@1 100%**, **MRR 1.000**, **NDCG@5 0.925**, **NDCG@10 0.971**, **MAP@5 0.897**, **File Recall 1.000** |
+| **Paired Codex CLI suite** | Forced CLI (`codex-graph-cli`, not MCP) | 35 tasks × 2 arms (`gpt-6.1-sol`, low) | Quality **0.943 → 0.986** (35/35 pass, 0 regressions); **-27.7%** uncached tokens (`1.38×`), **-19.4%** total (`1.22×`) |
+| **Cold full-index speed** | Model-free CLI (`gcx init`) | 10 real OSS repos (123–4,606 files) | `hono` **0.44s**, `ripgrep` **1.68s** (`13.1×`), `tokio` **2.85s**, `django` **5.06s** (`>118×`), `moby` **18.19s** |
+| **Day-2 hooks & storage GC** | Model-free CLI (`gcx hook`, `storage`) | 10 repos (1-file edit; 5 deleted branches) | Incremental `gcx hook` **821 ms** median; `gcx storage gc + compact` reclaims **83.4–84.6%** disk space |
+| **vs. Graphify `0.9.44`** | Forced CLI vs. CLI (not MCP) | 15 tasks across 5 core repos (Codex) | GitCortex **1.000** (15/15, **-32.9%** uncached) vs. Graphify **0.533** (6/15; 5 symbol errors; faster on its 6 passing tasks: 77k vs 91k) |
+| **vs. CodeGraph `1.5.0`** | Forced CLI vs. CLI (not MCP) | 10 tasks across 5 large repos (Codex) | GitCortex **0.950** (9/10, **-27.7%** uncached) vs. CodeGraph **0.750** (6/10, **+10.5%** uncached; CodeGraph indexed `moby` faster: 8.32s vs 18.19s) |
+| **Unforced adoption & restraint** | Voluntary CLI (Codex CLI, not MCP) | 48 runs (10 graph + 6 restraint × 3 arms) | `gcx-guide`: **16/16** pass, **10/10** voluntary CLI adoption, **6/6** restraint (`0` false calls); unbudgeted runs used 321k vs 196k uncached tokens (pair with `--budget-tokens`) |
+
+> **Transport separation & full charts:** No v0.8.0 MCP-transport agent benchmark is merged into the CLI table above; native MCP lanes (`claude-code-mcp`, `claude-code-unforced`, `agy-mcp`) and model-free host MCP interoperability checks are tracked separately: `scripts/opencode_smoke.py` is verified against a real OpenCode host; the opt-in `scripts/cline_smoke.py` harness exists, but live Cline MCP verification is pending and unverified (no Cline `tools/list`/`tools/call` traces are archived). See [`docs/benchmarks/local-replay.md`](docs/benchmarks/local-replay.md). See [benchmarks.html](https://bharath03-a.github.io/GitCortex/benchmarks.html), [compare.html](https://bharath03-a.github.io/GitCortex/compare.html), and [`docs/benchmarks/v0.8.0/README.md`](docs/benchmarks/v0.8.0/README.md). Pre-0.8.0 historical records (v0.6.2 / v0.7.6) remain archived separately and dated.
 
 ### Reproducing
 
 ```bash
 cargo build --release --bin gcx
-# Deterministic 35-task retrieval gate (5 pinned core repos)
-python3 tools/agent-bench/bench.py run --suite tools/agent-bench/suite.toml --binary ./target/release/gcx
-# Unforced adoption & restraint harness
-python3 tools/agent-bench/bench.py unforced --suite tools/agent-bench/unforced-suite.toml --binary ./target/release/gcx
+# Deterministic 35-task CLI retrieval gate (5 pinned core repos)
+python3 tools/agent-bench/bench.py run --suite tools/agent-bench/suite.toml --gcx ./target/release/gcx --label head
+# Voluntary (unforced) adoption & restraint harness (MCP on Claude; requires spend cap)
+python3 tools/agent-bench/agent_run.py --unforced --suite tools/agent-bench/unforced-suite.toml --gcx ./target/release/gcx --label unforced --max-total-usd 15 --dry-run
 ```
 
 ---

@@ -550,8 +550,8 @@
       </a>
       <a class="latest-card" href="benchmarks.html">
         <div class="tag">Benchmarks</div>
-        <div class="title">45/45 retrieval &amp; 35/35 Codex CLI validation</div>
-        <div class="desc">1.00 MRR across 10 pinned repositories, &minus;27.7% uncached tokens (0.943 &rarr; 0.986 quality) on the 35-task Codex suite, plus a 48-run unforced adoption study with trade-offs disclosed.</div>
+        <div class="title">45/45 CLI retrieval &amp; 35/35 forced Codex CLI validation</div>
+        <div class="desc">1.00 MRR across 10 pinned repositories, &minus;27.7% uncached tokens (0.943 &rarr; 0.986 quality) on the 35-task forced <code>codex-graph-cli</code> suite (CLI, not MCP), plus a separate 48-run voluntary Codex CLI study with trade-offs disclosed.</div>
       </a>
       <a class="latest-card" href="compare.html">
         <div class="tag">Compare</div>
@@ -1000,17 +1000,17 @@
       </div>
 
       <div class="panel" role="tabpanel" id="panel-bench-v080" aria-labelledby="tab-bench-v080">
-        <p class="note">Full v0.8.0 pre-release validation across 10 pinned repositories: 45/45 model-free retrieval gate, 35-task Codex CLI (<code>gpt-6.1-sol</code>, low reasoning) agent suite, 10-repo cold indexing, and 3-repo incremental hook + 5-branch storage reclaim.</p>
+        <p class="note">Full v0.8.0 pre-release CLI validation across 10 pinned repositories: 45/45 model-free CLI retrieval gate, 35-task forced Codex CLI (<code>codex-graph-cli</code>, <code>gpt-6.1-sol</code>, low reasoning, not MCP) agent suite, 10-repo cold indexing, and 3-repo incremental hook + 5-branch storage reclaim.</p>
         <div class="metrics">
           <div class="metric">
             <div class="figure">45 / 45</div>
-            <div class="cap">Deterministic retrieval</div>
+            <div class="cap">Deterministic CLI retrieval</div>
             <p>1.00 MRR and 1.00 file recall across 5 core repos (35 tasks) and 5 large repos (10 tasks).</p>
           </div>
           <div class="metric">
             <div class="figure">&minus;27.7%</div>
-            <div class="cap">Codex uncached tokens</div>
-            <p>35/35 valid, 35/35 quality non-inferior (0.943 &rarr; 0.986); 36&ndash;43% saved on relationship tasks.</p>
+            <div class="cap">Forced Codex CLI uncached</div>
+            <p><code>codex-graph-cli</code> (not MCP): 35/35 valid, quality 0.943 &rarr; 0.986; 36&ndash;43% saved on relationship tasks.</p>
           </div>
           <div class="metric">
             <div class="figure">423 ms</div>
@@ -1035,7 +1035,7 @@
       </ul>
     </div>
         <p class="method">
-          Plain lexical search stays near grep parity (&minus;3.8% uncached, +9.8% total tokens); unbudgeted unforced adoption improved pass rate from 14/16 to 16/16 (10/10 adoption, 0/6 false restraint calls) at higher total token spend. See all 6 graphs, competitor head-to-heads, and exact tables on <a href="benchmarks.html">benchmarks.html</a> and <a href="compare.html">compare.html</a>.
+          Plain lexical search stays near grep parity (&minus;3.8% uncached, +9.8% total tokens); separate voluntary (unforced) Codex CLI trials improved pass rate from 14/16 to 16/16 (10/10 voluntary CLI adoption, 0/6 false restraint calls) at higher total token spend. MCP-transport trials are tracked separately. See all 6 graphs, competitor head-to-heads, and exact tables on <a href="benchmarks.html">benchmarks.html</a> and <a href="compare.html">compare.html</a>.
         </p>
       </div>
 
