@@ -68,14 +68,15 @@ pub fn analyze(
     // Confidence mix of the edges that pulled each affected node into the
     // blast radius, accumulated for the PR-level risk band below.
 
-
     while let Some((node_id, hop)) = queue.pop_front() {
         if hop >= depth {
             continue;
         }
         if let Some(callers) = reverse_calls.get(&node_id) {
             for (caller_id, confidence) in callers {
-                if !changed_ids.contains(caller_id) && record_path(&mut visited, caller_id, hop + 1, *confidence) {
+                if !changed_ids.contains(caller_id)
+                    && record_path(&mut visited, caller_id, hop + 1, *confidence)
+                {
                     if let Some(&node) = node_map.get(caller_id) {
                         // This affected node's own direct-caller fan-in: a
                         // hub that's itself widely called makes the cascade
@@ -123,9 +124,16 @@ fn strength(c: EdgeConfidence) -> u8 {
 
 // BFS guarantees first discovery at minimum distance. A later edge at
 // the same distance can improve confidence without re-enqueueing the node.
-fn record_path(paths: &mut HashMap<NodeId, (u8, EdgeConfidence)>, id: &NodeId, hop: u8, confidence: EdgeConfidence) -> bool {
+fn record_path(
+    paths: &mut HashMap<NodeId, (u8, EdgeConfidence)>,
+    id: &NodeId,
+    hop: u8,
+    confidence: EdgeConfidence,
+) -> bool {
     if let Some((distance, best)) = paths.get_mut(id) {
-        if hop == *distance && strength(confidence) > strength(*best) { *best = confidence; }
+        if hop == *distance && strength(confidence) > strength(*best) {
+            *best = confidence;
+        }
         return false;
     }
     paths.insert(id.clone(), (hop, confidence));
@@ -174,18 +182,23 @@ fn build_reverse_calls(
 ) -> HashMap<NodeId, Vec<(NodeId, EdgeConfidence)>> {
     let mut reverse_calls: HashMap<NodeId, Vec<(NodeId, EdgeConfidence)>> = HashMap::new();
     let mut strongest = HashMap::new();
-    for edge in base_edges.iter().chain(head_edges).filter(|edge| edge.kind == EdgeKind::Calls) {
-        let entry = strongest.entry((&edge.src, &edge.dst)).or_insert(edge.confidence);
-        if strength(edge.confidence) > strength(*entry) { *entry = edge.confidence; }
-    }
-    for ((src,dst),confidence) in strongest {
-        reverse_calls.entry(dst.clone()).or_default().push((src.clone(),confidence));
-    }
-    reverse_calls
-                .entry(edge.dst.clone())
-                .or_default()
-                .push((edge.src.clone(), edge.confidence));
+    for edge in base_edges
+        .iter()
+        .chain(head_edges)
+        .filter(|edge| edge.kind == EdgeKind::Calls)
+    {
+        let entry = strongest
+            .entry((&edge.src, &edge.dst))
+            .or_insert(edge.confidence);
+        if strength(edge.confidence) > strength(*entry) {
+            *entry = edge.confidence;
         }
+    }
+    for ((src, dst), confidence) in strongest {
+        reverse_calls
+            .entry(dst.clone())
+            .or_default()
+            .push((src.clone(), confidence));
     }
     reverse_calls
 }
@@ -293,12 +306,12 @@ mod tests {
     fn confidence_uses_strongest_edge_at_shortest_distance() {
         use EdgeConfidence::*;
         let id = NodeId::new();
-        for (first,second) in [(Inferred,Resolved),(Resolved,Inferred)] {
+        for (first, second) in [(Inferred, Resolved), (Resolved, Inferred)] {
             let mut paths = HashMap::new();
-            assert!(record_path(&mut paths,&id,1,first));
-            assert!(!record_path(&mut paths,&id,1,second));
-            assert!(!record_path(&mut paths,&id,2,Extracted));
-            assert_eq!(paths[&id],(1,Resolved));
+            assert!(record_path(&mut paths, &id, 1, first));
+            assert!(!record_path(&mut paths, &id, 1, second));
+            assert!(!record_path(&mut paths, &id, 2, Extracted));
+            assert_eq!(paths[&id], (1, Resolved));
         }
     }
 
@@ -306,14 +319,14 @@ mod tests {
     fn stable_mixed_changes_before_paging() {
         let source = test_node("added_caller");
         let mut diff = GraphDiff {
-            added_nodes:(0..60).map(|i| test_node(&format!("n{i}"))).collect(),
-            added_edges:vec![Edge::call(source.id.clone(), NodeId::new(), 1)],
+            added_nodes: (0..60).map(|i| test_node(&format!("n{i}"))).collect(),
+            added_edges: vec![Edge::call(source.id.clone(), NodeId::new(), 1)],
             ..GraphDiff::default()
         };
-        let nodes=changed_nodes_from_diff(diff.clone(), &[], std::slice::from_ref(&source));
+        let nodes = changed_nodes_from_diff(diff.clone(), &[], std::slice::from_ref(&source));
         diff.added_nodes.reverse();
-        assert_eq!(nodes.len(),61);
-        assert_eq!(nodes,changed_nodes_from_diff(diff, &[], &[source]));
+        assert_eq!(nodes.len(), 61);
+        assert_eq!(nodes, changed_nodes_from_diff(diff, &[], &[source]));
     }
 
     #[test]

@@ -426,7 +426,13 @@ impl BranchCache {
         };
         if let Some(branch) = self.get(&key, now) {
             let head = key.head.map(|oid| oid.to_string());
-            return Some((CheckoutState { branch: branch.to_owned(), head }, true));
+            return Some((
+                CheckoutState {
+                    branch: branch.to_owned(),
+                    head,
+                },
+                true,
+            ));
         }
         match resolve_checkout(root) {
             Some((key, state)) => {
@@ -699,8 +705,7 @@ pub(crate) fn sync_commit(
         );
     }
     anyhow::ensure!(
-        indexed_head == head
-            && current_branch(root).as_deref() == Some(branch),
+        indexed_head == head && current_branch(root).as_deref() == Some(branch),
         "checkout changed during commit synchronization"
     );
     super::readiness::remove_overlay_checkpoint(root, branch)?;
@@ -970,7 +975,10 @@ mod tests {
         commit(&repo);
         let moved = head_key(tmp.path()).expect("key");
         assert!(cache.get(&moved, start).is_none());
-        let switched = HeadKey { symbolic: Some(b"refs/heads/other".to_vec()), ..key.clone() };
+        let switched = HeadKey {
+            symbolic: Some(b"refs/heads/other".to_vec()),
+            ..key.clone()
+        };
         assert!(cache.get(&switched, start).is_none());
         cache.invalidate();
         assert!(cache.get(&key, start).is_none());
