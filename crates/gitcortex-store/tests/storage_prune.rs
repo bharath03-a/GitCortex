@@ -381,3 +381,38 @@ fn revived_worktree_and_replaced_backup_survive_stale_plan() {
         .items
         .is_empty());
 }
+
+#[test]
+fn unknown_directory_without_graph_is_never_a_store_candidate() {
+    let guard = StoreRootGuard::new();
+    let dir = guard.root().join("unrecognized");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("sentinel"), []).unwrap();
+    let policy = PrunePolicy {
+        unknown_older_than_days: Some(0),
+        ..PrunePolicy::default()
+    };
+    assert!(plan_prune(guard.root(), &policy).unwrap().items.is_empty());
+}
+
+#[test]
+fn changed_unknown_graph_survives_old_plan() {
+    let guard = StoreRootGuard::new();
+    let dir = guard.root().join("unrecognized");
+    fs::create_dir(&dir).unwrap();
+    let graph = dir.join("graph.kuzu");
+    fs::write(&graph, b"old").unwrap();
+    File::open(&graph)
+        .unwrap()
+        .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(123456))
+        .unwrap();
+    let policy = PrunePolicy {
+        unknown_older_than_days: Some(30),
+        ..PrunePolicy::default()
+    };
+    let plan = plan_prune(guard.root(), &policy).unwrap();
+    assert_eq!(plan.items.len(), 1);
+    fs::write(&graph, b"new").unwrap();
+    assert_eq!(apply_prune(&plan).unwrap().removed, 0);
+    assert_eq!(fs::read(graph).unwrap(), b"new");
+}

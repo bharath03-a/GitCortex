@@ -512,13 +512,17 @@ fn is_pre_compact_leftover(file_name: &str) -> bool {
 }
 
 fn unknown_dir_reference_mtime(dir: &Path) -> Option<std::time::SystemTime> {
-    let graph = dir.join("graph.kuzu");
-    if let Ok(meta) = fs::metadata(&graph) {
-        if let Ok(modified) = meta.modified() {
-            return Some(modified);
-        }
+    // A directory timestamp alone is not evidence of a GCX store. Avoid
+    // following symlinks or treating unreadable metadata as missing.
+    if !matches!(fs::symlink_metadata(dir.join("repo.json")), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    {
+        return None;
     }
-    fs::metadata(dir).ok().and_then(|m| m.modified().ok())
+    let graph = fs::symlink_metadata(dir.join("graph.kuzu")).ok()?;
+    if !graph.is_file() {
+        return None;
+    }
+    graph.modified().ok()
 }
 
 fn is_older_than_days(mtime: std::time::SystemTime, days: u32, now: std::time::SystemTime) -> bool {
@@ -676,7 +680,8 @@ pub fn apply_prune(plan: &PrunePlan) -> Result<PruneReport> {
             // Lock creation adds an empty file. Compare the current inventory,
             // including Git reachability, before removing a directory.
             if inspect_repo_dir(target)? != *usage
-                || (usage.status == RepoStatus::Unknown && target.join("repo.json").try_exists()?)
+                || (usage.status == RepoStatus::Unknown
+                    && unknown_dir_reference_mtime(target).is_none())
             {
                 report.skipped_changed.push(target.clone());
                 continue;

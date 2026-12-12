@@ -91,6 +91,12 @@ def exercise(root, binary):
         raw = run(binary, "blast-radius", "--base", base, "--head", refs[branch],
                   "--format", "json").stdout
         cli[branch] = json.loads(raw)
+        report = cli[branch]
+        required = {"left": ("auth/api.go", "Validate"), "right": ("new.go", "Added"),
+                    "control": ("new.go", "Added")}[branch]
+        found = {(node["file"], node["name"]) for node in report["changed_nodes"]}
+        if (report["base"], report["head"]) != (base, refs[branch]) or required not in found:
+            raise RuntimeError(f"missing exact declaration {required} for {branch}: {report}")
     child = subprocess.Popen([binary, "serve"], cwd=repo, env=env, text=True,
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     try:
