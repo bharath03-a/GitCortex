@@ -4,10 +4,12 @@ Git Trace2 counts processes, not CPU. Compare matched binaries on the same host.
 Run only with a local binary you trust. No repository or model downloads.
 """
 import argparse
+import ctypes
 import json
 import os
 from pathlib import Path
 import select
+import sys
 import subprocess
 import tempfile
 import time
@@ -27,6 +29,24 @@ def request(client, method, params, number=None):
     if reply.get("id") != number or "result" not in reply:
         raise ValueError(reply)
     return reply["result"]
+
+
+def cpu_seconds(pids):
+    """Darwin rusage_info_v2 CPU ticks, including reaped Git child CPU."""
+    if sys.platform != "darwin":
+        return None
+    lib = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    timebase = (ctypes.c_uint32 * 2)()
+    if ctypes.CDLL(None).mach_timebase_info(ctypes.byref(timebase)) != 0:
+        raise RuntimeError("unable to read mach timebase")
+    ticks = 0
+    for pid in pids:
+        # sys/resource.h defines a 16-byte UUID followed by 18 uint64 fields.
+        usage = (ctypes.c_uint64 * 20)()
+        if lib.proc_pid_rusage(pid, 2, ctypes.byref(usage)) != 0:
+            raise OSError(ctypes.get_errno(), "cannot sample MCP process")
+        ticks += usage[2] + usage[3] + usage[12] + usage[13]
+    return ticks * timebase[0] / timebase[1] / 1e9
 
 
 def replay(binary, count, seconds, files):
@@ -71,17 +91,25 @@ def replay(binary, count, seconds, files):
             time.sleep(5)
             if not trace.is_file() or not trace.stat().st_size:
                 raise RuntimeError("Git Trace2 unavailable")
+            owners = {int(lock.read_text().split()[1]) for lock in store.rglob("serve.lock")
+                      if lock.read_text().startswith("pid ")}
+            if len(owners) != count:
+                raise RuntimeError(f"expected {count} daemon owners, got {len(owners)}")
+            processes = owners | {client.pid for client in clients}
+            before = cpu_seconds(processes)
             offset = trace.stat().st_size
             start = time.monotonic()
             time.sleep(seconds)
             elapsed = time.monotonic() - start
+            after = cpu_seconds(processes)
+            percent = None if before is None else (after - before) * 100 / elapsed
             with trace.open("rb") as stream:
                 stream.seek(offset)
                 events = [json.loads(row) for row in stream if row.endswith(b"\n")]
             for client in clients:
                 request(client, "tools/list", {}, 3)
             sizes = [p.stat() for p in store.rglob("*") if p.is_file() and not p.is_symlink()]
-            return dict(version=version, worktrees=count, files=files, seconds=elapsed,
+            return dict(version=version, cpu_percent_one_core=percent, worktrees=count, files=files, seconds=elapsed,
                         git_starts=sum(e.get("event") == "start" for e in events),
                         apparent_bytes=sum(s.st_size for s in sizes),
                         allocated_bytes=sum(s.st_blocks * 512 for s in sizes))
