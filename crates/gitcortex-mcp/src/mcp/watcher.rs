@@ -29,8 +29,8 @@ fn next_probe_period(period: Duration, active: bool) -> Duration {
     }
 }
 
-/// Quiet, healthy checkouts check HEAD at most every `MIN_IDLE_PROBE` and
-/// sources every `probe_period`; any event, pending work or degraded state
+/// Quiet, healthy checkouts check HEAD and the polled `.gitcortex/ignore` at
+/// most every `MIN_IDLE_PROBE` and sources every `probe_period`; any event, pending work or degraded state
 /// keeps every debounce tick live.
 fn skip_quiet_tick(
     healthy_idle: bool,
@@ -277,15 +277,15 @@ async fn run_watcher(
                 if rescan.load(Ordering::Acquire) || events_pending.load(Ordering::Acquire) {
                     branch_cache.invalidate();
                 }
-                let rules = super::ignore_rules::rules_hash(&repo_root).ok();
-                let rules_changed = applied_rules.as_ref().is_some_and(|applied| applied != &rules);
-                let healthy_idle = !rules_changed && previous_scope.is_some() && pending.is_empty()
+                let healthy_idle = previous_scope.is_some() && pending.is_empty()
                     && first_event.is_none() && !unhealthy.load(Ordering::Acquire)
                     && !events_pending.load(Ordering::Acquire) && !rescan.load(Ordering::Acquire);
                 if skip_quiet_tick(healthy_idle, last_head_probe.elapsed(), last_probe.elapsed(), probe_period) {
                     continue;
                 }
                 last_head_probe = Instant::now();
+                let rules = super::ignore_rules::rules_hash(&repo_root).ok();
+                let rules_changed = applied_rules.as_ref().is_some_and(|applied| applied != &rules);
                 let Some((CheckoutState { branch: current, head: Some(head) }, cached)) =
                     branch_cache.resolve(&repo_root, Instant::now())
                 else {
