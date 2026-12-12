@@ -24,6 +24,11 @@ const CLIENT_IDLE_TIMEOUT: Duration = Duration::from_millis(500);
 /// How long an idle daemon outlives its clients to finish a branch index. Past
 /// this the job is abandoned: its dirty marker keeps the key from reading ready.
 const TREE_JOB_DRAIN_CAP: Duration = Duration::from_secs(600);
+/// Bounds how long a quiet daemon waits on a due cleanup before exiting.
+const SHUTDOWN_GC_TIMEOUT: Duration = Duration::from_secs(10);
+/// Caps Kuzu table drops per run so a cleanup the shutdown wait gives up on
+/// still finishes promptly; the remainder stays due.
+const MAX_BRANCH_DROPS_PER_RUN: usize = 8;
 
 struct SocketGuard {
     path: PathBuf,
@@ -174,10 +179,35 @@ async fn accept_until_idle(
     handler: GitCortexServer,
     drain_cap: Duration,
 ) -> Result<()> {
+    let gc_handler = handler.clone();
+    accept_until_idle_with(
+        listener,
+        handler,
+        drain_cap,
+        SHUTDOWN_GC_TIMEOUT,
+        move || {
+            tokio::spawn(attempt_branch_maintenance(
+                gc_handler.repo_root().to_owned(),
+                gc_handler.store_context().store,
+            ))
+        },
+    )
+    .await
+}
+
+async fn accept_until_idle_with(
+    listener: tokio::net::UnixListener,
+    handler: GitCortexServer,
+    drain_cap: Duration,
+    gc_timeout: Duration,
+    start_gc: impl FnOnce() -> tokio::task::JoinHandle<maintenance::Outcome>,
+) -> Result<()> {
     let clients = Arc::new(AtomicUsize::new(0));
     let changed = Arc::new(tokio::sync::Notify::new());
     let mut ever_connected = false;
     let mut draining_since = None;
+    let mut start_gc = Some(start_gc);
+    let mut shutdown_gc = ShutdownGc::NotStarted;
 
     loop {
         let idle_timeout = if ever_connected {
@@ -194,10 +224,27 @@ async fn accept_until_idle(
                     spawn_client(handler.clone(), stream, clients.clone(), changed.clone());
                 }
                 _ = changed.notified() => {}
+                outcome = shutdown_gc.finish() => {
+                    log_shutdown_maintenance(&outcome);
+                    shutdown_gc = ShutdownGc::Finished;
+                }
                 _ = tokio::time::sleep(idle_timeout) => {
                     if clients.load(Ordering::Acquire) == 0 {
                         if !handler.has_active_tree_job() {
-                            break;
+                            // Cleanup runs while the socket still accepts, so a
+                            // client arriving meanwhile is served by this
+                            // daemon instead of racing a new one for the store.
+                            match (&shutdown_gc, start_gc.take()) {
+                                (ShutdownGc::NotStarted, Some(start)) => {
+                                    shutdown_gc = ShutdownGc::Running {
+                                        deadline: tokio::time::Instant::now() + gc_timeout,
+                                        task: start(),
+                                    };
+                                }
+                                (ShutdownGc::Running { .. }, _) => {}
+                                _ => break,
+                            }
+                            continue;
                         }
                         let since = *draining_since.get_or_insert_with(std::time::Instant::now);
                         if since.elapsed() >= drain_cap {
@@ -219,6 +266,49 @@ async fn accept_until_idle(
         }
     }
     Ok(())
+}
+
+/// Due branch cleanup on a graceful exit, so short sessions that never reach
+/// the periodic tick still get retention.
+enum ShutdownGc {
+    NotStarted,
+    Running {
+        deadline: tokio::time::Instant,
+        task: tokio::task::JoinHandle<maintenance::Outcome>,
+    },
+    Finished,
+}
+
+impl ShutdownGc {
+    /// Resolves once a running cleanup ends or its deadline passes; pending otherwise.
+    async fn finish(&mut self) -> maintenance::Outcome {
+        let Self::Running { deadline, task } = self else {
+            return std::future::pending().await;
+        };
+        match tokio::time::timeout_at(*deadline, task).await {
+            Ok(Ok(outcome)) => outcome,
+            Ok(Err(_)) => maintenance::Outcome::Failed("branch cleanup task failed".to_owned()),
+            Err(_) => maintenance::Outcome::Failed("branch cleanup timed out".to_owned()),
+        }
+    }
+}
+
+// Logs carry no repository paths.
+fn log_shutdown_maintenance(outcome: &maintenance::Outcome) {
+    match outcome {
+        maintenance::Outcome::Completed { dropped } => {
+            tracing::info!(dropped, "shutdown branch cleanup completed")
+        }
+        maintenance::Outcome::SkippedBusy => {
+            tracing::info!("shutdown branch cleanup skipped: store busy")
+        }
+        maintenance::Outcome::Failed(error) => {
+            tracing::warn!(%error, "shutdown branch cleanup failed")
+        }
+        maintenance::Outcome::SkippedNotDue => {
+            tracing::debug!("shutdown branch cleanup not due")
+        }
+    }
 }
 
 fn spawn_client(
@@ -263,7 +353,6 @@ fn spawn_client(
 /// Run existing retention policy through the process that already owns Kuzu.
 fn spawn_branch_maintenance(repo_root: &Path, handler: &GitCortexServer) {
     let repo_root = repo_root.to_owned();
-    let repo_id = branch::storage_repo_id(&repo_root);
     let store = Arc::downgrade(&handler.store_context().store);
     tokio::spawn(async move {
         let mut status = maintenance::Status::default();
@@ -273,29 +362,36 @@ fn spawn_branch_maintenance(repo_root: &Path, handler: &GitCortexServer) {
             let Some(store) = store.upgrade() else {
                 return;
             };
-            let repo_root = repo_root.clone();
-            let repo_id = repo_id.clone();
-            let outcome = tokio::task::spawn_blocking(move || {
-                let due = gitcortex_store::meta::branch_gc_due_now(&repo_id);
-                maintenance::attempt_with_store(&store, due, |store| {
-                    maintain_branches(&repo_root, store)
-                })
-            })
-            .await
-            .unwrap_or_else(|error| {
-                let reason = if error.is_panic() {
-                    "panicked"
-                } else {
-                    "cancelled"
-                };
-                maintenance::Outcome::Failed(format!("branch cleanup task {reason}"))
-            });
+            let outcome = attempt_branch_maintenance(repo_root.clone(), store).await;
             let (next, next_delay) = status.record(outcome, maintenance::now_unix());
             log_maintenance(&next, next_delay);
             status = next;
             delay = next_delay;
         }
     });
+}
+
+/// The one cleanup path shared by periodic and shutdown maintenance.
+async fn attempt_branch_maintenance(
+    repo_root: PathBuf,
+    store: Arc<std::sync::Mutex<gitcortex_store::kuzu::KuzuGraphStore>>,
+) -> maintenance::Outcome {
+    tokio::task::spawn_blocking(move || {
+        maintenance::attempt_with_store(
+            &store,
+            |store| gitcortex_store::meta::branch_gc_due_now(store.repo_id()),
+            |store| maintain_branches(&repo_root, store),
+        )
+    })
+    .await
+    .unwrap_or_else(|error| {
+        let reason = if error.is_panic() {
+            "panicked"
+        } else {
+            "cancelled"
+        };
+        maintenance::Outcome::Failed(format!("branch cleanup task {reason}"))
+    })
 }
 
 // Logs carry no repository paths.
@@ -333,8 +429,20 @@ fn maintain_branches(
     repo_root: &Path,
     store: &mut gitcortex_store::kuzu::KuzuGraphStore,
 ) -> Result<usize> {
-    let report = super::branch_gc::prune_stale_branches(repo_root, store)?;
-    gitcortex_store::meta::mark_branch_gc_now(store.repo_id())?;
+    maintain_branches_bounded(repo_root, store, MAX_BRANCH_DROPS_PER_RUN)
+}
+
+fn maintain_branches_bounded(
+    repo_root: &Path,
+    store: &mut gitcortex_store::kuzu::KuzuGraphStore,
+    max_drops: usize,
+) -> Result<usize> {
+    let (report, more) =
+        super::branch_gc::prune_stale_branches_bounded(repo_root, store, max_drops)?;
+    // Stay due so the next run continues where this one stopped.
+    if !more {
+        gitcortex_store::meta::mark_branch_gc_now(store.repo_id())?;
+    }
     Ok(report.dropped.len())
 }
 
@@ -598,9 +706,11 @@ mod tests {
             }
             git(repo.path(), &["branch", "-D", "to-delete"]);
             let held = context.store.lock().expect("owner holds store");
-            let outcome = maintenance::attempt_with_store(&context.store, true, |store| {
-                maintain_branches(repo.path(), store)
-            });
+            let outcome = maintenance::attempt_with_store(
+                &context.store,
+                |_| panic!("due-ness is checked under the lock"),
+                |store| maintain_branches(repo.path(), store),
+            );
             assert_eq!(outcome, maintenance::Outcome::SkippedBusy);
             assert!(held.last_indexed_sha("to-delete").unwrap().is_some());
             let repo_id = held.repo_id().to_owned();
@@ -695,6 +805,269 @@ mod tests {
                 .expect("daemon");
             assert!(idling.handler.has_active_tree_job());
             drop(idling.permit);
+        });
+    }
+
+    /// Daemon handler with live `main`, deleted stale `to-delete`, and an
+    /// immutable commit snapshot, all indexed.
+    fn seed_stale_branch(repo: &Path) -> (GitCortexServer, String) {
+        let sha = commit_file(repo, "fixture.rs", "fn target() {}\n", "base");
+        git(repo, &["branch", "to-delete"]);
+        let handler = GitCortexServer::new_daemon(repo).expect("server");
+        {
+            let context = handler.store_context();
+            let mut store = context.store.lock().expect("store");
+            for name in ["main", "to-delete", sha.as_str()] {
+                super::super::tree_jobs::apply_tree_index(repo, &mut *store, name, &sha)
+                    .expect("index branch");
+            }
+        }
+        git(repo, &["branch", "-D", "to-delete"]);
+        (handler, sha)
+    }
+
+    fn indexed_sha(handler: &GitCortexServer, name: &str) -> Option<String> {
+        let store = handler.store_context().store;
+        let store = store.lock().expect("store");
+        store.last_indexed_sha(name).expect("lookup")
+    }
+
+    async fn connect_compact_client(
+        path: &Path,
+    ) -> rmcp::service::RunningService<rmcp::RoleClient, ()> {
+        let mut stream = tokio::net::UnixStream::connect(path)
+            .await
+            .expect("connect");
+        stream.write_all(&[COMPACT_MODE]).await.expect("mode");
+        ().serve(stream).await.expect("client")
+    }
+
+    struct Listening {
+        daemon: tokio::task::JoinHandle<Result<()>>,
+        path: PathBuf,
+        _socket: tempfile::TempDir,
+    }
+
+    fn listen(handler: &GitCortexServer) -> Listening {
+        let socket = tempfile::tempdir_in("/tmp").expect("socket dir");
+        let path = socket.path().join("mcp.sock");
+        let listener = tokio::net::UnixListener::bind(&path).expect("bind");
+        let daemon = tokio::spawn(accept_until_idle(
+            listener,
+            handler.clone(),
+            TREE_JOB_DRAIN_CAP,
+        ));
+        Listening {
+            daemon,
+            path,
+            _socket: socket,
+        }
+    }
+
+    async fn exits(daemon: tokio::task::JoinHandle<Result<()>>) {
+        tokio::time::timeout(DEADLINE, daemon)
+            .await
+            .expect("daemon exits")
+            .expect("task")
+            .expect("daemon");
+    }
+
+    #[test]
+    fn short_daemon_session_prunes_due_stale_branches_on_graceful_shutdown() {
+        run_async(|repo| async move {
+            let (handler, sha) = seed_stale_branch(repo.path());
+            let repo_id = branch::storage_repo_id(repo.path());
+            assert!(gitcortex_store::meta::branch_gc_due_now(&repo_id));
+            spawn_branch_maintenance(repo.path(), &handler);
+            let daemon = listen(&handler);
+
+            let client = connect_compact_client(&daemon.path).await;
+            tokio::time::sleep(CLIENT_IDLE_TIMEOUT * 2).await;
+            assert!(
+                gitcortex_store::meta::branch_gc_due_now(&repo_id),
+                "branch GC must not fire while a short session is open"
+            );
+            assert_eq!(indexed_sha(&handler, "to-delete"), Some(sha.clone()));
+
+            client.cancel().await.expect("cancel");
+            exits(daemon.daemon).await;
+            assert_eq!(indexed_sha(&handler, "to-delete"), None);
+            assert_eq!(indexed_sha(&handler, "main"), Some(sha.clone()));
+            assert_eq!(indexed_sha(&handler, &sha), Some(sha.clone()));
+            assert!(!gitcortex_store::meta::branch_gc_due_now(&repo_id));
+        });
+    }
+
+    #[test]
+    fn graceful_shutdown_skips_branch_gc_when_not_due() {
+        run_async(|repo| async move {
+            let (handler, sha) = seed_stale_branch(repo.path());
+            let repo_id = branch::storage_repo_id(repo.path());
+            gitcortex_store::meta::mark_branch_gc_now(&repo_id).expect("mark gc");
+            let daemon = listen(&handler);
+            let client = connect_compact_client(&daemon.path).await;
+            client.cancel().await.expect("cancel");
+            exits(daemon.daemon).await;
+            assert_eq!(indexed_sha(&handler, "to-delete"), Some(sha));
+        });
+    }
+
+    #[test]
+    fn abandoned_drain_shutdown_skips_branch_gc() {
+        run_async(|repo| async move {
+            let repo_id = branch::storage_repo_id(repo.path());
+            let idling = client_leaves_during_job(repo, Duration::from_millis(1)).await;
+            assert!(gitcortex_store::meta::branch_gc_due_now(&repo_id));
+            exits(idling.daemon).await;
+            assert!(idling.handler.has_active_tree_job());
+            assert!(
+                gitcortex_store::meta::branch_gc_due_now(&repo_id),
+                "branch GC must not run after an abandoned drain"
+            );
+            drop(idling.permit);
+        });
+    }
+
+    #[test]
+    fn graceful_shutdown_skips_busy_store_without_blocking() {
+        run_async(|repo| async move {
+            let (handler, sha) = seed_stale_branch(repo.path());
+            let repo_id = branch::storage_repo_id(repo.path());
+            let daemon = listen(&handler);
+            let client = connect_compact_client(&daemon.path).await;
+            let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+            let holder_store = handler.store_context().store;
+            let holder = std::thread::spawn(move || {
+                let _held = holder_store.lock().expect("hold store lock");
+                let _ = locked_tx.send(());
+                let _ = release_rx.blocking_recv();
+            });
+            locked_rx.await.expect("lock acquired");
+            client.cancel().await.expect("cancel");
+            exits(daemon.daemon).await;
+            let _ = release_tx.send(());
+            holder.join().expect("lock holder exited");
+            assert!(
+                gitcortex_store::meta::branch_gc_due_now(&repo_id),
+                "skipped GC must stay due for a later session"
+            );
+            assert_eq!(indexed_sha(&handler, "to-delete"), Some(sha));
+        });
+    }
+
+    #[test]
+    fn shutdown_does_not_rerun_gc_after_periodic_maintenance() {
+        run_async(|repo| async move {
+            let (handler, sha) = seed_stale_branch(repo.path());
+            let daemon = listen(&handler);
+            let client = connect_compact_client(&daemon.path).await;
+            let outcome =
+                attempt_branch_maintenance(repo.path().to_owned(), handler.store_context().store)
+                    .await;
+            assert_eq!(outcome, maintenance::Outcome::Completed { dropped: 1 });
+            {
+                let store = handler.store_context().store;
+                let mut store = store.lock().expect("store");
+                git(repo.path(), &["branch", "after-periodic"]);
+                super::super::tree_jobs::apply_tree_index(
+                    repo.path(),
+                    &mut *store,
+                    "after-periodic",
+                    &sha,
+                )
+                .expect("index branch");
+            }
+            git(repo.path(), &["branch", "-D", "after-periodic"]);
+            client.cancel().await.expect("cancel");
+            exits(daemon.daemon).await;
+            assert_eq!(indexed_sha(&handler, "after-periodic"), Some(sha));
+        });
+    }
+
+    #[test]
+    fn socket_keeps_serving_while_shutdown_gc_runs() {
+        run_async(|repo| async move {
+            let handler = GitCortexServer::new_daemon(repo.path()).expect("server");
+            let socket = tempfile::tempdir_in("/tmp").expect("socket dir");
+            let path = socket.path().join("mcp.sock");
+            let listener = tokio::net::UnixListener::bind(&path).expect("bind");
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+            let daemon = tokio::spawn(accept_until_idle_with(
+                listener,
+                handler.clone(),
+                TREE_JOB_DRAIN_CAP,
+                DEADLINE,
+                move || {
+                    tokio::spawn(async move {
+                        let _ = started_tx.send(());
+                        let _ = release_rx.await;
+                        maintenance::Outcome::Completed { dropped: 0 }
+                    })
+                },
+            ));
+            let first = connect_compact_client(&path).await;
+            first.cancel().await.expect("cancel");
+            started_rx.await.expect("shutdown GC started");
+
+            let second = connect_compact_client(&path).await;
+            second.list_all_tools().await.expect("served during GC");
+            let _ = release_tx.send(());
+            tokio::time::sleep(CLIENT_IDLE_TIMEOUT * 3).await;
+            assert!(
+                !daemon.is_finished(),
+                "daemon must keep a connected client after GC"
+            );
+            second.cancel().await.expect("cancel");
+            exits(daemon).await;
+        });
+    }
+
+    #[test]
+    fn shutdown_gc_wait_is_bounded_by_timeout() {
+        run_async(|repo| async move {
+            let handler = GitCortexServer::new_daemon(repo.path()).expect("server");
+            let socket = tempfile::tempdir_in("/tmp").expect("socket dir");
+            let path = socket.path().join("mcp.sock");
+            let listener = tokio::net::UnixListener::bind(&path).expect("bind");
+            let daemon = tokio::spawn(accept_until_idle_with(
+                listener,
+                handler,
+                TREE_JOB_DRAIN_CAP,
+                Duration::from_millis(50),
+                || tokio::spawn(std::future::pending::<maintenance::Outcome>()),
+            ));
+            let client = connect_compact_client(&path).await;
+            client.cancel().await.expect("cancel");
+            exits(daemon).await;
+        });
+    }
+
+    #[test]
+    fn bounded_maintenance_leaves_gc_due_until_all_stale_branches_drop() {
+        run_async(|repo| async move {
+            let sha = commit_file(repo.path(), "fixture.rs", "fn target() {}\n", "base");
+            let stale = ["gone-a", "gone-b", "gone-c"];
+            let handler = GitCortexServer::new_daemon(repo.path()).expect("server");
+            let store = handler.store_context().store;
+            let mut store = store.lock().expect("store");
+            for name in stale {
+                git(repo.path(), &["branch", name]);
+                super::super::tree_jobs::apply_tree_index(repo.path(), &mut *store, name, &sha)
+                    .expect("index branch");
+                git(repo.path(), &["branch", "-D", name]);
+            }
+            let repo_id = store.repo_id().to_owned();
+            let first = maintain_branches_bounded(repo.path(), &mut store, 2).expect("first");
+            assert_eq!(first, 2);
+            assert!(gitcortex_store::meta::branch_gc_due_now(&repo_id));
+            let second = maintain_branches_bounded(repo.path(), &mut store, 2).expect("second");
+            assert_eq!(second, 1);
+            assert!(!gitcortex_store::meta::branch_gc_due_now(&repo_id));
+            for name in stale {
+                assert!(store.last_indexed_sha(name).expect("lookup").is_none());
+            }
         });
     }
 

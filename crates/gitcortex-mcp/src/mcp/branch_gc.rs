@@ -1,5 +1,5 @@
 //! Shared Git retention rules for daemon, hook, and manual branch GC.
-use std::{collections::HashSet, path::Path};
+use std::{cell::Cell, collections::HashSet, path::Path};
 
 use anyhow::{Context, Result};
 use gitcortex_store::{
@@ -153,6 +153,26 @@ pub fn prune_stale_branches(
 ) -> Result<BranchGcReport> {
     let state = GitKeepState::load(repo_root)?;
     Ok(store.prune_branches(&|entry| state.should_keep(entry))?)
+}
+
+/// Prune at most `max_drops` stale branches. Also returns whether stale
+/// branches remain for a later run.
+pub fn prune_stale_branches_bounded(
+    repo_root: &Path,
+    store: &mut KuzuGraphStore,
+    max_drops: usize,
+) -> Result<(BranchGcReport, bool)> {
+    let state = GitKeepState::load(repo_root)?;
+    let stale = Cell::new(0usize);
+    let report = store.prune_branches(&|entry| {
+        if state.should_keep(entry) {
+            return true;
+        }
+        let seen = stale.get();
+        stale.set(seen + 1);
+        seen >= max_drops
+    })?;
+    Ok((report, stale.get() > max_drops))
 }
 
 #[cfg(test)]

@@ -140,6 +140,10 @@ impl GitCortexServer {
             .unwrap_or_else(|| detect_current_branch(&self.repo_root).unwrap_or_default())
     }
 
+    pub(crate) fn repo_root(&self) -> &Path {
+        &self.repo_root
+    }
+
     /// Whether a branch index is queued or running.
     pub(crate) fn has_active_tree_job(&self) -> bool {
         self.tree_jobs.is_active()
