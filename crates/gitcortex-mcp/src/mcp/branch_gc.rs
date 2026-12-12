@@ -10,6 +10,7 @@ use gitcortex_store::{
 
 pub struct GitKeepState {
     local_branches: HashSet<String>,
+    preserve_detached: bool,
     /// `(worktree_id_8hex, full_head_sha)` for each currently detached worktree.
     detached_heads: Vec<(String, String)>,
 }
@@ -32,10 +33,31 @@ impl GitKeepState {
 
         let wt_out = std::process::Command::new("git")
             .args(["worktree", "list", "--porcelain", "-z"])
+            .env("LC_ALL", "C")
             .current_dir(repo_root)
             .output()
             .context("git worktree list failed")?;
-        if !wt_out.status.success() {
+        // Older Git (including 2.15) rejects -z. Its line-oriented output
+        // cannot represent every worktree path unambiguously. Validate that
+        // the inventory is available, then keep every detached snapshot.
+        if wt_out.status.code() == Some(129)
+            && String::from_utf8_lossy(&wt_out.stderr).contains("unknown switch `z'")
+        {
+            let legacy = std::process::Command::new("git")
+                .args(["worktree", "list", "--porcelain"])
+                .current_dir(repo_root)
+                .output()
+                .context("legacy git worktree list failed")?;
+            if !legacy.status.success() || !legacy.stdout.starts_with(b"worktree ") {
+                anyhow::bail!("legacy git worktree inventory unavailable");
+            }
+            return Ok(Self {
+                local_branches,
+                preserve_detached: true,
+                detached_heads: Vec::new(),
+            });
+        }
+        if !wt_out.status.success() || !wt_out.stdout.starts_with(b"worktree ") {
             anyhow::bail!("git worktree list failed");
         }
         // Treat unreadable inventories as unknown rather than pruning from them.
@@ -64,6 +86,7 @@ impl GitKeepState {
 
         Ok(Self {
             local_branches,
+            preserve_detached: false,
             detached_heads,
         })
     }
@@ -76,6 +99,7 @@ impl GitKeepState {
         match entry.kind {
             BranchKind::Commit => true,
             BranchKind::Branch => false,
+            BranchKind::Detached if self.preserve_detached => true,
             BranchKind::Detached => {
                 if let Some(wt_id) = entry.worktree_id.as_deref() {
                     let short_sha = entry

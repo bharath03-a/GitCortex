@@ -4,6 +4,7 @@ Run from the repository root with a trusted debug or release binary. Set GCX_BIN
 
 ```sh
 python3 scripts/idle_replay.py "$GCX_BIN" --worktrees 3 --files 100 --seconds 35
+python3 scripts/daemon_gc_replay.py "$GCX_BIN"
 python3 scripts/review_fixture.py
 python3 scripts/review_fixture.py --gcx "$GCX_BIN"
 python3 scripts/opencode_smoke.py "$GCX_BIN"

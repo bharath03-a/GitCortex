@@ -669,7 +669,7 @@ It skips symlinks and works without opening or locking the graph database.
 
 The editor daemon checks daily for deleted branch indexes and stale detached
 snapshots. It waits until startup has settled and retries if the store is busy.
-Commit snapshots remain available. Use `gcx storage compact --apply` separately
+Commit snapshots remain available. Older Git versions that reject NUL-delimited worktree listings retain all detached snapshots. An unreadable worktree inventory aborts cleanup. Use `gcx storage compact --apply` separately
 to return unused database pages to the filesystem.
 
 ---
