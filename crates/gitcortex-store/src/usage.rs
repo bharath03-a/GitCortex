@@ -261,8 +261,10 @@ fn classify_repo_status(dir_name: &str, meta: Option<&RepoMeta>) -> RepoStatus {
     let Some(meta) = meta else {
         return RepoStatus::Unknown;
     };
-    if meta.worktree_root.exists() {
-        return RepoStatus::Active;
+    match meta.worktree_root.try_exists() {
+        Ok(true) => return RepoStatus::Active,
+        Err(_) => return RepoStatus::Unreachable,
+        Ok(false) => {}
     }
     match meta.worktree_root.parent() {
         Some(parent) if parent.exists() => RepoStatus::Orphaned,
@@ -459,6 +461,7 @@ impl Default for PrunePolicy {
 /// Dry-run plan produced by [`plan_prune`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrunePlan {
+    identities: std::collections::HashMap<PathBuf, TargetIdentity>,
     pub items: Vec<(RepoUsage, &'static str)>,
     pub bytes: u64,
 }
@@ -468,7 +471,37 @@ pub struct PrunePlan {
 pub struct PruneReport {
     pub removed: u64,
     pub skipped_locked: Vec<PathBuf>,
+    pub skipped_changed: Vec<PathBuf>,
     pub skipped_recovery: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TargetIdentity {
+    #[cfg(unix)]
+    inode: (u64, u64),
+    created: Option<std::time::SystemTime>,
+    graph_modified: Option<std::time::SystemTime>,
+}
+
+fn target_identity(path: &Path, metadata: &fs::Metadata) -> TargetIdentity {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    TargetIdentity {
+        #[cfg(unix)]
+        inode: (metadata.dev(), metadata.ino()),
+        created: metadata.created().ok(),
+        graph_modified: if metadata.is_dir() {
+            fs::symlink_metadata(path.join("graph.kuzu"))
+                .ok()
+                .and_then(|m| m.modified().ok())
+        } else {
+            metadata.modified().ok()
+        },
+    }
+}
+
+fn regular_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
 }
 
 fn is_pre_compact_leftover(file_name: &str) -> bool {
@@ -539,7 +572,7 @@ pub fn plan_prune(root: &Path, policy: &PrunePolicy) -> Result<PrunePlan> {
 
         // Only prune leftover `graph.kuzu.pre-compact-*` payloads when a live
         // `graph.kuzu` is present so crash-recovery backups are never destroyed.
-        if !repo.dir.join("graph.kuzu").exists() {
+        if !regular_file(&repo.dir.join("graph.kuzu")) {
             continue;
         }
         let Ok(entries) = fs::read_dir(&repo.dir) else {
@@ -549,7 +582,7 @@ pub fn plan_prune(root: &Path, policy: &PrunePolicy) -> Result<PrunePlan> {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
-            if is_pre_compact_leftover(&name_str) {
+            if is_pre_compact_leftover(&name_str) && entry.file_type()?.is_file() {
                 leftovers.push(entry.path());
             }
         }
@@ -571,20 +604,31 @@ pub fn plan_prune(root: &Path, policy: &PrunePolicy) -> Result<PrunePlan> {
         }
     }
 
-    Ok(PrunePlan { items, bytes })
+    let mut identities = std::collections::HashMap::new();
+    for (usage, _) in &items {
+        let metadata = fs::symlink_metadata(&usage.dir)?;
+        identities.insert(usage.dir.clone(), target_identity(&usage.dir, &metadata));
+    }
+    Ok(PrunePlan {
+        items,
+        bytes,
+        identities,
+    })
 }
 
-fn try_lock_store_dir(store_dir: &Path) -> Result<Option<Option<fs::File>>> {
+fn try_lock_store_dir(store_dir: &Path) -> Result<Option<fs::File>> {
     let lock_path = store_dir.join("serve.lock");
-    if !lock_path.exists() {
-        return Ok(Some(None));
+    if fs::symlink_metadata(&lock_path).is_ok_and(|m| !m.is_file()) {
+        return Ok(None);
     }
     let file = fs::OpenOptions::new()
         .read(true)
         .write(true)
+        .create(true)
+        .truncate(false)
         .open(&lock_path)?;
     match fs2::FileExt::try_lock_exclusive(&file) {
-        Ok(()) => Ok(Some(Some(file))),
+        Ok(()) => Ok(Some(file)),
         Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
         Err(err) => Err(GitCortexError::Io(err)),
     }
@@ -595,42 +639,49 @@ fn try_lock_store_dir(store_dir: &Path) -> Result<Option<Option<fs::File>>> {
 pub fn apply_prune(plan: &PrunePlan) -> Result<PruneReport> {
     let mut report = PruneReport::default();
 
-    for (usage, _reason) in &plan.items {
+    for (usage, reason) in &plan.items {
         let target = &usage.dir;
-        let meta = match fs::symlink_metadata(target) {
-            Ok(m) => m,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(GitCortexError::Io(err)),
-        };
-
-        let store_dir = if meta.is_dir() {
-            target.as_path()
+        let payload = *reason == "pre-compact backup";
+        let store_dir = if payload {
+            target.parent().unwrap_or(target)
         } else {
-            target.parent().unwrap_or(target.as_path())
+            target
         };
-
+        if !fs::symlink_metadata(store_dir).is_ok_and(|m| m.is_dir()) {
+            report.skipped_changed.push(target.clone());
+            continue;
+        }
         let Some(_lock_guard) = try_lock_store_dir(store_dir)? else {
             report.skipped_locked.push(target.clone());
             continue;
         };
-
-        // The live database may have been moved after planning. Preserve
-        // both backup components if this is now the only recovery copy.
-        if !meta.is_dir()
-            && target
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(is_pre_compact_leftover)
-            && !store_dir.join("graph.kuzu").is_file()
+        let Ok(meta) = fs::symlink_metadata(target) else {
+            report.skipped_changed.push(target.clone());
+            continue;
+        };
+        if plan.identities.get(target) != Some(&target_identity(target, &meta))
+            || (payload && !meta.is_file())
+            || (!payload && !meta.is_dir())
         {
-            report.skipped_recovery.push(target.clone());
+            report.skipped_changed.push(target.clone());
             continue;
         }
-
-        if meta.is_dir() {
-            fs::remove_dir_all(target)?;
-        } else {
+        if payload {
+            if !regular_file(&store_dir.join("graph.kuzu")) {
+                report.skipped_recovery.push(target.clone());
+                continue;
+            }
             fs::remove_file(target)?;
+        } else {
+            // Lock creation adds an empty file. Compare the current inventory,
+            // including Git reachability, before removing a directory.
+            if inspect_repo_dir(target)? != *usage
+                || (usage.status == RepoStatus::Unknown && target.join("repo.json").try_exists()?)
+            {
+                report.skipped_changed.push(target.clone());
+                continue;
+            }
+            fs::remove_dir_all(target)?;
         }
         report.removed = report.removed.saturating_add(usage.bytes);
     }

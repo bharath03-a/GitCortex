@@ -224,6 +224,12 @@ fn run_prune(
         paint(header_style(), "pruned:"),
         paint(name_style(), &format_bytes(report.removed)),
     );
+    if !report.skipped_changed.is_empty() {
+        println!(
+            "Skipped {} changed prune target(s). Run the preview again.",
+            report.skipped_changed.len()
+        );
+    }
     if !report.skipped_recovery.is_empty() {
         println!(
             "Preserved {} compaction backup file(s) because the live database is missing.",

@@ -513,11 +513,19 @@ mod tests {
     fn daemon_maintenance_prunes_only_confirmed_stale_branches() {
         run_async(|repo| async move {
             let sha = commit_file(repo.path(), "fixture.rs", "fn target() {}\n", "base");
-            git(repo.path(), &["branch", "to-delete"]);
+            for name in ["to-delete", "deadbeef", "detached_deadbeef_cafebabe"] {
+                git(repo.path(), &["branch", name]);
+            }
             let handler = GitCortexServer::new_daemon(repo.path()).expect("server");
             let context = handler.store_context();
             let mut store = context.store.lock().expect("store");
-            for name in ["main", "to-delete", sha.as_str()] {
+            for name in [
+                "main",
+                "to-delete",
+                "deadbeef",
+                "detached_deadbeef_cafebabe",
+                sha.as_str(),
+            ] {
                 super::super::tree_jobs::apply_tree_index(repo.path(), &mut *store, name, &sha)
                     .expect("index branch");
             }
@@ -532,6 +540,12 @@ mod tests {
                 store.last_indexed_sha(&sha).unwrap().as_deref(),
                 Some(sha.as_str())
             );
+            for name in ["deadbeef", "detached_deadbeef_cafebabe"] {
+                assert_eq!(
+                    store.last_indexed_sha(name).unwrap().as_deref(),
+                    Some(sha.as_str())
+                );
+            }
             assert!(!gitcortex_store::meta::branch_gc_due_now(store.repo_id()));
         });
     }

@@ -26,7 +26,6 @@ impl GitKeepState {
         }
         let local_branches: HashSet<String> = String::from_utf8(refs_out.stdout)?
             .lines()
-            .map(str::trim)
             .filter(|l| !l.is_empty())
             .map(ToOwned::to_owned)
             .collect();
@@ -70,9 +69,13 @@ impl GitKeepState {
     }
 
     pub fn should_keep(&self, entry: &BranchEntry) -> bool {
+        // A valid local ref can look like a detached snapshot key.
+        if self.local_branches.contains(&entry.name) {
+            return true;
+        }
         match entry.kind {
             BranchKind::Commit => true,
-            BranchKind::Branch => self.local_branches.contains(&entry.name),
+            BranchKind::Branch => false,
             BranchKind::Detached => {
                 if let Some(wt_id) = entry.worktree_id.as_deref() {
                     let short_sha = entry

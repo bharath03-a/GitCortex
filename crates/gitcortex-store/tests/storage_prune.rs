@@ -355,3 +355,29 @@ fn unreachable_never_pruned() {
     assert_eq!(report.removed, 0);
     assert!(unreach_dir.exists());
 }
+
+#[test]
+fn revived_worktree_and_replaced_backup_survive_stale_plan() {
+    let guard = StoreRootGuard::new();
+    let repo = tempfile::tempdir().unwrap();
+    let revived = repo.path().join("revived");
+    let orphan = create_store_with_meta(guard.root(), "gone", revived.clone(), b"original");
+    let live = create_store_with_meta(guard.root(), "live", repo.path().to_owned(), b"db");
+    let backup = live.join("graph.kuzu.pre-compact-42");
+    fs::write(&backup, b"old").unwrap();
+    let plan = plan_prune(guard.root(), &PrunePolicy::default()).unwrap();
+    assert_eq!(plan.items.len(), 2);
+    fs::create_dir(revived).unwrap();
+    fs::remove_file(&backup).unwrap();
+    fs::create_dir(&backup).unwrap();
+    fs::write(backup.join("sentinel"), b"keep").unwrap();
+    let report = apply_prune(&plan).unwrap();
+    assert_eq!(report.removed, 0);
+    assert_eq!(report.skipped_changed.len(), 2);
+    assert!(orphan.join("graph.kuzu").is_file());
+    assert!(backup.join("sentinel").is_file());
+    assert!(plan_prune(guard.root(), &PrunePolicy::default())
+        .unwrap()
+        .items
+        .is_empty());
+}
