@@ -27,7 +27,7 @@
       "continuous_episodes"
     ],
     "mcp": [],
-    "mcp_note": "No v0.8.0 MCP-transport agent benchmark traces are archived in this directory. Native MCP lanes (claude-code-mcp, claude-code-unforced, agy-mcp) and host MCP discovery/invocation checks require tools/list and tools/call traces with no CLI fallback and are tracked separately. scripts/opencode_smoke.py is verified against a real OpenCode host; scripts/cline_smoke.py is a harness only, and live Cline MCP verification is pending/unverified (no Cline traces archived)."
+    "mcp_note": "No v0.8.0 MCP-transport agent benchmark traces are archived in this directory. Native MCP lanes (claude-code-mcp, claude-code-unforced, agy-mcp) and host MCP discovery/invocation checks require tools/list and tools/call traces with no CLI fallback and are tracked separately. scripts/opencode_smoke.py is verified against a real OpenCode host; scripts/cline_smoke.py is verified against a real Cline 3.0.76 host (initialize, tools/list, tools/call; loopback stub model, compact surface, no CLI fallback); evidence is kept outside the repository."
   },
   "artifacts": {
     "master.json": {

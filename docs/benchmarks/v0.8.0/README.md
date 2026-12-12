@@ -64,4 +64,4 @@ None of the CLI lanes below establish MCP-transport discovery, MCP adoption, or 
 - Separate MCP records and checks live outside this CLI archive:
   - Historical forced MCP gate: [`../claude-agent-gate-v1.md`](../claude-agent-gate-v1.md) (`claude-code-mcp`, pre-0.8.0).
   - Historical voluntary MCP smoke: [`../unforced-smoke-v1.md`](../unforced-smoke-v1.md) (`claude-code-unforced`, v0.7.6, 0/5 bare adoption).
-  - Local real-host MCP discovery/invocation checks without CLI fallback: [`../local-replay.md`](../local-replay.md) (`scripts/opencode_smoke.py`: verified against a real OpenCode host; `scripts/cline_smoke.py`: harness only, live Cline verification pending/unverified).
+  - Local real-host MCP discovery/invocation checks without CLI fallback: [`../local-replay.md`](../local-replay.md) (`scripts/opencode_smoke.py`: verified against a real OpenCode host; `scripts/cline_smoke.py`: verified against a real Cline 3.0.76 host with a loopback stub model, compact surface only).
