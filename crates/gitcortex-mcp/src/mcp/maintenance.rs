@@ -4,8 +4,10 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-pub const INITIAL_DELAY: Duration = Duration::from_secs(30);
 pub const BASE_PERIOD: Duration = Duration::from_secs(5 * 60);
+/// Retention is daily; keep its Git and store work out of startup, when
+/// attached worktree daemons would otherwise all run it at once.
+pub const INITIAL_DELAY: Duration = BASE_PERIOD;
 pub const MAX_BACKOFF: Duration = Duration::from_secs(6 * 60 * 60);
 
 #[derive(Debug, Clone, PartialEq, Eq)]

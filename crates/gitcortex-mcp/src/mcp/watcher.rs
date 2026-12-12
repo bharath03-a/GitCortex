@@ -29,6 +29,18 @@ fn next_probe_period(period: Duration, active: bool) -> Duration {
     }
 }
 
+/// Quiet, healthy checkouts check HEAD at most every `MIN_IDLE_PROBE` and
+/// sources every `probe_period`; any event, pending work or degraded state
+/// keeps every debounce tick live.
+fn skip_quiet_tick(
+    healthy_idle: bool,
+    since_head_probe: Duration,
+    since_source_probe: Duration,
+    probe_period: Duration,
+) -> bool {
+    healthy_idle && since_head_probe < MIN_IDLE_PROBE && since_source_probe < probe_period
+}
+
 /// Rules file hash; `None` when it could not be read safely.
 type RulesHash = Option<Option<String>>;
 
@@ -193,6 +205,7 @@ async fn run_watcher(
         HashMap::new();
     let mut last_probe = Instant::now();
     let mut probe_period = MIN_IDLE_PROBE;
+    let mut last_head_probe = Instant::now();
     // `.gitcortex/ignore` hash the graph was last reconciled under; events in
     // `.gitcortex/` are not delivered, so rule edits are detected by polling.
     let mut applied_rules: Option<RulesHash> = None;
@@ -264,6 +277,15 @@ async fn run_watcher(
                 if rescan.load(Ordering::Acquire) || events_pending.load(Ordering::Acquire) {
                     branch_cache.invalidate();
                 }
+                let rules = super::ignore_rules::rules_hash(&repo_root).ok();
+                let rules_changed = applied_rules.as_ref().is_some_and(|applied| applied != &rules);
+                let healthy_idle = !rules_changed && previous_scope.is_some() && pending.is_empty()
+                    && first_event.is_none() && !unhealthy.load(Ordering::Acquire)
+                    && !events_pending.load(Ordering::Acquire) && !rescan.load(Ordering::Acquire);
+                if skip_quiet_tick(healthy_idle, last_head_probe.elapsed(), last_probe.elapsed(), probe_period) {
+                    continue;
+                }
+                last_head_probe = Instant::now();
                 let Some((CheckoutState { branch: current, head: Some(head) }, cached)) =
                     branch_cache.resolve(&repo_root, Instant::now())
                 else {
@@ -309,8 +331,6 @@ async fn run_watcher(
                     last_probe = Instant::now();
                 }
                 let due = due || first_event.is_some_and(|first: Instant| first.elapsed() >= Duration::from_millis(MAX_BATCH_MS));
-                let rules = super::ignore_rules::rules_hash(&repo_root).ok();
-                let rules_changed = applied_rules.as_ref().is_some_and(|applied| applied != &rules);
                 let recover = rescan.swap(false, Ordering::AcqRel) || branch_changed || rules_changed;
                 if !recover && !due && !head_changed { continue; }
                 // Cache only gates idle ticks; any write re-verifies via CLI.
@@ -377,16 +397,79 @@ struct CheckoutState {
     head: Option<String>,
 }
 
+/// Detached keys depend on object-id uniqueness, which no ref stamp covers.
 const BRANCH_CACHE_TTL: Duration = Duration::from_secs(30);
+/// Branch keys are stamped; this only bounds inputs outside the stamp, such
+/// as global Git config.
+const BRANCH_CACHE_BACKSTOP: Duration = Duration::from_secs(10 * 60);
 
-/// Cheap in-process HEAD fingerprint: symbolic target plus resolved full id.
+type FileStamp = Option<(u64, u64, i64, i64, i64, i64)>;
+
+fn file_stamp(path: &Path) -> FileStamp {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::symlink_metadata(path).ok()?;
+    Some((
+        m.ino(),
+        m.len(),
+        m.mtime(),
+        m.mtime_nsec(),
+        m.ctime(),
+        m.ctime_nsec(),
+    ))
+}
+
+/// Files that can change `git symbolic-ref --short HEAD` for
+/// `refs/heads/<name>` without moving HEAD: refs that make the short name
+/// ambiguous (git's `ref_rev_parse_rules`, for `<name>` and the `heads/<name>`
+/// fallback), packed refs, reftable, and repository config.
+fn namespace_files(repo: &git2::Repository, symbolic: &[u8]) -> Option<Vec<PathBuf>> {
+    let name = std::str::from_utf8(symbolic.strip_prefix(b"refs/heads/")?).ok()?;
+    let git_dir = repo.path();
+    let common = repo.commondir();
+    let mut files = vec![
+        common.join("packed-refs"),
+        common.join("reftable/tables.list"),
+        common.join("config"),
+        git_dir.join("config.worktree"),
+    ];
+    for short in [name.to_owned(), format!("heads/{name}")] {
+        for candidate in [
+            short.clone(),
+            format!("refs/{short}"),
+            format!("refs/tags/{short}"),
+            format!("refs/heads/{short}"),
+            format!("refs/remotes/{short}"),
+            format!("refs/remotes/{short}/HEAD"),
+        ] {
+            files.push(git_dir.join(&candidate));
+            if common != git_dir {
+                files.push(common.join(&candidate));
+            }
+        }
+    }
+    Some(files)
+}
+
+fn stamps(files: &[PathBuf]) -> Vec<FileStamp> {
+    files.iter().map(|path| file_stamp(path)).collect()
+}
+
+/// Cheap in-process HEAD fingerprint: symbolic target, resolved full id and,
+/// for branches, the ref namespace stamp that decides the short branch key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct HeadKey {
     symbolic: Option<Vec<u8>>,
     head: Option<git2::Oid>,
+    namespace: Option<Vec<FileStamp>>,
 }
 
 fn head_key(root: &Path) -> Option<HeadKey> {
+    probe_head(root).map(|(key, _)| key)
+}
+
+/// HEAD fingerprint plus the files whose unchanged stat proves it unchanged:
+/// the checkout's `.git`, HEAD, the loose branch ref, and the namespace files.
+fn probe_head(root: &Path) -> Option<(HeadKey, Vec<PathBuf>)> {
     // `discover` mirrors git's upward search and resolves a linked worktree's
     // `.git` file to its per-worktree HEAD.
     let repo = git2::Repository::discover(root).ok()?;
@@ -397,7 +480,53 @@ fn head_key(root: &Path) -> Option<HeadKey> {
         .ok()
         .and_then(|resolved| resolved.target())
         .filter(|oid| repo.find_object(*oid, None).is_ok());
-    (symbolic.is_some() || head.is_some()).then_some(HeadKey { symbolic, head })
+    let namespace_files = symbolic
+        .as_deref()
+        .and_then(|target| namespace_files(&repo, target));
+    let namespace = namespace_files.as_deref().map(stamps);
+    let mut watched = vec![root.join(".git"), repo.path().join("HEAD")];
+    if let Some(target) = symbolic.as_deref() {
+        let target = Path::new(std::ffi::OsStr::from_bytes(target));
+        watched.push(repo.path().join(target));
+        watched.push(repo.commondir().join(target));
+        watched.push(repo.commondir().join("packed-refs"));
+    }
+    watched.extend(namespace_files.unwrap_or_default());
+    (symbolic.is_some() || head.is_some()).then_some((
+        HeadKey {
+            symbolic,
+            head,
+            namespace,
+        },
+        watched,
+    ))
+}
+
+/// Reuses the last HEAD fingerprint while every file it was read from is
+/// stat-identical, so quiet ticks do not reopen the repository. Git replaces
+/// refs by rename, so an update always changes the inode or timestamps.
+#[derive(Debug, Default)]
+struct HeadProbe {
+    last: Option<(Vec<PathBuf>, Vec<FileStamp>, HeadKey)>,
+}
+
+impl HeadProbe {
+    fn key(&mut self, root: &Path) -> Option<HeadKey> {
+        if let Some((files, seen, key)) = &self.last {
+            if &stamps(files) == seen {
+                return Some(key.clone());
+            }
+        }
+        self.last = None;
+        let (first, files) = probe_head(root)?;
+        let before = stamps(&files);
+        let (key, _) = probe_head(root)?;
+        // Cache only a read bracketed by identical stamps of a usable checkout.
+        if key == first && before.first().is_some_and(Option::is_some) && stamps(&files) == before {
+            self.last = Some((files, before, key.clone()));
+        }
+        Some(key)
+    }
 }
 
 /// Uncached CLI resolution. Fails closed unless HEAD is identical before and
@@ -417,26 +546,32 @@ fn checkout_state(root: &Path) -> Option<CheckoutState> {
 }
 
 /// Idle-tick only cache of the CLI branch key. Ref-namespace changes that do
-/// not move HEAD (e.g. a colliding tag) are bounded by the TTL fallback.
+/// not move HEAD (e.g. a colliding tag) change the key's namespace stamp.
 #[derive(Debug, Default)]
 struct BranchCache {
     entry: Option<(HeadKey, String, Instant)>,
+    probe: HeadProbe,
 }
 
 impl BranchCache {
     fn invalidate(&mut self) {
         self.entry = None;
+        self.probe = HeadProbe::default();
     }
 
     fn get(&self, key: &HeadKey, now: Instant) -> Option<&str> {
         let (cached, branch, at) = self.entry.as_ref()?;
-        (cached == key && now.saturating_duration_since(*at) < BRANCH_CACHE_TTL)
-            .then_some(branch.as_str())
+        let ttl = if key.namespace.is_some() {
+            BRANCH_CACHE_BACKSTOP
+        } else {
+            BRANCH_CACHE_TTL
+        };
+        (cached == key && now.saturating_duration_since(*at) < ttl).then_some(branch.as_str())
     }
 
     /// Returns the state and whether it came from cache (not CLI-verified).
     fn resolve(&mut self, root: &Path, now: Instant) -> Option<(CheckoutState, bool)> {
-        let Some(key) = head_key(root) else {
+        let Some(key) = self.probe.key(root) else {
             self.invalidate();
             return None;
         };
@@ -859,6 +994,25 @@ mod tests {
     }
 
     #[test]
+    fn only_healthy_idle_ticks_are_throttled() {
+        let short = Duration::from_millis(500);
+        assert!(skip_quiet_tick(true, short, short, MIN_IDLE_PROBE));
+        assert!(!skip_quiet_tick(false, short, short, MIN_IDLE_PROBE));
+        assert!(!skip_quiet_tick(
+            true,
+            MIN_IDLE_PROBE,
+            short,
+            MAX_IDLE_PROBE
+        ));
+        assert!(!skip_quiet_tick(
+            true,
+            short,
+            MAX_IDLE_PROBE,
+            MAX_IDLE_PROBE
+        ));
+    }
+
+    #[test]
     fn checkout_state_reports_branch_and_head() {
         let tmp = tempfile::tempdir().expect("tmp");
         let repo = init_repo(tmp.path(), "feature/x");
@@ -997,7 +1151,8 @@ mod tests {
         cache.resolve(tmp.path(), start).expect("seed");
         let key = head_key(tmp.path()).expect("key");
         assert!(cache.get(&key, start).is_some());
-        assert!(cache.get(&key, start + BRANCH_CACHE_TTL).is_none());
+        assert!(cache.get(&key, start + BRANCH_CACHE_TTL).is_some());
+        assert!(cache.get(&key, start + BRANCH_CACHE_BACKSTOP).is_none());
         commit(&repo);
         let moved = head_key(tmp.path()).expect("key");
         assert!(cache.get(&moved, start).is_none());
@@ -1008,6 +1163,175 @@ mod tests {
         assert!(cache.get(&switched, start).is_none());
         cache.invalidate();
         assert!(cache.get(&key, start).is_none());
+    }
+
+    /// `from_cache == true` means no `git symbolic-ref` subprocess ran.
+    fn resolve_at(cache: &mut BranchCache, root: &Path, at: Instant) -> (String, bool) {
+        let (state, from_cache) = cache.resolve(root, at).expect("resolve");
+        (state.branch, from_cache)
+    }
+
+    #[test]
+    fn idle_branch_cache_spawns_no_git_while_refs_are_unchanged() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let repo = init_repo(tmp.path(), "main");
+        commit(&repo);
+        let mut cache = BranchCache::default();
+        let start = Instant::now();
+        assert_eq!(
+            resolve_at(&mut cache, tmp.path(), start),
+            ("main".into(), false)
+        );
+        for minutes in [1, 3, 9] {
+            let at = start + Duration::from_secs(60 * minutes);
+            assert_eq!(
+                resolve_at(&mut cache, tmp.path(), at),
+                ("main".into(), true)
+            );
+        }
+    }
+
+    #[test]
+    fn idle_branch_cache_detects_loose_tag_collision_without_head_move() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let repo = init_repo(tmp.path(), "foo");
+        commit(&repo);
+        let mut cache = BranchCache::default();
+        let now = Instant::now();
+        assert_eq!(
+            resolve_at(&mut cache, tmp.path(), now),
+            ("foo".into(), false)
+        );
+        git_ok(tmp.path(), &["tag", "foo"]);
+        assert_eq!(
+            resolve_at(&mut cache, tmp.path(), now),
+            ("heads/foo".into(), false)
+        );
+        assert_parity(tmp.path());
+    }
+
+    #[test]
+    fn idle_branch_cache_detects_packed_tag_removal_without_head_move() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let repo = init_repo(tmp.path(), "foo");
+        commit(&repo);
+        git_ok(tmp.path(), &["tag", "foo"]);
+        git_ok(tmp.path(), &["pack-refs", "--all"]);
+        let mut cache = BranchCache::default();
+        let now = Instant::now();
+        assert_eq!(
+            resolve_at(&mut cache, tmp.path(), now),
+            ("heads/foo".into(), false)
+        );
+        assert_eq!(
+            resolve_at(&mut cache, tmp.path(), now),
+            ("heads/foo".into(), true)
+        );
+        git_ok(tmp.path(), &["tag", "-d", "foo"]);
+        assert_eq!(
+            resolve_at(&mut cache, tmp.path(), now),
+            ("foo".into(), false)
+        );
+    }
+
+    #[test]
+    fn idle_branch_cache_detects_remote_collision_in_linked_worktree() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let main_root = tmp.path().join("main");
+        std::fs::create_dir(&main_root).expect("dir");
+        let repo = init_repo(&main_root, "main");
+        commit(&repo);
+        let wt_root = tmp.path().join("wt");
+        repo.worktree("wt", &wt_root, None).expect("worktree");
+        let mut cache = BranchCache::default();
+        let now = Instant::now();
+        assert_eq!(resolve_at(&mut cache, &wt_root, now), ("wt".into(), false));
+        assert_eq!(resolve_at(&mut cache, &wt_root, now), ("wt".into(), true));
+        git_ok(&main_root, &["update-ref", "refs/remotes/wt", "HEAD"]);
+        let (branch, from_cache) = resolve_at(&mut cache, &wt_root, now);
+        assert!(!from_cache);
+        assert_eq!(
+            Some(branch),
+            super::super::helpers::detect_current_branch(&wt_root)
+        );
+    }
+
+    #[test]
+    fn head_probe_reuses_quiet_fingerprint_and_sees_every_head_move() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let main_root = tmp.path().join("main");
+        std::fs::create_dir(&main_root).expect("dir");
+        let repo = init_repo(&main_root, "main");
+        commit(&repo);
+        let wt_root = tmp.path().join("wt");
+        repo.worktree("wt", &wt_root, None).expect("worktree");
+        for (root, other) in [(&main_root, "other-main"), (&wt_root, "other-wt")] {
+            let mut probe = HeadProbe::default();
+            let seeded = probe.key(root).expect("seed");
+            assert!(probe.last.is_some(), "quiet checkout is cached");
+            assert_eq!(probe.key(root), Some(seeded.clone()));
+            assert_eq!(head_key(root), Some(seeded.clone()));
+
+            git_ok(
+                root,
+                &[
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "commit",
+                    "-q",
+                    "--allow-empty",
+                    "-m",
+                    "x",
+                ],
+            );
+            let moved = probe.key(root).expect("moved");
+            assert_ne!(moved.head, seeded.head);
+            assert_eq!(Some(moved.clone()), head_key(root));
+
+            git_ok(root, &["switch", "-q", "-c", other]);
+            let switched = probe.key(root).expect("switched");
+            assert_ne!(switched.symbolic, moved.symbolic);
+            assert_eq!(Some(switched.clone()), head_key(root));
+
+            git_ok(root, &["switch", "-q", "--detach"]);
+            let detached = probe.key(root).expect("detached");
+            assert_eq!(detached.symbolic, None);
+            assert_eq!(Some(detached), head_key(root));
+        }
+    }
+
+    #[test]
+    fn head_probe_sees_packed_ref_update_and_namespace_change() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let repo = init_repo(tmp.path(), "foo");
+        commit(&repo);
+        git_ok(tmp.path(), &["pack-refs", "--all"]);
+        let mut probe = HeadProbe::default();
+        let seeded = probe.key(tmp.path()).expect("seed");
+        git_ok(tmp.path(), &["tag", "foo"]);
+        let tagged = probe.key(tmp.path()).expect("tagged");
+        assert_eq!(tagged.head, seeded.head);
+        assert_ne!(tagged.namespace, seeded.namespace);
+        git_ok(tmp.path(), &["pack-refs", "--all"]);
+        let next = commit(&repo);
+        git_ok(tmp.path(), &["pack-refs", "--all"]);
+        assert_eq!(probe.key(tmp.path()).and_then(|k| k.head), Some(next));
+        assert_eq!(probe.key(tmp.path()), head_key(tmp.path()));
+    }
+
+    #[test]
+    fn detached_branch_key_keeps_short_ttl() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let repo = init_repo(tmp.path(), "main");
+        let oid = commit(&repo);
+        repo.set_head_detached(oid).expect("detach");
+        let mut cache = BranchCache::default();
+        let start = Instant::now();
+        assert!(!resolve_at(&mut cache, tmp.path(), start).1);
+        assert!(resolve_at(&mut cache, tmp.path(), start).1);
+        assert!(!resolve_at(&mut cache, tmp.path(), start + BRANCH_CACHE_TTL).1);
     }
 
     #[test]
