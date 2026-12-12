@@ -1099,7 +1099,7 @@ mod tests {
             ("auth/auth.go", "package auth\nfunc Validate(user string) bool { return user != \"\" }\n"),
             (
                 "billing/billing.go",
-                "package billing\nfunc Validate(amount int) bool { return amount > 0 }\nfunc Charge(amount int) bool { return Validate(amount) }\n",
+                "package billing\nimport \"example.com/fixture/auth\"\nfunc Validate(amount int) bool { return amount > 0 }\nfunc Charge(amount int) bool { return Validate(amount) }\nfunc Audit(user string) bool { return Validate(1) && auth.Validate(user) }\n",
             ),
             (
                 "app/login.go",
@@ -1166,7 +1166,7 @@ mod tests {
         let billing = node("Validate", "billing/billing.go");
         assert_eq!(
             callees(&node("Login", "app/login.go")),
-            [(auth, EdgeConfidence::Resolved)]
+            [(auth.clone(), EdgeConfidence::Resolved)]
         );
         assert_eq!(
             callees(&node("Bill", "app/bill.go")),
@@ -1174,7 +1174,15 @@ mod tests {
         );
         assert_eq!(
             callees(&node("Charge", "billing/billing.go")),
-            [(billing, EdgeConfidence::Extracted)]
+            [(billing.clone(), EdgeConfidence::Extracted)]
         );
+        let mut audit = callees(&node("Audit", "billing/billing.go"));
+        audit.sort_by_key(|(id, _)| id.as_str());
+        let mut want = vec![
+            (billing, EdgeConfidence::Extracted),
+            (auth, EdgeConfidence::Resolved),
+        ];
+        want.sort_by_key(|(id, _)| id.as_str());
+        assert_eq!(audit, want);
     }
 }

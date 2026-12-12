@@ -1,11 +1,12 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
 };
 
 use gitcortex_core::{
     error::{GitCortexError, Result},
     graph::{Edge, Node, NodeId, NodeMetadata, Span},
+    resolution::is_major_version,
     schema::{EdgeConfidence, EdgeKind, NodeKind, Visibility},
 };
 use tree_sitter::{Node as TsNode, Parser};
@@ -93,6 +94,8 @@ struct FileVisitor<'src> {
     deferred_inherits: Vec<(NodeId, String)>,
     /// import alias → imported package directory (last import path segment)
     import_dirs: HashMap<String, String>,
+    /// Names declared in the function being visited; they shadow imports.
+    local_names: HashSet<String>,
 }
 
 impl<'src> FileVisitor<'src> {
@@ -153,6 +156,7 @@ impl<'src> FileVisitor<'src> {
             deferred_imports: Vec::new(),
             deferred_inherits: Vec::new(),
             import_dirs: HashMap::new(),
+            local_names: HashSet::new(),
         }
     }
 
@@ -313,7 +317,9 @@ impl<'src> FileVisitor<'src> {
         self.extract_fn_type_uses(node, &id);
 
         if let Some(body) = node.child_by_field_name("body") {
+            self.local_names = self.declared_names(node);
             self.collect_calls(body, &id);
+            self.local_names.clear();
         }
     }
 
@@ -355,7 +361,9 @@ impl<'src> FileVisitor<'src> {
         self.extract_fn_type_uses(node, &id);
 
         if let Some(body) = node.child_by_field_name("body") {
+            self.local_names = self.declared_names(node);
             self.collect_calls(body, &id);
+            self.local_names.clear();
         }
     }
 
@@ -497,9 +505,8 @@ impl<'src> FileVisitor<'src> {
         }
 
         let dir = spec.child_by_field_name("path").map(|path_node| {
-            // Package directory is the last path segment, stripping quotes.
             let raw = self.text(path_node).trim_matches('"').trim_matches('\'');
-            raw.split('/').next_back().unwrap_or(raw).to_owned()
+            import_package_dir(raw)
         });
         let Some(pkg_name) = alias.or_else(|| dir.clone()) else {
             return;
@@ -787,13 +794,55 @@ impl<'src> FileVisitor<'src> {
                 let package = func
                     .child_by_field_name("operand")
                     .filter(|operand| operand.kind() == "identifier")
-                    .and_then(|operand| self.import_dirs.get(self.text(operand)));
+                    .map(|operand| self.text(operand))
+                    .filter(|name| !self.local_names.contains(*name))
+                    .and_then(|name| self.import_dirs.get(name));
                 Some(match package {
                     Some(dir) => format!("{dir}.{field}"),
                     None => field.to_owned(),
                 })
             }
             _ => None,
+        }
+    }
+
+    /// Every identifier a function declares (parameters, receiver, results,
+    /// `:=`, `var`, `const`, `range`, type-switch alias), at any depth.
+    fn declared_names(&self, node: TsNode<'_>) -> HashSet<String> {
+        let mut names = HashSet::new();
+        let mut stack = vec![node];
+        while let Some(current) = stack.pop() {
+            let field = match current.kind() {
+                "parameter_declaration"
+                | "variadic_parameter_declaration"
+                | "var_spec"
+                | "const_spec" => Some("name"),
+                "short_var_declaration" | "range_clause" => Some("left"),
+                "type_switch_statement" => Some("alias"),
+                _ => None,
+            };
+            if let Some(field) = field {
+                let mut cursor = current.walk();
+                for declared in current.children_by_field_name(field, &mut cursor) {
+                    self.collect_identifiers(declared, &mut names);
+                }
+            }
+            let mut cursor = current.walk();
+            stack.extend(current.named_children(&mut cursor));
+        }
+        names
+    }
+
+    fn collect_identifiers(&self, node: TsNode<'_>, out: &mut HashSet<String>) {
+        if node.kind() == "identifier" {
+            out.insert(self.text(node).to_owned());
+            return;
+        }
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            if child.kind() == "identifier" {
+                out.insert(self.text(child).to_owned());
+            }
         }
     }
 
@@ -806,6 +855,22 @@ impl<'src> FileVisitor<'src> {
         } else {
             self.deferred_calls.push((caller_id, callee_name, line));
         }
+    }
+}
+
+/// Package name implied by an import path: its last element, skipping a
+/// `/vN` major-version suffix and dropping gopkg.in's `.vN` (`yaml.v3`).
+fn import_package_dir(path: &str) -> String {
+    let mut segments = path.rsplit('/');
+    let last = segments.next().unwrap_or(path);
+    let name = if is_major_version(last) {
+        segments.next().unwrap_or(last)
+    } else {
+        last
+    };
+    match name.rsplit_once('.') {
+        Some((base, version)) if !base.is_empty() && is_major_version(version) => base.to_owned(),
+        _ => name.to_owned(),
     }
 }
 
@@ -900,6 +965,28 @@ mod tests {
     fn value_selector_call_stays_unqualified() {
         let src = "package app\nimport \"example.com/fixture/billing\"\nfunc Bill(v billing.V) { v.Validate() }";
         assert_eq!(call_targets(src), ["Validate"]);
+    }
+
+    #[test]
+    fn major_version_and_gopkg_imports_use_the_package_name() {
+        let src = "package app\nimport (\n  \"example.com/x/billing/v2\"\n  \"gopkg.in/yaml.v3\"\n)\nfunc Bill() { billing.Validate(); yaml.Marshal() }";
+        assert_eq!(call_targets(src), ["billing.Validate", "yaml.Marshal"]);
+    }
+
+    #[test]
+    fn package_name_differing_from_dir_without_alias_stays_unqualified() {
+        let src =
+            "package app\nimport \"example.com/x/go-billing\"\nfunc Bill() { billing.Validate() }";
+        assert_eq!(call_targets(src), ["Validate"]);
+    }
+
+    #[test]
+    fn local_names_shadowing_an_import_are_not_qualified() {
+        let src = "package app\nimport \"example.com/x/billing\"\nfunc A(billing Svc) { billing.Validate() }\nfunc B() { billing := New(); billing.Charge() }\nfunc C() { for _, billing := range all { billing.Refund() } }\nfunc D() { billing.Validate() }";
+        assert_eq!(
+            call_targets(src),
+            ["Validate", "New", "Charge", "Refund", "billing.Validate"]
+        );
     }
 
     #[test]

@@ -126,12 +126,24 @@ pub(super) fn reconcile_full_index_edges(
         });
     }
 
-    // Drop any pre-existing edge that `reconcile_reference_names` would clear
-    // (`src.id = fact.src_id AND dst.name = fact.target_name AND e.kind = fact.kind`).
-    let cleared: HashSet<(&str, &str, &EdgeKind)> = unique_refs
-        .iter()
-        .map(|fact| (fact.src_id.as_str(), fact.target().1, &fact.kind))
-        .collect();
+    // Drop any pre-existing edge that `reconcile_reference_names` would clear:
+    // same source, kind and target name, and for a package-qualified call only
+    // targets inside that package, so a same-named local call survives.
+    let mut cleared: HashMap<(&str, &str, &EdgeKind), Vec<Option<&str>>> = HashMap::new();
+    for fact in unique_refs {
+        let (package, name) = fact.target();
+        cleared
+            .entry((fact.src_id.as_str(), name, &fact.kind))
+            .or_default()
+            .push(package);
+    }
+    let is_cleared = |src: &str, dst: &IndexedNode<'_>, kind: &EdgeKind| {
+        cleared.get(&(src, dst.name, kind)).is_some_and(|packages| {
+            packages
+                .iter()
+                .any(|package| package.map_or(true, |dir| file_in_package_dir(&dst.file, dir)))
+        })
+    };
 
     let mut out: Vec<Edge> = Vec::with_capacity(edges.len());
     let mut seen_non_call: HashSet<(String, String, EdgeKind)> = HashSet::new();
@@ -149,7 +161,7 @@ pub(super) fn reconcile_full_index_edges(
         {
             continue;
         }
-        if cleared.contains(&(s.as_str(), dedup_nodes[dst_idx].name, &e.kind)) {
+        if is_cleared(s.as_str(), &dedup_nodes[dst_idx], &e.kind) {
             continue;
         }
         if e.kind == EdgeKind::Imports {

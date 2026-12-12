@@ -804,6 +804,85 @@ fn reconcile_incremental_references(
     reconcile_reference_facts(conn, nt, et, facts)
 }
 
+/// Delete edges a fact set will re-resolve: same source, kind and target name;
+/// a package-qualified call only clears targets inside that package, so a
+/// same-named parser-direct local call survives.
+fn clear_resolved_references(
+    conn: &Connection,
+    nt: &str,
+    et: &str,
+    facts: &[RawReference],
+) -> Result<()> {
+    let mut seen: HashSet<(String, String, String, Option<String>)> = HashSet::new();
+    let mut by_name = Vec::new();
+    let mut by_package = Vec::new();
+    for fact in facts {
+        let kind = fact.kind.to_string();
+        let (package, name) = fact.target();
+        if !seen.insert((
+            fact.src_id.clone(),
+            name.to_owned(),
+            kind.clone(),
+            package.map(str::to_owned),
+        )) {
+            continue;
+        }
+        let row = format!(
+            "{{s:'{}',t:'{}',k:'{}',p:'{}'}}",
+            esc(&fact.src_id),
+            esc(name),
+            esc(&kind),
+            esc(package.unwrap_or_default()),
+        );
+        if package.is_some() {
+            by_package.push(row);
+        } else {
+            by_name.push(row);
+        }
+    }
+    for chunk in by_name.chunks(EDGE_INSERT_CHUNK) {
+        let rows = chunk.join(",");
+        conn.query(&format!(
+            "UNWIND [{rows}] AS r \
+             MATCH (src:{nt} {{id: r.s}})-[e:{et}]->(dst:{nt}) \
+             WHERE dst.name = r.t AND e.kind = r.k DELETE e"
+        ))
+        .map_err(|e| GitCortexError::Store(format!("clear resolved references: {e}")))?;
+    }
+    let mut doomed = Vec::new();
+    for chunk in by_package.chunks(EDGE_INSERT_CHUNK) {
+        let rows = chunk.join(",");
+        let mut found = conn
+            .query(&format!(
+                "UNWIND [{rows}] AS r \
+                 MATCH (src:{nt} {{id: r.s}})-[e:{et}]->(dst:{nt}) \
+                 WHERE dst.name = r.t AND e.kind = r.k \
+                 RETURN DISTINCT src.id, dst.id, e.kind, dst.file, r.p"
+            ))
+            .map_err(|e| GitCortexError::Store(format!("find qualified references: {e}")))?;
+        for row in found.by_ref() {
+            if file_in_package_dir(&str_val(&row[3])?, &str_val(&row[4])?) {
+                doomed.push(format!(
+                    "{{s:'{}',d:'{}',k:'{}'}}",
+                    esc(&str_val(&row[0])?),
+                    esc(&str_val(&row[1])?),
+                    esc(&str_val(&row[2])?),
+                ));
+            }
+        }
+    }
+    for chunk in doomed.chunks(EDGE_INSERT_CHUNK) {
+        let rows = chunk.join(",");
+        conn.query(&format!(
+            "UNWIND [{rows}] AS r \
+             MATCH (src:{nt} {{id: r.s}})-[e:{et}]->(dst:{nt} {{id: r.d}}) \
+             WHERE e.kind = r.k DELETE e"
+        ))
+        .map_err(|e| GitCortexError::Store(format!("clear qualified references: {e}")))?;
+    }
+    Ok(())
+}
+
 fn reconcile_reference_facts(
     conn: &Connection,
     nt: &str,
@@ -814,33 +893,7 @@ fn reconcile_reference_facts(
         return Ok(());
     }
 
-    let mut clear_seen: HashSet<(String, String, String)> = HashSet::new();
-    let clear_rows: Vec<String> = facts
-        .iter()
-        .filter_map(|fact| {
-            let kind = fact.kind.to_string();
-            let name = fact.target().1;
-            if clear_seen.insert((fact.src_id.clone(), name.to_owned(), kind.clone())) {
-                Some(format!(
-                    "{{s:'{}',t:'{}',k:'{}'}}",
-                    esc(&fact.src_id),
-                    esc(name),
-                    esc(&kind),
-                ))
-            } else {
-                None
-            }
-        })
-        .collect();
-    for chunk in clear_rows.chunks(EDGE_INSERT_CHUNK) {
-        let rows = chunk.join(",");
-        conn.query(&format!(
-            "UNWIND [{rows}] AS r \
-             MATCH (src:{nt} {{id: r.s}})-[e:{et}]->(dst:{nt}) \
-             WHERE dst.name = r.t AND e.kind = r.k DELETE e"
-        ))
-        .map_err(|e| GitCortexError::Store(format!("clear resolved references: {e}")))?;
-    }
+    clear_resolved_references(conn, nt, et, &facts)?;
 
     let caller_file = facts
         .iter()

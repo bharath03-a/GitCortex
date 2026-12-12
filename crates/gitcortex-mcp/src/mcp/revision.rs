@@ -16,7 +16,7 @@ impl std::fmt::Display for RevisionError {
             Self::Invalid(rev) => write!(f, "invalid git revision '{rev}'"),
             Self::Ambiguous(rev) => write!(
                 f,
-                "ambiguous git revision '{rev}': it names more than one commit (a ref and an object ID prefix, or several refs); pass the full 40-character commit ID"
+                "ambiguous git revision '{rev}': it names more than one commit (a ref and an object ID prefix, or several refs); pass refs/heads/{rev}, refs/tags/{rev}, or the full 40-character commit ID"
             ),
             Self::Repository(e) => write!(f, "git repository unavailable: {e}"),
         }
@@ -38,6 +38,10 @@ pub fn resolve_exact_revision(root: &Path, rev: &str) -> Result<String, Revision
         return Err(RevisionError::Invalid(rev.to_owned()));
     }
     let repo = Repository::open(root)?;
+    // Like Git, a full object ID names that object even if a ref shares it.
+    if let Some(commit) = full_object_id(&repo, rev) {
+        return Ok(commit.to_string());
+    }
     let commit = match repo.revparse_single(rev).and_then(|o| o.peel_to_commit()) {
         Ok(commit) => commit.id(),
         Err(e) if e.code() == ErrorCode::Ambiguous => {
@@ -45,10 +49,24 @@ pub fn resolve_exact_revision(root: &Path, rev: &str) -> Result<String, Revision
         }
         Err(_) => return Err(RevisionError::Invalid(rev.to_owned())),
     };
-    if candidate_commits(&repo, rev).len() > 1 {
+    // Revision expressions (`main~1`, `v1^{commit}`, `@{u}`, `HEAD:path`) are
+    // not bare names, so ref DWIM ambiguity does not apply.
+    let expression = rev.contains(['~', '^', '@', ':']);
+    if !expression && candidate_commits(&repo, rev).len() > 1 {
         return Err(RevisionError::Ambiguous(rev.to_owned()));
     }
     Ok(commit.to_string())
+}
+
+fn full_object_id(repo: &Repository, rev: &str) -> Option<Oid> {
+    if rev.len() != 40 || !rev.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let oid = Oid::from_str(rev).ok()?;
+    repo.find_object(oid, None)
+        .and_then(|o| o.peel_to_commit())
+        .ok()
+        .map(|c| c.id())
 }
 
 /// Every distinct commit a bare name can mean: Git's ref DWIM rules plus, for
@@ -56,6 +74,7 @@ pub fn resolve_exact_revision(root: &Path, rev: &str) -> Result<String, Revision
 fn candidate_commits(repo: &Repository, name: &str) -> BTreeSet<Oid> {
     let mut commits = BTreeSet::new();
     for pattern in [
+        "{}",
         "refs/{}",
         "refs/tags/{}",
         "refs/heads/{}",
@@ -71,7 +90,7 @@ fn candidate_commits(repo: &Repository, name: &str) -> BTreeSet<Oid> {
             commits.insert(commit.id());
         }
     }
-    let hex = name.len() >= 4 && name.len() <= 40 && name.bytes().all(|b| b.is_ascii_hexdigit());
+    let hex = name.len() >= 4 && name.len() < 40 && name.bytes().all(|b| b.is_ascii_hexdigit());
     if hex {
         if let Ok(commit) = repo
             .find_object_by_prefix(name, None)
@@ -145,6 +164,50 @@ mod tests {
         assert_eq!(
             resolve_exact_revision(r.repo.path(), short).expect("same"),
             r.head
+        );
+    }
+
+    #[test]
+    fn full_object_id_wins_over_a_branch_with_that_name() {
+        let r = two_commits();
+        git(r.repo.path(), &["branch", &r.base, &r.head]);
+        let root = r.repo.path();
+        assert_eq!(resolve_exact_revision(root, &r.base).expect("oid"), r.base);
+        let qualified = format!("refs/heads/{}", r.base);
+        assert_eq!(
+            resolve_exact_revision(root, &qualified).expect("ref"),
+            r.head
+        );
+    }
+
+    #[test]
+    fn ambiguous_short_name_suggests_qualified_refs_that_resolve() {
+        let r = two_commits();
+        let short = &r.base[..7];
+        git(r.repo.path(), &["branch", short, &r.head]);
+        let err = resolve_exact_revision(r.repo.path(), short).expect_err("ambiguous");
+        let text = err.to_string();
+        assert!(text.contains(&format!("refs/heads/{short}")), "{text}");
+        assert!(text.contains(&format!("refs/tags/{short}")), "{text}");
+        let qualified = format!("refs/heads/{short}");
+        assert_eq!(
+            resolve_exact_revision(r.repo.path(), &qualified).expect("qualified"),
+            r.head
+        );
+    }
+
+    #[test]
+    fn hex_like_branch_without_a_matching_object_resolves() {
+        let r = two_commits();
+        let name = if r.base.starts_with("deadbeef") || r.head.starts_with("deadbeef") {
+            "facefeed"
+        } else {
+            "deadbeef"
+        };
+        git(r.repo.path(), &["branch", name, &r.base]);
+        assert_eq!(
+            resolve_exact_revision(r.repo.path(), name).expect("branch"),
+            r.base
         );
     }
 

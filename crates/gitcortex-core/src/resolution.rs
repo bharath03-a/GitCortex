@@ -77,12 +77,28 @@ pub fn split_call_target<'a>(caller_file: &str, target: &'a str) -> (Option<&'a 
     }
 }
 
-/// Whether `file` lives directly in a directory named `dir`.
+/// Whether `file` lives directly in a directory named `dir`, or in its Go
+/// major-version subdirectory (`dir/v2/`).
 pub fn file_in_package_dir(file: &str, dir: &str) -> bool {
-    Path::new(file)
+    let mut parents = Path::new(file)
         .parent()
-        .and_then(Path::file_name)
-        .is_some_and(|name| name == dir)
+        .into_iter()
+        .flat_map(Path::ancestors);
+    match parents.next().and_then(Path::file_name) {
+        Some(name) if name == dir => true,
+        Some(name) if name.to_str().is_some_and(is_major_version) => parents
+            .next()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name == dir),
+        _ => false,
+    }
+}
+
+/// Go module major-version path element such as `v2`.
+pub fn is_major_version(segment: &str) -> bool {
+    segment
+        .strip_prefix('v')
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// The qualified call target under which other Go files reach `name` in `file`.
@@ -121,6 +137,8 @@ mod tests {
         assert!(file_in_package_dir("internal/billing/b.go", "billing"));
         assert!(!file_in_package_dir("auth/auth.go", "billing"));
         assert!(!file_in_package_dir("billing.go", "billing"));
+        assert!(file_in_package_dir("billing/v2/b.go", "billing"));
+        assert!(!file_in_package_dir("auth/v2/a.go", "billing"));
         assert_eq!(
             package_call_target("internal/billing/b.go", "Validate").as_deref(),
             Some("billing.Validate")

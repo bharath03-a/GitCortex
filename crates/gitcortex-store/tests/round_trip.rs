@@ -808,3 +808,80 @@ fn go_package_qualified_calls_stay_in_their_package_on_every_store_path() {
         branch::wipe_repo_data(&repo_id).expect("clean test data");
     }
 }
+
+#[test]
+fn go_local_call_survives_a_qualified_fact_with_the_same_leaf_name() {
+    let dir_bulk = tempfile::tempdir().expect("bulk tempdir");
+    let dir_incr = tempfile::tempdir().expect("incr tempdir");
+    let repo_ids = [
+        branch::repo_id(dir_bulk.path()),
+        branch::repo_id(dir_incr.path()),
+    ];
+    let mut store_bulk = KuzuGraphStore::open_for_init(dir_bulk.path()).expect("open bulk");
+    let mut store_incr = KuzuGraphStore::open_for_init(dir_incr.path()).expect("open incr");
+
+    let local = make_node("Validate", NodeKind::Function, "auth/check.go", 2);
+    let check = make_node("Check", NodeKind::Function, "auth/check.go", 4);
+    let billing = make_node("Validate", NodeKind::Function, "billing/billing.go", 2);
+    let diff = GraphDiff {
+        added_nodes: vec![local.clone(), check.clone(), billing.clone()],
+        // Same-file calls are parser-direct edges with no reference fact.
+        added_edges: vec![Edge::call(check.id.clone(), local.id.clone(), 5)],
+        deferred_calls: vec![(check.id.clone(), "billing.Validate".into(), 6)],
+        ..Default::default()
+    };
+    store_bulk.apply_diff("main", &diff).expect("bulk");
+    let sentinel = make_node("sentinel", NodeKind::Function, "sentinel.go", 1);
+    store_incr
+        .apply_diff(
+            "main",
+            &GraphDiff {
+                added_nodes: vec![sentinel.clone()],
+                ..Default::default()
+            },
+        )
+        .expect("seed sentinel");
+    let mut incr_diff = diff.clone();
+    incr_diff.removed_node_ids.push(sentinel.id.clone());
+    store_incr.apply_diff("main", &incr_diff).expect("incr");
+
+    let mut want = vec![
+        (
+            check.id.as_str(),
+            local.id.as_str(),
+            Some(5),
+            "extracted".to_owned(),
+        ),
+        (
+            check.id.as_str(),
+            billing.id.as_str(),
+            Some(6),
+            "resolved".to_owned(),
+        ),
+    ];
+    want.sort();
+    for store in [&store_bulk, &store_incr] {
+        let mut calls: Vec<_> = store
+            .list_edges_page("main", 0, 500)
+            .expect("edges")
+            .into_iter()
+            .filter(|e| e.kind == EdgeKind::Calls)
+            .map(|e| {
+                (
+                    e.src.as_str(),
+                    e.dst.as_str(),
+                    e.line,
+                    e.confidence.to_string(),
+                )
+            })
+            .collect();
+        calls.sort();
+        assert_eq!(calls, want);
+    }
+
+    drop(store_bulk);
+    drop(store_incr);
+    for repo_id in repo_ids {
+        branch::wipe_repo_data(&repo_id).expect("clean test data");
+    }
+}
