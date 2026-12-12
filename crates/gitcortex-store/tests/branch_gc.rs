@@ -289,6 +289,83 @@ fn active_comparison_keys_survive_gc_between_subprocesses() {
 }
 
 #[test]
+fn interrupted_prune_leaves_no_index_claim_and_rerun_converges() {
+    let _guard = StoreRootGuard::new();
+    let repo = tempfile::tempdir().unwrap();
+    let mut store = KuzuGraphStore::open(repo.path()).unwrap();
+    let repo_id = store.repo_id().to_owned();
+    let stale = ["gone-a", "gone-b", "gone-c"];
+    seed_branch(
+        &mut store,
+        "main",
+        "fn_main",
+        "1111111111111111111111111111111111111111",
+    );
+    for name in stale {
+        seed_branch(
+            &mut store,
+            name,
+            "fn_gone",
+            "2222222222222222222222222222222222222222",
+        );
+    }
+
+    // A panic in `keep` before the third decision stands in for the process
+    // dying after two completed drops.
+    let decisions = std::cell::Cell::new(0usize);
+    let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        store.prune_branches(&|entry| {
+            if entry.name == "main" {
+                return true;
+            }
+            decisions.set(decisions.get() + 1);
+            assert!(decisions.get() <= 2, "interrupted");
+            false
+        })
+    }));
+    assert!(interrupted.is_err());
+
+    let registry = read_branch_registry(&repo_id).unwrap();
+    let tables = store.list_branch_tables().unwrap();
+    for name in stale {
+        let key = branch::sanitize(name);
+        let registered = registry.iter().any(|e| e.name == name);
+        let claimed = store.last_indexed_sha(name).unwrap().is_some();
+        if !tables.contains(&key) {
+            assert!(!registered, "{name}: registry lists dropped tables");
+            assert!(
+                !claimed,
+                "{name}: .sha claims an index whose tables are gone"
+            );
+        }
+    }
+    assert_eq!(
+        stale
+            .iter()
+            .filter(|n| registry.iter().any(|e| &e.name == *n))
+            .count(),
+        1
+    );
+
+    let report = store
+        .prune_branches(&|entry| entry.name == "main")
+        .expect("rerun");
+    assert_eq!(report.dropped.len(), 1);
+    let registry = read_branch_registry(&repo_id).unwrap();
+    assert_eq!(
+        registry.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+        vec!["main"]
+    );
+    for name in stale {
+        assert!(store.last_indexed_sha(name).unwrap().is_none());
+        assert!(!store
+            .list_branch_tables()
+            .unwrap()
+            .contains(&branch::sanitize(name)));
+    }
+}
+
+#[test]
 fn gc_idempotent() {
     let _guard = StoreRootGuard::new();
     let repo = tempfile::tempdir().unwrap();

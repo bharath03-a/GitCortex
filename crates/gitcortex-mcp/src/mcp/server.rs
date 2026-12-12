@@ -24,10 +24,11 @@ const CLIENT_IDLE_TIMEOUT: Duration = Duration::from_millis(500);
 /// How long an idle daemon outlives its clients to finish a branch index. Past
 /// this the job is abandoned: its dirty marker keeps the key from reading ready.
 const TREE_JOB_DRAIN_CAP: Duration = Duration::from_secs(600);
-/// Bounds how long a quiet daemon waits on a due cleanup before exiting.
-const SHUTDOWN_GC_TIMEOUT: Duration = Duration::from_secs(10);
-/// Caps Kuzu table drops per run so a cleanup the shutdown wait gives up on
-/// still finishes promptly; the remainder stays due.
+/// No branch drop starts after this much of a cleanup run; the rest stays due.
+const GC_RUN_BUDGET: Duration = Duration::from_secs(10);
+/// Past the budget, a quiet daemon still waits this long for the drop already
+/// in flight so exit never interrupts it in the normal case.
+const SHUTDOWN_GC_GRACE: Duration = Duration::from_secs(30);
 const MAX_BRANCH_DROPS_PER_RUN: usize = 8;
 
 struct SocketGuard {
@@ -184,23 +185,32 @@ async fn accept_until_idle(
         listener,
         handler,
         drain_cap,
-        SHUTDOWN_GC_TIMEOUT,
-        move || {
+        GcLimits {
+            budget: GC_RUN_BUDGET,
+            grace: SHUTDOWN_GC_GRACE,
+        },
+        move |deadline| {
             tokio::spawn(attempt_branch_maintenance(
                 gc_handler.repo_root().to_owned(),
                 gc_handler.store_context().store,
+                deadline,
             ))
         },
     )
     .await
 }
 
+struct GcLimits {
+    budget: Duration,
+    grace: Duration,
+}
+
 async fn accept_until_idle_with(
     listener: tokio::net::UnixListener,
     handler: GitCortexServer,
     drain_cap: Duration,
-    gc_timeout: Duration,
-    start_gc: impl FnOnce() -> tokio::task::JoinHandle<maintenance::Outcome>,
+    limits: GcLimits,
+    start_gc: impl FnOnce(std::time::Instant) -> tokio::task::JoinHandle<maintenance::Outcome>,
 ) -> Result<()> {
     let clients = Arc::new(AtomicUsize::new(0));
     let changed = Arc::new(tokio::sync::Notify::new());
@@ -236,9 +246,10 @@ async fn accept_until_idle_with(
                             // daemon instead of racing a new one for the store.
                             match (&shutdown_gc, start_gc.take()) {
                                 (ShutdownGc::NotStarted, Some(start)) => {
+                                    let deadline = tokio::time::Instant::now() + limits.budget;
                                     shutdown_gc = ShutdownGc::Running {
-                                        deadline: tokio::time::Instant::now() + gc_timeout,
-                                        task: start(),
+                                        give_up: deadline + limits.grace,
+                                        task: start(deadline.into_std()),
                                     };
                                 }
                                 (ShutdownGc::Running { .. }, _) => {}
@@ -273,19 +284,22 @@ async fn accept_until_idle_with(
 enum ShutdownGc {
     NotStarted,
     Running {
-        deadline: tokio::time::Instant,
+        give_up: tokio::time::Instant,
         task: tokio::task::JoinHandle<maintenance::Outcome>,
     },
     Finished,
 }
 
 impl ShutdownGc {
-    /// Resolves once a running cleanup ends or its deadline passes; pending otherwise.
+    /// Resolves once a running cleanup ends; pending otherwise. The cleanup
+    /// stops starting drops at its own deadline, so this normally waits at most
+    /// one drop past it. `give_up` only guards a wedged task (e.g. hung Git);
+    /// interrupting a drop then is still crash-consistent in the store.
     async fn finish(&mut self) -> maintenance::Outcome {
-        let Self::Running { deadline, task } = self else {
+        let Self::Running { give_up, task } = self else {
             return std::future::pending().await;
         };
-        match tokio::time::timeout_at(*deadline, task).await {
+        match tokio::time::timeout_at(*give_up, task).await {
             Ok(Ok(outcome)) => outcome,
             Ok(Err(_)) => maintenance::Outcome::Failed("branch cleanup task failed".to_owned()),
             Err(_) => maintenance::Outcome::Failed("branch cleanup timed out".to_owned()),
@@ -362,7 +376,8 @@ fn spawn_branch_maintenance(repo_root: &Path, handler: &GitCortexServer) {
             let Some(store) = store.upgrade() else {
                 return;
             };
-            let outcome = attempt_branch_maintenance(repo_root.clone(), store).await;
+            let deadline = std::time::Instant::now() + GC_RUN_BUDGET;
+            let outcome = attempt_branch_maintenance(repo_root.clone(), store, deadline).await;
             let (next, next_delay) = status.record(outcome, maintenance::now_unix());
             log_maintenance(&next, next_delay);
             status = next;
@@ -375,12 +390,13 @@ fn spawn_branch_maintenance(repo_root: &Path, handler: &GitCortexServer) {
 async fn attempt_branch_maintenance(
     repo_root: PathBuf,
     store: Arc<std::sync::Mutex<gitcortex_store::kuzu::KuzuGraphStore>>,
+    deadline: std::time::Instant,
 ) -> maintenance::Outcome {
     tokio::task::spawn_blocking(move || {
         maintenance::attempt_with_store(
             &store,
             |store| gitcortex_store::meta::branch_gc_due_now(store.repo_id()),
-            |store| maintain_branches(&repo_root, store),
+            |store| maintain_branches(&repo_root, store, deadline),
         )
     })
     .await
@@ -428,17 +444,19 @@ fn log_maintenance(status: &maintenance::Status, next: Duration) {
 fn maintain_branches(
     repo_root: &Path,
     store: &mut gitcortex_store::kuzu::KuzuGraphStore,
+    deadline: std::time::Instant,
 ) -> Result<usize> {
-    maintain_branches_bounded(repo_root, store, MAX_BRANCH_DROPS_PER_RUN)
+    maintain_branches_bounded(repo_root, store, MAX_BRANCH_DROPS_PER_RUN, deadline)
 }
 
 fn maintain_branches_bounded(
     repo_root: &Path,
     store: &mut gitcortex_store::kuzu::KuzuGraphStore,
     max_drops: usize,
+    deadline: std::time::Instant,
 ) -> Result<usize> {
     let (report, more) =
-        super::branch_gc::prune_stale_branches_bounded(repo_root, store, max_drops)?;
+        super::branch_gc::prune_stale_branches_bounded(repo_root, store, max_drops, deadline)?;
     // Stay due so the next run continues where this one stopped.
     if !more {
         gitcortex_store::meta::mark_branch_gc_now(store.repo_id())?;
@@ -667,7 +685,12 @@ mod tests {
                     .expect("index branch");
             }
             git(repo.path(), &["branch", "-D", "to-delete"]);
-            maintain_branches(repo.path(), &mut store).expect("maintenance");
+            maintain_branches(
+                repo.path(),
+                &mut store,
+                std::time::Instant::now() + DEADLINE,
+            )
+            .expect("maintenance");
             assert!(store.last_indexed_sha("to-delete").unwrap().is_none());
             assert_eq!(
                 store.last_indexed_sha("main").unwrap().as_deref(),
@@ -709,7 +732,7 @@ mod tests {
             let outcome = maintenance::attempt_with_store(
                 &context.store,
                 |_| panic!("due-ness is checked under the lock"),
-                |store| maintain_branches(repo.path(), store),
+                |store| maintain_branches(repo.path(), store, std::time::Instant::now() + DEADLINE),
             );
             assert_eq!(outcome, maintenance::Outcome::SkippedBusy);
             assert!(held.last_indexed_sha("to-delete").unwrap().is_some());
@@ -962,9 +985,12 @@ mod tests {
             let (handler, sha) = seed_stale_branch(repo.path());
             let daemon = listen(&handler);
             let client = connect_compact_client(&daemon.path).await;
-            let outcome =
-                attempt_branch_maintenance(repo.path().to_owned(), handler.store_context().store)
-                    .await;
+            let outcome = attempt_branch_maintenance(
+                repo.path().to_owned(),
+                handler.store_context().store,
+                std::time::Instant::now() + DEADLINE,
+            )
+            .await;
             assert_eq!(outcome, maintenance::Outcome::Completed { dropped: 1 });
             {
                 let store = handler.store_context().store;
@@ -998,8 +1024,11 @@ mod tests {
                 listener,
                 handler.clone(),
                 TREE_JOB_DRAIN_CAP,
-                DEADLINE,
-                move || {
+                GcLimits {
+                    budget: DEADLINE,
+                    grace: DEADLINE,
+                },
+                move |_| {
                     tokio::spawn(async move {
                         let _ = started_tx.send(());
                         let _ = release_rx.await;
@@ -1025,7 +1054,7 @@ mod tests {
     }
 
     #[test]
-    fn shutdown_gc_wait_is_bounded_by_timeout() {
+    fn shutdown_gc_wait_is_bounded_by_budget_and_grace() {
         run_async(|repo| async move {
             let handler = GitCortexServer::new_daemon(repo.path()).expect("server");
             let socket = tempfile::tempdir_in("/tmp").expect("socket dir");
@@ -1035,12 +1064,77 @@ mod tests {
                 listener,
                 handler,
                 TREE_JOB_DRAIN_CAP,
-                Duration::from_millis(50),
-                || tokio::spawn(std::future::pending::<maintenance::Outcome>()),
+                GcLimits {
+                    budget: Duration::from_millis(50),
+                    grace: Duration::from_millis(50),
+                },
+                |_| tokio::spawn(std::future::pending::<maintenance::Outcome>()),
             ));
             let client = connect_compact_client(&path).await;
             client.cancel().await.expect("cancel");
             exits(daemon).await;
+        });
+    }
+
+    #[test]
+    fn shutdown_waits_for_in_flight_cleanup_past_its_budget() {
+        run_async(|repo| async move {
+            let handler = GitCortexServer::new_daemon(repo.path()).expect("server");
+            let socket = tempfile::tempdir_in("/tmp").expect("socket dir");
+            let path = socket.path().join("mcp.sock");
+            let listener = tokio::net::UnixListener::bind(&path).expect("bind");
+            let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let flag = finished.clone();
+            let daemon = tokio::spawn(accept_until_idle_with(
+                listener,
+                handler,
+                TREE_JOB_DRAIN_CAP,
+                GcLimits {
+                    budget: Duration::from_millis(50),
+                    grace: DEADLINE,
+                },
+                move |deadline| {
+                    // Models one drop that started before the deadline.
+                    tokio::spawn(async move {
+                        tokio::time::sleep_until(
+                            tokio::time::Instant::from_std(deadline) + CLIENT_IDLE_TIMEOUT * 3,
+                        )
+                        .await;
+                        flag.store(true, Ordering::Release);
+                        maintenance::Outcome::Completed { dropped: 1 }
+                    })
+                },
+            ));
+            let client = connect_compact_client(&path).await;
+            client.cancel().await.expect("cancel");
+            exits(daemon).await;
+            assert!(
+                finished.load(Ordering::Acquire),
+                "daemon exited while cleanup was still dropping tables"
+            );
+        });
+    }
+
+    #[test]
+    fn maintenance_past_its_deadline_starts_no_drop_and_stays_due() {
+        run_async(|repo| async move {
+            let (handler, sha) = seed_stale_branch(repo.path());
+            let store = handler.store_context().store;
+            let mut store = store.lock().expect("store");
+            let repo_id = store.repo_id().to_owned();
+            let dropped = maintain_branches_bounded(
+                repo.path(),
+                &mut store,
+                MAX_BRANCH_DROPS_PER_RUN,
+                std::time::Instant::now(),
+            )
+            .expect("maintenance");
+            assert_eq!(dropped, 0);
+            assert_eq!(
+                store.last_indexed_sha("to-delete").expect("lookup"),
+                Some(sha)
+            );
+            assert!(gitcortex_store::meta::branch_gc_due_now(&repo_id));
         });
     }
 
@@ -1059,10 +1153,22 @@ mod tests {
                 git(repo.path(), &["branch", "-D", name]);
             }
             let repo_id = store.repo_id().to_owned();
-            let first = maintain_branches_bounded(repo.path(), &mut store, 2).expect("first");
+            let first = maintain_branches_bounded(
+                repo.path(),
+                &mut store,
+                2,
+                std::time::Instant::now() + DEADLINE,
+            )
+            .expect("first");
             assert_eq!(first, 2);
             assert!(gitcortex_store::meta::branch_gc_due_now(&repo_id));
-            let second = maintain_branches_bounded(repo.path(), &mut store, 2).expect("second");
+            let second = maintain_branches_bounded(
+                repo.path(),
+                &mut store,
+                2,
+                std::time::Instant::now() + DEADLINE,
+            )
+            .expect("second");
             assert_eq!(second, 1);
             assert!(!gitcortex_store::meta::branch_gc_due_now(&repo_id));
             for name in stale {

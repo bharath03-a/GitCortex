@@ -1007,46 +1007,41 @@ impl KuzuGraphStore {
             .collect();
 
         let dir = branch::data_dir(&self.repo_id);
-        let mut retained = Vec::with_capacity(entries.len());
+        let mut registry = entries.clone();
+        let mut kept = 0;
         let mut dropped = Vec::new();
-        let mut dropped_keys = Vec::new();
 
+        // Each drop is crash-consistent on its own: the `.sha` claim goes
+        // first and the registry entry last, so an interrupted run never
+        // leaves a branch that reads as indexed without tables, and a rerun
+        // finds and finishes any half-dropped entry.
         for entry in entries {
             if entry.kind == branch::BranchKind::Commit || keep(&entry) {
-                retained.push(entry);
-            } else {
-                db_schema::drop_branch(&mut conn, &entry.key)?;
-                for sidecar in [
-                    dir.join(format!("{}.sha", entry.key)),
-                    dir.join(format!("{}.dirty", entry.key)),
-                    dir.join(format!("{}.overlay", entry.key)),
-                    dir.join(format!("{}.ignore", entry.key)),
-                    dir.join(format!("{}.epoch", entry.key)),
-                    dir.join(format!("embeddings_{}.bin", entry.key)),
-                ] {
-                    if let Err(err) = std::fs::remove_file(&sidecar) {
-                        if err.kind() != std::io::ErrorKind::NotFound {
-                            return Err(GitCortexError::Io(err));
-                        }
-                    }
-                }
-                dropped.push(entry.name);
-                dropped_keys.push(entry.key);
+                kept += 1;
+                continue;
             }
-        }
-
-        if !dropped.is_empty() {
-            crate::meta::write_branch_registry(&self.repo_id, &retained)?;
+            remove_if_exists(&dir.join(format!("{}.sha", entry.key)))?;
+            db_schema::drop_branch(&mut conn, &entry.key)?;
+            for sidecar in [
+                dir.join(format!("{}.dirty", entry.key)),
+                dir.join(format!("{}.overlay", entry.key)),
+                dir.join(format!("{}.ignore", entry.key)),
+                dir.join(format!("{}.epoch", entry.key)),
+                dir.join(format!("embeddings_{}.bin", entry.key)),
+            ] {
+                remove_if_exists(&sidecar)?;
+            }
+            registry.retain(|e| e.key != entry.key);
+            crate::meta::write_branch_registry(&self.repo_id, &registry)?;
             if let Ok(mut set) = self.registered_branches.write() {
-                for key in &dropped_keys {
-                    set.remove(key);
-                }
+                set.remove(&entry.key);
             }
+            dropped.push(entry.name);
         }
 
         Ok(BranchGcReport {
             dropped,
-            kept: retained.len(),
+            kept,
             unregistered,
         })
     }
@@ -2870,5 +2865,12 @@ impl GraphStore for KuzuGraphStore {
 
     fn bump_mutation_epoch(&mut self, branch_name: &str) -> Result<u64> {
         branch::bump_mutation_epoch(&self.repo_id, branch_name)
+    }
+}
+
+fn remove_if_exists(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(GitCortexError::Io(err)),
+        _ => Ok(()),
     }
 }
