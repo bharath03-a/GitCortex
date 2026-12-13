@@ -3,6 +3,7 @@ pub(crate) mod audit;
 pub mod branch_gc;
 pub mod centrality;
 pub mod clustering;
+pub mod cross_branch;
 pub(crate) mod git_helpers;
 pub mod guidance;
 pub(crate) mod helpers;
@@ -23,6 +24,8 @@ pub mod wiki;
 
 pub mod tree_jobs;
 
+#[cfg(test)]
+mod cross_branch_tests;
 #[cfg(test)]
 pub(crate) mod test_support;
 #[cfg(test)]
