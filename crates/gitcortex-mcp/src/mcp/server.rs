@@ -442,6 +442,9 @@ async fn attempt_with_inventory(
         if !gitcortex_store::meta::branch_gc_due_now(&repo_id) {
             return maintenance::Outcome::SkippedNotDue;
         }
+        if std::time::Instant::now() >= deadline {
+            return maintenance::Outcome::SkippedBusy;
+        }
         let inventory = match inventory(&repo_root) {
             Ok(inventory) => inventory,
             Err(error) => {
@@ -922,6 +925,79 @@ mod tests {
                 "{outcome:?}"
             );
             assert_eq!(indexed_sha(&handler, "to-delete"), Some(sha));
+        });
+    }
+
+    #[test]
+    fn stray_worktree_file_allows_cleanup_but_malformed_worktree_fails_closed() {
+        run_async(|repo| async move {
+            let (handler, sha) = seed_stale_branch(repo.path());
+            let wt_dir = tempfile::tempdir().expect("tempdir");
+            let wt_path = wt_dir.path().join("wt");
+            let wt_str = wt_path.to_str().expect("utf-8 path");
+            git(repo.path(), &["worktree", "add", "--detach", wt_str]);
+            git(&wt_path, &["symbolic-ref", "HEAD", "refs/heads/wt-live"]);
+            let admin_dir = PathBuf::from(git(&wt_path, &["rev-parse", "--absolute-git-dir"]));
+
+            // Seed the unborn worktree branch too so cleanup must preserve it.
+            let name = "wt-live";
+            {
+                let store = handler.store_context().store;
+                let mut store = store.lock().expect("store");
+                super::super::tree_jobs::apply_tree_index(repo.path(), &mut *store, name, &sha)
+                    .expect("index wt branch");
+            }
+
+            // A stray file like .DS_Store in .git/worktrees must not block cleanup.
+            let worktrees = repo.path().join(".git/worktrees");
+            std::fs::write(worktrees.join(".DS_Store"), b"stray").expect("write .DS_Store");
+            let outcome = attempt_branch_maintenance(
+                repo.path().to_owned(),
+                handler.store_context().store,
+                std::time::Instant::now() + DEADLINE,
+                cleanup_gate(),
+            )
+            .await;
+            assert_eq!(outcome, maintenance::Outcome::Completed { dropped: 1 });
+            assert_eq!(indexed_sha(&handler, "to-delete"), None);
+            assert_eq!(indexed_sha(&handler, "main"), Some(sha.clone()));
+            assert_eq!(indexed_sha(&handler, "wt-live"), Some(sha.clone()));
+
+            // Seed another stale branch, then break the genuine worktree registration
+            // while the stray file is still present: cleanup must fail closed.
+            git(repo.path(), &["branch", "keep-on-error"]);
+            {
+                let store = handler.store_context().store;
+                let mut store = store.lock().expect("store");
+                super::super::tree_jobs::apply_tree_index(
+                    repo.path(),
+                    &mut *store,
+                    "keep-on-error",
+                    &sha,
+                )
+                .expect("index stale branch");
+            }
+            git(repo.path(), &["branch", "-D", "keep-on-error"]);
+
+            let inv = inventory(repo.path());
+            std::fs::remove_file(admin_dir.join("HEAD")).expect("remove worktree HEAD");
+            let err = {
+                let store = handler.store_context().store;
+                let mut store = store.lock().expect("store");
+                maintain_branches(
+                    repo.path(),
+                    &mut store,
+                    &inv,
+                    std::time::Instant::now() + DEADLINE,
+                )
+                .expect_err("malformed registered worktree must fail closed")
+            };
+            let msg = err.to_string();
+            assert!(
+                msg.contains("could not recheck Git before dropping a branch"),
+                "{err:#}"
+            );
+            assert_eq!(indexed_sha(&handler, "keep-on-error"), Some(sha));
         });
     }
 
@@ -1467,6 +1543,77 @@ mod tests {
 
             let late = run_cleanup(gate, || panic!("cleanup started after exit")).await;
             assert_eq!(late, maintenance::Outcome::SkippedBusy);
+        });
+    }
+
+    #[test]
+    fn shutdown_skips_inventory_once_maintenance_budget_is_spent() {
+        run_async(|repo| async move {
+            let (handler, sha) = seed_stale_branch(repo.path());
+            let repo_id = branch::storage_repo_id(repo.path());
+            let gate = cleanup_gate();
+            let socket = tempfile::tempdir_in("/tmp").expect("socket dir");
+            let path = socket.path().join("mcp.sock");
+            let listener = tokio::net::UnixListener::bind(&path).expect("bind");
+            let periodic = periodic_cleanup_in_flight(&handler, &gate).await;
+
+            let inventory_called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let called = inventory_called.clone();
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let (outcome_tx, outcome_rx) = tokio::sync::oneshot::channel();
+            let gc_root = repo.path().to_owned();
+            let gc_store = handler.store_context().store;
+            let gc_gate = gate.clone();
+            let daemon = tokio::spawn(accept_until_idle_with(
+                listener,
+                handler.clone(),
+                TREE_JOB_DRAIN_CAP,
+                GcLimits {
+                    budget: Duration::from_millis(50),
+                    grace: DEADLINE,
+                },
+                gate,
+                move |deadline| {
+                    let _ = started_tx.send(deadline);
+                    tokio::spawn(async move {
+                        let outcome = attempt_with_inventory(
+                            gc_root,
+                            gc_store,
+                            deadline,
+                            gc_gate,
+                            move |_| {
+                                called.store(true, Ordering::Release);
+                                panic!("inventory must not run after budget is spent");
+                            },
+                        )
+                        .await;
+                        let _ = outcome_tx.send(outcome.clone());
+                        outcome
+                    })
+                },
+            ));
+
+            let client = connect_compact_client(&path).await;
+            client.cancel().await.expect("cancel");
+            let deadline = started_rx.await.expect("shutdown GC started");
+            tokio::time::sleep_until(
+                tokio::time::Instant::from_std(deadline) + Duration::from_millis(25),
+            )
+            .await;
+            periodic.release.send(()).expect("release");
+            exits(daemon).await;
+
+            assert!(periodic.finished.load(Ordering::Acquire));
+            assert_eq!(
+                outcome_rx.await.expect("shutdown outcome"),
+                maintenance::Outcome::SkippedBusy
+            );
+            assert!(
+                !inventory_called.load(Ordering::Acquire),
+                "external inventory must be skipped once budget is spent"
+            );
+            assert_eq!(indexed_sha(&handler, "to-delete"), Some(sha));
+            assert!(gitcortex_store::meta::branch_gc_due_now(&repo_id));
         });
     }
 

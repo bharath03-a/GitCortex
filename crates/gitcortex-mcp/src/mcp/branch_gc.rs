@@ -5,7 +5,7 @@ use std::{
     ffi::OsStr,
     fs,
     io::{self, Read},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::mpsc,
     time::{Duration, Instant},
@@ -249,6 +249,67 @@ impl GitKeepState {
     }
 }
 
+fn path_exists(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Returns the `HEAD` path for a registered linked worktree, `Ok(None)` for
+/// entries clearly unrelated to Git worktrees (such as `.DS_Store` or empty
+/// leftover directories), and `Err` for genuine registrations whose link or
+/// `HEAD` cannot be verified.
+fn worktree_head_path(entry: &fs::DirEntry) -> Result<Option<PathBuf>> {
+    let path = entry.path();
+    let file_type = match entry.file_type() {
+        Ok(file_type) => file_type,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if file_type.is_symlink() {
+        match fs::metadata(&path) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Ok(None),
+            Err(error) => {
+                if !path_exists(&path)? {
+                    return Ok(None);
+                }
+                return Err(error.into());
+            }
+        }
+    } else if !file_type.is_dir() {
+        return Ok(None);
+    }
+
+    let gitdir = path.join("gitdir");
+    let head = path.join("HEAD");
+    let commondir = path.join("commondir");
+    if !path_exists(&gitdir)? {
+        if path_exists(&head)? || path_exists(&commondir)? {
+            anyhow::bail!("registered worktree is missing gitdir link");
+        }
+        return Ok(None);
+    }
+
+    let gitdir_meta = fs::metadata(&gitdir)?;
+    anyhow::ensure!(gitdir_meta.is_file(), "worktree gitdir is not a file");
+    let gitdir_bytes = fs::read(&gitdir)?;
+    anyhow::ensure!(
+        !gitdir_bytes.contains(&0) && gitdir_bytes.iter().any(|b| !b.is_ascii_whitespace()),
+        "worktree gitdir link is empty or invalid"
+    );
+
+    let head_meta = fs::metadata(&head)?;
+    anyhow::ensure!(head_meta.is_file(), "worktree HEAD is not a file");
+    Ok(Some(head))
+}
+
+fn is_valid_oid(oid: &str) -> bool {
+    (oid.len() == 40 || oid.len() == 64) && oid.as_bytes().iter().all(u8::is_ascii_hexdigit)
+}
+
 /// Branches and checkouts as they are now, read without starting Git so it is
 /// safe under the store lock.
 struct CurrentRefs {
@@ -270,7 +331,10 @@ impl CurrentRefs {
         match fs::read_dir(repo.commondir().join("worktrees")) {
             Ok(entries) => {
                 for entry in entries {
-                    heads.push(entry?.path().join("HEAD"));
+                    let entry = entry?;
+                    if let Some(head) = worktree_head_path(&entry)? {
+                        heads.push(head);
+                    }
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -279,16 +343,20 @@ impl CurrentRefs {
         let mut detached = Vec::new();
         for head in heads {
             let head = fs::read_to_string(head)?;
-            match head.trim().strip_prefix("ref:") {
+            let trimmed = head.trim();
+            anyhow::ensure!(!trimmed.is_empty(), "empty HEAD");
+            match trimmed.strip_prefix("ref:") {
                 Some(target) => {
-                    local_branches.extend(
-                        target
-                            .trim()
-                            .strip_prefix("refs/heads/")
-                            .map(ToOwned::to_owned),
-                    );
+                    let target = target.trim();
+                    anyhow::ensure!(target.starts_with("refs/"), "invalid symbolic HEAD");
+                    if let Some(branch) = target.strip_prefix("refs/heads/") {
+                        local_branches.insert(branch.to_owned());
+                    }
                 }
-                None => detached.push(head.trim().to_owned()),
+                None => {
+                    anyhow::ensure!(is_valid_oid(trimmed), "invalid detached HEAD");
+                    detached.push(trimmed.to_ascii_lowercase());
+                }
             }
         }
         Ok(Self {
@@ -370,6 +438,7 @@ fn prune_confirmed(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mcp::test_support::{commit_file, git, TempRepo};
 
     const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 
@@ -569,5 +638,82 @@ mod tests {
         assert!(state.should_keep(&entry(&live, BranchKind::Detached, Some(&wt))));
         let stale = format!("detached_{wt}_deadbeef");
         assert!(!state.should_keep(&entry(&stale, BranchKind::Detached, Some(&wt))));
+    }
+
+    #[test]
+    fn recheck_skips_unrelated_worktree_entries_and_reads_valid_worktrees() {
+        let repo = TempRepo::init();
+        commit_file(repo.path(), "fixture.rs", "fn target() {}\n", "base");
+        let wt_dir = tempfile::tempdir().expect("tempdir");
+        let wt_path = wt_dir.path().join("wt");
+        let wt_str = wt_path.to_str().expect("utf-8 path");
+        git(repo.path(), &["worktree", "add", "--detach", wt_str]);
+        git(&wt_path, &["symbolic-ref", "HEAD", "refs/heads/unborn-wt"]);
+
+        let worktrees = repo.path().join(".git/worktrees");
+        fs::write(worktrees.join(".DS_Store"), b"finder metadata").expect("stray file");
+        fs::create_dir_all(worktrees.join("stray-dir")).expect("stray dir");
+        fs::write(worktrees.join("stray-dir/notes.txt"), b"unrelated").expect("stray note");
+
+        let refs = CurrentRefs::read(repo.path()).expect("stray entries must be skipped");
+        assert!(refs.should_keep(&entry("main", BranchKind::Branch, None)));
+        assert!(refs.should_keep(&entry("unborn-wt", BranchKind::Branch, None)));
+        assert!(!refs.should_keep(&entry("expired", BranchKind::Branch, None)));
+    }
+
+    #[test]
+    fn recheck_fails_closed_for_malformed_genuine_worktree_registrations() {
+        let repo = TempRepo::init();
+        let sha = commit_file(repo.path(), "fixture.rs", "fn target() {}\n", "base");
+        let wt_dir = tempfile::tempdir().expect("tempdir");
+        let wt_path = wt_dir.path().join("wt");
+        let wt_str = wt_path.to_str().expect("utf-8 path");
+        git(repo.path(), &["worktree", "add", "--detach", wt_str]);
+        let admin_dir = PathBuf::from(git(&wt_path, &["rev-parse", "--absolute-git-dir"]));
+
+        // Keep a stray file alongside the genuine registration throughout.
+        let worktrees = repo.path().join(".git/worktrees");
+        fs::write(worktrees.join(".DS_Store"), b"finder metadata").expect("stray file");
+        assert!(CurrentRefs::read(repo.path()).is_ok());
+
+        // Missing or unreadable/malformed HEAD on a registered worktree fails closed.
+        let head = admin_dir.join("HEAD");
+        fs::remove_file(&head).expect("remove HEAD");
+        assert!(CurrentRefs::read(repo.path()).is_err());
+
+        fs::write(&head, b"").expect("empty HEAD");
+        assert!(CurrentRefs::read(repo.path()).is_err());
+
+        fs::write(&head, b"not-a-valid-head\n").expect("corrupt HEAD");
+        assert!(CurrentRefs::read(repo.path()).is_err());
+
+        fs::write(&head, format!("{sha}\n")).expect("restore HEAD");
+        assert!(CurrentRefs::read(repo.path()).is_ok());
+
+        // Missing or malformed gitdir link on a genuine registration fails closed.
+        let gitdir = admin_dir.join("gitdir");
+        let orig_gitdir = fs::read(&gitdir).expect("read gitdir");
+        fs::write(&gitdir, b"   \n").expect("empty gitdir");
+        assert!(CurrentRefs::read(repo.path()).is_err());
+
+        fs::remove_file(&gitdir).expect("remove gitdir");
+        assert!(CurrentRefs::read(repo.path()).is_err());
+
+        fs::create_dir(&gitdir).expect("dir gitdir");
+        assert!(CurrentRefs::read(repo.path()).is_err());
+
+        fs::remove_dir(&gitdir).expect("remove dir gitdir");
+        fs::write(&gitdir, orig_gitdir).expect("restore gitdir");
+        assert!(CurrentRefs::read(repo.path()).is_ok());
+
+        #[cfg(unix)]
+        {
+            let dangling = worktrees.join("dangling");
+            std::os::unix::fs::symlink(repo.path().join("missing-target"), &dangling)
+                .expect("dangling symlink");
+            assert!(CurrentRefs::read(repo.path()).is_err());
+            fs::remove_file(&dangling).expect("remove dangling symlink");
+            assert!(CurrentRefs::read(repo.path()).is_ok());
+        }
     }
 }
