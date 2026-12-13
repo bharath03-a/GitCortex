@@ -255,3 +255,16 @@ fn viewer_refuses_uncommitted_edits_combined_with_another_problem() {
     edit_source(&missing);
     assert_refused(&run_web_on_busy_port(&missing), "missing", "gcx init");
 }
+
+#[test]
+fn tag_named_like_the_branch_does_not_hide_a_stale_graph() {
+    let f = Fixture::new();
+    f.init();
+    f.git(&["tag", "main"]);
+    let server = Server::start(&f, &["--branch", "main"]);
+    server.assert_state("ready");
+    edit_source(&f);
+    server.assert_state("unverified");
+    commit_without_hooks(&f);
+    server.assert_state("stale");
+}

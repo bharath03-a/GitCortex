@@ -260,6 +260,20 @@ fn git(root: &Path, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
+/// Commit a graph key names. A branch wins over a tag with the same name, and a
+/// full commit ID over any ref.
+fn branch_commit(root: &Path, key: &str) -> Option<String> {
+    let commit = |rev: &str| {
+        let rev = format!("{rev}^{{commit}}");
+        git(root, &["rev-parse", "--verify", "--end-of-options", &rev])
+    };
+    let full_id = key.len() == 40 && key.bytes().all(|b| b.is_ascii_hexdigit());
+    (!full_id)
+        .then(|| commit(&format!("refs/heads/{key}")))
+        .flatten()
+        .or_else(|| commit(key))
+}
+
 pub fn inspect(root: &Path, store: &dyn GraphStore, branch: &str) -> IndexReadiness {
     inspect_with_pending(root, store, branch, false)
 }
@@ -272,24 +286,20 @@ pub fn inspect_with_pending(
 ) -> IndexReadiness {
     let checkout_branch = detect_current_branch(root);
     let checkout_revision = git(root, &["rev-parse", "--verify", "HEAD"]);
-    let target_revision = if checkout_branch.as_deref() == Some(branch) {
+    // Git shortens the checked-out `main` to `heads/main` when a tag shares
+    // its name, so compare the full ref as well.
+    let checkout_scope = checkout_branch.as_deref() == Some(branch)
+        || git(root, &["symbolic-ref", "--quiet", "HEAD"])
+            .is_some_and(|head| head.strip_prefix("refs/heads/") == Some(branch));
+    let target_revision = if checkout_scope {
         checkout_revision.clone()
     } else {
-        git(
-            root,
-            &[
-                "rev-parse",
-                "--verify",
-                "--end-of-options",
-                &format!("{branch}^{{commit}}"),
-            ],
-        )
+        branch_commit(root, branch)
     };
     let indexed = store.last_indexed_sha(branch);
     let persisted_dirty = store.working_tree_dirty(branch);
     let changed = changed_sources(root).ok();
     let clean = changed.as_ref().map(|paths| paths.is_empty());
-    let checkout_scope = checkout_branch.as_deref() == Some(branch);
     let rules_mismatch = checkout_scope
         && (checkout_revision.as_deref().map_or(true, |head| {
             super::ignore_rules::rules_modified(root, head).unwrap_or(true)
@@ -398,15 +408,7 @@ pub(crate) fn without_evidence(
 /// requested branch's commit is still resolved from Git.
 pub(crate) fn store_busy(root: &Path, branch: &str) -> IndexReadiness {
     IndexReadiness {
-        target_revision: git(
-            root,
-            &[
-                "rev-parse",
-                "--verify",
-                "--end-of-options",
-                &format!("{branch}^{{commit}}"),
-            ],
-        ),
+        target_revision: branch_commit(root, branch),
         ..without_evidence(
             "indexing",
             branch,
@@ -571,6 +573,20 @@ mod tests {
         fn inspect(&self) -> IndexReadiness {
             inspect(self.repo.path(), &self.store, "main")
         }
+    }
+
+    #[test]
+    fn tag_sharing_another_branch_name_does_not_stand_in_for_it() {
+        let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let f = EditedRepo::new();
+        std::fs::write(f.repo.path().join("a.rs"), "pub fn original() {}\n").expect("revert");
+        git(f.repo.path(), &["tag", "main"]).expect("tag");
+        commit_file(f.repo.path(), "b.rs", "pub fn later() {}\n", "later");
+        assert_eq!(f.inspect().state, "stale");
+        git(f.repo.path(), &["switch", "-q", "-c", "other"]).expect("switch");
+        let state = f.inspect();
+        assert_eq!(state.state, "stale");
+        assert_ne!(state.target_revision, Some(f.sha));
     }
 
     #[test]
