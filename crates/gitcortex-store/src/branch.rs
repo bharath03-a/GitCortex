@@ -1,8 +1,10 @@
 use std::{
+    ffi::OsStr,
     fs::{self, File, OpenOptions},
     hash::{DefaultHasher, Hash, Hasher},
     io::{Read, Seek, Write},
     path::{Path, PathBuf},
+    process::Command,
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -215,6 +217,214 @@ pub fn resolve_git_common_dir(repo_root: &Path) -> PathBuf {
         }
     }
     canonical_root
+}
+
+/// Version 2 of the repository storage identity scheme (canonical Git common
+/// directory plus per-worktree Git admin directory).
+pub const IDENTITY_VERSION_V2: u32 = 2;
+
+/// Verified canonical Git identity for an explicit worktree root (identity v2).
+///
+/// `worktree_admin_id` is derived purely from the canonical `git_dir` path; it
+/// is not a generation token and will be reused if a repository or worktree is
+/// deleted and recreated at the same canonical paths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeIdentityV2 {
+    pub worktree_root: PathBuf,
+    pub git_common_dir: PathBuf,
+    pub git_dir: PathBuf,
+    pub common_repo_id: String,
+    /// Stable 8-hex-character identifier derived from canonical `git_dir`.
+    /// Not a generation token: reused if the same canonical admin path is
+    /// recreated.
+    pub worktree_admin_id: String,
+}
+
+const AMBIENT_GIT_DIR_ENV_VARS: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_SUPER_PREFIX",
+];
+
+fn identity_err(msg: impl Into<String>) -> GitCortexError {
+    GitCortexError::Store(msg.into())
+}
+
+fn resolve_git_pointer(base: &Path, raw: &str, label: &str) -> Result<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains(['\n', '\r']) {
+        return Err(identity_err(format!("invalid {label}")));
+    }
+    let path = PathBuf::from(trimmed);
+    Ok(if path.is_absolute() {
+        path
+    } else {
+        base.join(path)
+    })
+}
+
+fn resolve_rev_parse_path(worktree_root: &Path, raw: &str, label: &str) -> Result<PathBuf> {
+    if raw.is_empty() {
+        return Err(identity_err(format!("empty {label}")));
+    }
+    let path = PathBuf::from(raw);
+    let resolved = if path.is_absolute() {
+        path
+    } else {
+        worktree_root.join(path)
+    };
+    fs::canonicalize(resolved).map_err(GitCortexError::Io)
+}
+
+fn is_valid_common_dir(dir: &Path) -> bool {
+    dir.is_dir() && dir.join("HEAD").is_file() && dir.join("objects").is_dir()
+}
+
+fn verify_git_worktree(
+    worktree_root: &Path,
+    expected_git_dir: &Path,
+    expected_common_dir: &Path,
+) -> Result<()> {
+    let mut cmd = Command::new("git");
+    for var in AMBIENT_GIT_DIR_ENV_VARS {
+        cmd.env_remove(var);
+    }
+    let output = cmd
+        .arg("-C")
+        .arg(worktree_root)
+        .args([
+            "rev-parse",
+            "--is-inside-work-tree",
+            "--is-bare-repository",
+            "--show-toplevel",
+            "--absolute-git-dir",
+            "--git-common-dir",
+        ])
+        .output()?;
+    if !output.status.success() {
+        return Err(identity_err("git worktree verification failed"));
+    }
+    let stdout = String::from_utf8(output.stdout)
+        .map_err(|_| identity_err("non-utf8 git rev-parse output"))?;
+    let mut lines = stdout.lines();
+    let is_inside = lines
+        .next()
+        .ok_or_else(|| identity_err("incomplete git rev-parse output"))?;
+    let is_bare = lines
+        .next()
+        .ok_or_else(|| identity_err("incomplete git rev-parse output"))?;
+    let toplevel_raw = lines
+        .next()
+        .ok_or_else(|| identity_err("incomplete git rev-parse output"))?;
+    let git_dir_raw = lines
+        .next()
+        .ok_or_else(|| identity_err("incomplete git rev-parse output"))?;
+    let common_dir_raw = lines
+        .next()
+        .ok_or_else(|| identity_err("incomplete git rev-parse output"))?;
+    if lines.next().is_some() {
+        return Err(identity_err("unexpected extra git rev-parse output"));
+    }
+
+    if is_inside != "true" || is_bare != "false" {
+        return Err(identity_err("path is not a non-bare Git worktree"));
+    }
+    if resolve_rev_parse_path(worktree_root, toplevel_raw, "git toplevel")?.as_path()
+        != worktree_root
+    {
+        return Err(identity_err("git toplevel does not match worktree root"));
+    }
+    if resolve_rev_parse_path(worktree_root, git_dir_raw, "git dir")?.as_path() != expected_git_dir
+    {
+        return Err(identity_err("git dir does not match verified metadata"));
+    }
+    if resolve_rev_parse_path(worktree_root, common_dir_raw, "git common dir")?.as_path()
+        != expected_common_dir
+    {
+        return Err(identity_err(
+            "git common dir does not match verified metadata",
+        ));
+    }
+    Ok(())
+}
+
+/// Resolve and verify the canonical v2 identity for an explicit Git worktree
+/// root. Fails closed on missing, non-worktree, bare, or mismatched Git
+/// metadata.
+///
+/// Admin path identity (`worktree_admin_id`, as well as `common_repo_id`) is
+/// derived from canonical paths rather than a generation token, so deleting and
+/// recreating a repository or worktree at the same canonical paths reuses the
+/// same identity.
+pub fn resolve_worktree_identity_v2(repo_root: &Path) -> Result<WorktreeIdentityV2> {
+    let worktree_root = fs::canonicalize(repo_root)?;
+    if !worktree_root.is_dir() {
+        return Err(identity_err("worktree root is not a directory"));
+    }
+
+    let dot_git = worktree_root.join(".git");
+    let dot_git_type = fs::symlink_metadata(&dot_git)?.file_type();
+    let (git_common_dir, git_dir) = if dot_git_type.is_dir() {
+        let git_dir = fs::canonicalize(&dot_git)?;
+        if !is_valid_common_dir(&git_dir) || git_dir.join("commondir").exists() {
+            return Err(identity_err("unverified main .git directory"));
+        }
+        (git_dir.clone(), git_dir)
+    } else if dot_git_type.is_file() {
+        let raw_dot_git = fs::read_to_string(&dot_git)?;
+        let raw_gitdir = raw_dot_git
+            .trim()
+            .strip_prefix("gitdir:")
+            .ok_or_else(|| identity_err("invalid .git pointer file"))?;
+        let git_dir = fs::canonicalize(resolve_git_pointer(&worktree_root, raw_gitdir, "gitdir")?)?;
+        if !git_dir.is_dir() || !git_dir.join("HEAD").is_file() {
+            return Err(identity_err("unverified worktree admin directory"));
+        }
+        let raw_common = fs::read_to_string(git_dir.join("commondir"))?;
+        let git_common_dir =
+            fs::canonicalize(resolve_git_pointer(&git_dir, &raw_common, "commondir")?)?;
+        if !is_valid_common_dir(&git_common_dir) {
+            return Err(identity_err("unverified Git common directory"));
+        }
+        let worktrees_dir = fs::canonicalize(git_common_dir.join("worktrees"))?;
+        if git_dir.parent() != Some(worktrees_dir.as_path()) {
+            return Err(identity_err(
+                "worktree admin dir not registered under common dir",
+            ));
+        }
+        let raw_back = fs::read_to_string(git_dir.join("gitdir"))?;
+        let back_dot_git = resolve_git_pointer(&git_dir, &raw_back, "worktree gitdir")?;
+        let back_root = back_dot_git
+            .parent()
+            .filter(|_| back_dot_git.file_name() == Some(OsStr::new(".git")))
+            .ok_or_else(|| identity_err("invalid worktree gitdir backlink"))?;
+        if fs::canonicalize(back_root)? != worktree_root {
+            return Err(identity_err("worktree root does not match admin gitdir"));
+        }
+        (git_common_dir, git_dir)
+    } else {
+        return Err(identity_err("unsupported .git entry"));
+    };
+
+    verify_git_worktree(&worktree_root, &git_dir, &git_common_dir)?;
+
+    let common_repo_id = repo_id(&git_common_dir);
+    let worktree_admin_id =
+        blake3::hash(git_dir.to_string_lossy().as_bytes()).to_hex()[..8].to_owned();
+    Ok(WorktreeIdentityV2 {
+        worktree_root,
+        git_common_dir,
+        git_dir,
+        common_repo_id,
+        worktree_admin_id,
+    })
 }
 
 // ── Platform data and cache paths ─────────────────────────────────────────────
