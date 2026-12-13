@@ -1,14 +1,11 @@
-use std::{
-    collections::HashSet,
-    path::{Path, PathBuf},
-};
+use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use clap::Subcommand;
+use gitcortex_mcp::mcp::branch_gc::GitKeepState;
 use gitcortex_store::{
-    branch::{self, BranchKind},
-    kuzu::{BranchGcReport, KuzuGraphStore},
-    meta::BranchEntry,
+    branch,
+    kuzu::KuzuGraphStore,
     usage::{
         apply_prune, inspect_repo_dir, plan_prune, scan_store_root, PrunePolicy, RepoStatus,
         RepoUsage,
@@ -28,6 +25,8 @@ pub enum StorageCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Report path-free disk totals for all local GitCortex stores as JSON.
+    Summary,
     /// Reclaim orphaned stores, historical backups, or stale unknown stores (dry-run by default).
     Prune {
         /// Select stores whose repository directory was deleted (parent still exists).
@@ -60,6 +59,14 @@ pub enum StorageCmd {
 pub fn run(cmd: StorageCmd) -> Result<()> {
     match cmd {
         StorageCmd::List { all, json } => run_list(all, json),
+        StorageCmd::Summary => {
+            let summary = gitcortex_store::usage::summarize_storage_roots(
+                &branch::data_root(),
+                &branch::cache_root(),
+            )?;
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+            Ok(())
+        }
         StorageCmd::Prune {
             orphaned,
             backups,
@@ -208,6 +215,15 @@ fn run_prune(
             paint(name_style(), &format_bytes(plan.bytes)),
             plan.items.len(),
         );
+        if plan
+            .items
+            .iter()
+            .any(|(usage, _)| usage.status == RepoStatus::Backup)
+        {
+            println!(
+                "A backup is deleted only if its live graph can be read and returns the same rows. Index pages are not checked."
+            );
+        }
         return Ok(());
     }
 
@@ -217,6 +233,19 @@ fn run_prune(
         paint(header_style(), "pruned:"),
         paint(name_style(), &format_bytes(report.removed)),
     );
+    if !report.skipped_changed.is_empty() {
+        println!(
+            "Skipped {} changed prune target(s). Run the preview again.",
+            report.skipped_changed.len()
+        );
+    }
+    for (path, reason) in &report.skipped_recovery {
+        println!("Kept {}: {reason}.", path.display());
+    }
+    if !report.skipped_recovery.is_empty() {
+        println!("Kept backups are never removed automatically; delete them by hand once the live graph is known good.");
+    }
+
     if !report.skipped_locked.is_empty() {
         println!(
             "{} {} locked item(s) skipped:",
@@ -228,117 +257,6 @@ fn run_prune(
         }
     }
     Ok(())
-}
-
-struct GitKeepState {
-    local_branches: HashSet<String>,
-    /// `(worktree_id_8hex, full_head_sha)` for each currently detached worktree.
-    detached_heads: Vec<(String, String)>,
-}
-
-impl GitKeepState {
-    fn load(repo_root: &Path) -> Result<Self> {
-        let refs_out = std::process::Command::new("git")
-            .args(["for-each-ref", "--format=%(refname:short)", "refs/heads"])
-            .current_dir(repo_root)
-            .output()
-            .context("git for-each-ref failed")?;
-        if !refs_out.status.success() {
-            anyhow::bail!("git for-each-ref refs/heads failed");
-        }
-        let local_branches: HashSet<String> = String::from_utf8(refs_out.stdout)?
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .map(ToOwned::to_owned)
-            .collect();
-
-        let wt_out = std::process::Command::new("git")
-            .args(["worktree", "list", "--porcelain"])
-            .current_dir(repo_root)
-            .output()
-            .context("git worktree list failed")?;
-        let mut detached_heads = Vec::new();
-        if wt_out.status.success() {
-            let text = String::from_utf8_lossy(&wt_out.stdout);
-            let mut cur_path: Option<PathBuf> = None;
-            let mut cur_head: Option<String> = None;
-            let mut cur_detached = false;
-            let flush = |path: &mut Option<PathBuf>,
-                         head: &mut Option<String>,
-                         detached: &mut bool,
-                         out: &mut Vec<(String, String)>| {
-                if *detached {
-                    if let (Some(p), Some(h)) = (path.take(), head.take()) {
-                        out.push((branch::worktree_id(&p), h));
-                    }
-                }
-                *path = None;
-                *head = None;
-                *detached = false;
-            };
-            for line in text.lines() {
-                let line = line.trim();
-                if line.is_empty() {
-                    flush(
-                        &mut cur_path,
-                        &mut cur_head,
-                        &mut cur_detached,
-                        &mut detached_heads,
-                    );
-                } else if let Some(p) = line.strip_prefix("worktree ") {
-                    cur_path = Some(PathBuf::from(p));
-                } else if let Some(h) = line.strip_prefix("HEAD ") {
-                    cur_head = Some(h.to_owned());
-                } else if line == "detached" {
-                    cur_detached = true;
-                }
-            }
-            flush(
-                &mut cur_path,
-                &mut cur_head,
-                &mut cur_detached,
-                &mut detached_heads,
-            );
-        }
-
-        Ok(Self {
-            local_branches,
-            detached_heads,
-        })
-    }
-
-    fn should_keep(&self, entry: &BranchEntry) -> bool {
-        match entry.kind {
-            BranchKind::Commit => true,
-            BranchKind::Branch => self.local_branches.contains(&entry.name),
-            BranchKind::Detached => {
-                if let Some(wt_id) = entry.worktree_id.as_deref() {
-                    let short_sha = entry
-                        .name
-                        .strip_prefix(&format!("detached_{wt_id}_"))
-                        .unwrap_or(&entry.name);
-                    self.detached_heads
-                        .iter()
-                        .any(|(id, sha)| id == wt_id && sha.starts_with(short_sha))
-                } else {
-                    self.detached_heads
-                        .iter()
-                        .any(|(_, sha)| sha.starts_with(&entry.name))
-                }
-            }
-        }
-    }
-}
-
-/// Run branch GC against an already-open store (used by `gcx hook --branch-switch`).
-pub(crate) fn run_gc_on_store(
-    repo_root: &Path,
-    store: &mut KuzuGraphStore,
-) -> Result<BranchGcReport> {
-    let state = GitKeepState::load(repo_root)?;
-    let report = store.prune_branches(&|entry| state.should_keep(entry))?;
-    Ok(report)
 }
 
 fn run_gc(apply: bool) -> Result<()> {

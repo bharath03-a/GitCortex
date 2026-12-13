@@ -3,9 +3,10 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use gitcortex_core::store::GraphStore;
 use gitcortex_indexer::IncrementalIndexer;
+use gitcortex_mcp::mcp::branch_gc::prune_stale_branches;
 use gitcortex_store::{kuzu::KuzuGraphStore, meta};
 
-use crate::cmd::{export, init::helpers::repo_root, serve_lock, storage};
+use crate::cmd::{export, init::helpers::repo_root, serve_lock};
 
 fn maybe_run_daily_branch_gc(repo_root: &std::path::Path, store: &mut KuzuGraphStore) {
     let gc_t0 = Instant::now();
@@ -20,7 +21,7 @@ fn maybe_run_daily_branch_gc(repo_root: &std::path::Path, store: &mut KuzuGraphS
         return;
     }
 
-    match storage::run_gc_on_store(repo_root, store) {
+    match prune_stale_branches(repo_root, store) {
         Ok(report) => {
             if let Err(err) = meta::mark_branch_gc_now(&repo_id) {
                 tracing::debug!("failed to record last_branch_gc: {err}");

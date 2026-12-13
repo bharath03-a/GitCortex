@@ -249,6 +249,7 @@ Every MCP tool response carries an `index` metadata envelope with `state`,
 | `unavailable` | `false` | Repository or store state could not be inspected. |
 
 **Overlay checkpoint & skipped-file rule:**
+- The watcher batches file events. After quiet checks, its fallback scan for missed events backs off from 2 to 4 to 8 seconds. A new source event resets the interval. A missed event can therefore take up to one scan interval plus processing time to reconcile. Readiness verifies disk state independently.
 - After a successful live watcher batch on a dirty checkout, the daemon atomically writes `<branch_key>.overlay` next to `<branch_key>.dirty` containing `{ head, branch_key, files: { path -> git_blob_sha1 | null }, ignore: git_blob_sha1 | null }`, where `ignore` is the hash of the working-tree `.gitcortex/ignore` the overlay was indexed under. The `.dirty` marker stays set until the working tree returns to a clean `HEAD`.
 - `readiness::inspect` certifies a dirty checkout (`state = "ready"`, `working_tree_verified = true`) only when `.dirty` is set, no watcher events are pending, the checkpoint's `head` and `branch_key` match the checkout, its path set exactly equals `changed_sources(root)`, every file's current git-blob SHA-1 on disk matches the checkpoint (`null` for deleted tracked files whose path is absent on disk), and the current `.gitcortex/ignore` hash matches `ignore`.
 - **Ignored and unsupported files** (`.gitcortex/ignore` patterns, `.git/`, `.gitcortex/`, `target/`, `node_modules/`, and non-indexed extensions) are excluded by `IncrementalIndexer::includes_path` from both `changed_sources(root)` and the checkpoint: they do not block certification and are never claimed as indexed. When a file already in the graph becomes ignored, its nodes are removed on its next change.
@@ -645,17 +646,36 @@ gcx storage <SUBCOMMAND>
 | Subcommand | Flags | Description |
 |------------|-------|-------------|
 | `list` | `[--all] [--json]` | Show disk usage, status, and branch inventory for the current repository (or every local store with `--all`). |
-| `prune` | `[--orphaned] [--backups] [--unknown-older-than <DAYS>] [--apply]` | Plan or remove orphaned repo stores, historical `*.bak-*` / `graph.kuzu.pre-compact-*` backups, or old metadata-less stores. |
+| `summary` | | Emit path-free JSON totals by component across the local data root and model cache. |
+| `prune` | `[--orphaned] [--backups] [--unknown-older-than <DAYS>] [--apply]` | Plan or remove orphaned repo stores, historical `*.bak-*` / `graph.kuzu.pre-compact-*` backups, or metadata-less stores with an old regular `graph.kuzu` file. Unrecognized directories without a graph are preserved. A `graph.kuzu.pre-compact-*` backup or `*.bak-*` directory is removed only when its live graph can be read and returns the same rows; otherwise it is kept and the reason is printed. |
 | `gc` | `[--apply]` | Plan or drop deleted branch tables and stale detached snapshots for the current repository. |
 | `compact` | `[--apply]` | Plan or reclaim unused space inside `graph.kuzu` via atomic payload swap. |
 
 ```bash
 gcx storage list --all
+gcx storage summary                          # path-free support report
 gcx storage prune --orphaned --backups        # dry-run plan
 gcx storage prune --orphaned --backups --apply
 gcx storage gc                                # dry-run plan
 gcx storage compact --apply
 ```
+
+The backup comparison scans graph tables. It does not check Kuzu's index pages,
+so it cannot detect every kind of damage. Some damaged graphs also make Kuzu
+exhaust memory while opening them, which `gcx` cannot limit. That ends the prune
+run early, and the backup being compared is kept.
+
+`summary` reports apparent file length and, on Unix, filesystem blocks allocated.
+Allocated bytes reflect per-file accounting, which can count shared blocks more
+than once on copy-on-write filesystems. It groups graph files, WAL, embeddings,
+backups and compaction artifacts, models under the data and cache roots, and other files. Overlapping roots
+are counted once.
+It skips symlinks and works without opening or locking the graph database.
+
+The editor daemon checks daily for deleted branch indexes and stale detached
+snapshots. It waits until startup has settled and retries if the store is busy.
+Commit snapshots remain available. Older Git versions that reject NUL-delimited worktree listings retain all detached snapshots. An unreadable worktree inventory aborts cleanup. Use `gcx storage compact --apply` separately
+to return unused database pages to the filesystem.
 
 ---
 

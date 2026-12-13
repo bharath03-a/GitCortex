@@ -54,9 +54,33 @@ fn remove_dir_if_exists(path: &Path) -> Result<()> {
     }
 }
 
+/// Never equal to a rules hash, so the next index run replaces every file. A
+/// missing marker would match a repository without ignore rules, and files
+/// deleted since the restored graph was written would keep their symbols.
+const REBUILD_RULES_MARKER: &str = "rebuild-after-restore";
+
+/// Withdraw every branch's claim to hold its last indexed commit.
+fn withdraw_index_claims(dir: &Path) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|ext| ext == "sha") {
+            branch::write_atomic(
+                &path.with_extension("ignore"),
+                REBUILD_RULES_MARKER.as_bytes(),
+            )?;
+            remove_if_exists(&path)?;
+        }
+    }
+    Ok(())
+}
+
 /// If a previous compaction crashed between moving the live payload aside and
 /// renaming the compacted payload into place (`graph.kuzu` missing while a
 /// `graph.kuzu.pre-compact-*` backup exists), restore the backup before opening.
+///
+/// Only an unfinished swap, whose staged graph is still in place, proves the
+/// backup is the last live graph. Otherwise index claims are withdrawn first,
+/// so neither an older backup nor an empty graph is certified.
 ///
 /// Callers must hold the exclusive repository lock before calling this.
 pub(super) fn recover_pre_compact_if_needed(repo_id: &str) -> Result<bool> {
@@ -86,12 +110,15 @@ pub(super) fn recover_pre_compact_if_needed(repo_id: &str) -> Result<bool> {
         candidates.push((suffix.parse::<u64>().ok(), suffix.to_owned()));
     }
 
-    if candidates.is_empty() {
-        return Ok(false);
-    }
-
     candidates.sort();
-    let (_, suffix) = candidates.pop().expect("non-empty candidates");
+    let Some((_, suffix)) = candidates.pop() else {
+        withdraw_index_claims(&dir)?;
+        return Ok(false);
+    };
+    let staging = dir.join(format!("compact-{suffix}"));
+    if !staging.join("graph.kuzu").is_file() {
+        withdraw_index_claims(&dir)?;
+    }
     let bak_db = dir.join(format!("graph.kuzu.pre-compact-{suffix}"));
     let bak_wal = dir.join(format!("graph.kuzu.pre-compact-{suffix}.wal"));
 
@@ -102,13 +129,12 @@ pub(super) fn recover_pre_compact_if_needed(repo_id: &str) -> Result<bool> {
 
     // Remove the matching uncommitted staging dir, if any, so recovery leaves
     // the data directory clean.
-    let staging = dir.join(format!("compact-{suffix}"));
     let _ = remove_dir_if_exists(&staging);
 
     tracing::warn!(
         repo_id,
         backup = %suffix,
-        "restored graph.kuzu from interrupted compaction backup"
+        "graph.kuzu was missing; restored it from a compaction backup"
     );
     Ok(true)
 }
@@ -242,6 +268,31 @@ fn compute_db_fingerprints(
     }
 
     Ok(digests)
+}
+
+/// Check that the live graph in `dir` opens and returns the same rows as
+/// `backup`. This scans tables, so damage confined to Kuzu's index pages is not
+/// detected. Kuzu can exhaust memory opening some damaged files, outside its
+/// buffer pool limit; the process then dies before anything is deleted.
+/// Both databases are opened read-only. Callers must hold the repository lock.
+pub(crate) fn verify_live_matches_backup(
+    dir: &Path,
+    backup: &Path,
+) -> std::result::Result<(), String> {
+    let contents = |path: &Path| -> Result<BTreeMap<String, [u8; 32]>> {
+        let db = Database::new(path, SystemConfig::default().read_only(true))
+            .map_err(|e| GitCortexError::Store(format!("open db: {e}")))?;
+        let conn =
+            Connection::new(&db).map_err(|e| GitCortexError::Store(format!("connect db: {e}")))?;
+        compute_db_fingerprints(&conn, &db_schema::list_branch_table_keys(&conn)?)
+    };
+    let [live_db, _] = branch::payload_files_in_dir(dir);
+    let live = contents(&live_db).map_err(|e| format!("the live graph cannot be read: {e}"))?;
+    let saved = contents(backup).map_err(|e| format!("the backup cannot be read: {e}"))?;
+    if live != saved {
+        return Err("the live graph's rows differ from this backup".to_owned());
+    }
+    Ok(())
 }
 
 fn allocate_compact_ts(repo_id: &str) -> u64 {

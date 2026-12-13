@@ -24,6 +24,7 @@ mod escape;
 mod queries;
 mod values;
 
+pub(crate) use compact::verify_live_matches_backup;
 pub use compact::{CompactPhase, CompactReport};
 
 use conv::{edge_kind_from_str, lang_scope_clause, vis_str};

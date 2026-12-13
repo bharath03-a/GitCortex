@@ -18,6 +18,16 @@ use tracing::{info, warn};
 const DEBOUNCE_MS: u64 = 500;
 const MAX_BATCH_MS: u64 = 1_000;
 const MAX_PENDING: usize = 4096;
+const MIN_IDLE_PROBE: Duration = Duration::from_secs(2);
+const MAX_IDLE_PROBE: Duration = Duration::from_secs(8);
+
+fn next_probe_period(period: Duration, active: bool) -> Duration {
+    if active {
+        MIN_IDLE_PROBE
+    } else {
+        (period * 2).min(MAX_IDLE_PROBE)
+    }
+}
 
 /// Rules file hash; `None` when it could not be read safely.
 type RulesHash = Option<Option<String>>;
@@ -182,6 +192,7 @@ async fn run_watcher(
     let mut observed_disk: HashMap<PathBuf, Option<(u64, Option<std::time::SystemTime>)>> =
         HashMap::new();
     let mut last_probe = Instant::now();
+    let mut probe_period = MIN_IDLE_PROBE;
     // `.gitcortex/ignore` hash the graph was last reconciled under; events in
     // `.gitcortex/` are not delivered, so rule edits are detected by polling.
     let mut applied_rules: Option<RulesHash> = None;
@@ -189,10 +200,11 @@ async fn run_watcher(
     // On daemon restart, if the persisted store already holds a dirty overlay
     // whose checkpoint matches HEAD and the current changed source bytes on
     // disk, recertify immediately without running a redundant full re-index.
-    if let (Some(current), Some(head)) = (
-        super::helpers::detect_current_branch(&repo_root),
-        git(&repo_root, &["rev-parse", "--verify", "HEAD"]),
-    ) {
+    if let Some(CheckoutState {
+        branch: current,
+        head: Some(head),
+    }) = checkout_state(&repo_root)
+    {
         let pre_epoch = event_epoch.load(Ordering::Acquire);
         let recertified = store_arc.lock().ok().and_then(|store| {
             let last = store.last_indexed_sha(&current).ok().flatten()?;
@@ -233,12 +245,15 @@ async fn run_watcher(
         }
     }
 
+    let mut branch_cache = BranchCache::default();
     let mut tick = interval(Duration::from_millis(DEBOUNCE_MS));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             path = rx.recv() => {
                 let Some(path) = path else { break; };
+                branch_cache.invalidate();
+                probe_period = MIN_IDLE_PROBE;
                 first_event.get_or_insert_with(Instant::now);
                 last_event = Instant::now();
                 events_pending.store(true, Ordering::Release);
@@ -246,11 +261,12 @@ async fn run_watcher(
                 if rescan.load(Ordering::Acquire) { unhealthy.store(true, Ordering::Release); }
             }
             _ = tick.tick() => {
-                let Some(current) = super::helpers::detect_current_branch(&repo_root) else {
-                    unhealthy.store(true, Ordering::Release);
-                    continue;
-                };
-                let Some(head) = git(&repo_root, &["rev-parse", "--verify", "HEAD"]) else {
+                if rescan.load(Ordering::Acquire) || events_pending.load(Ordering::Acquire) {
+                    branch_cache.invalidate();
+                }
+                let Some((CheckoutState { branch: current, head: Some(head) }, cached)) =
+                    branch_cache.resolve(&repo_root, Instant::now())
+                else {
                     unhealthy.store(true, Ordering::Release);
                     continue;
                 };
@@ -261,8 +277,10 @@ async fn run_watcher(
                     || (!pending.is_empty() && last_event.elapsed() >= Duration::from_millis(DEBOUNCE_MS));
                 // Coalescing OS backends can omit a create event when a rename
                 // happens in the same directory. Probe changed source metadata
-                // on active batches, with an idle fallback every two seconds.
-                if due || head_changed || branch_changed || last_probe.elapsed() >= Duration::from_secs(2) {
+                // on active batches. Back off only after quiet, successful scans.
+                // Query-time readiness still verifies against disk independently.
+                let active = due || head_changed || branch_changed || rescan.load(Ordering::Acquire);
+                if active || last_probe.elapsed() >= probe_period {
                     match super::readiness::changed_sources(&repo_root) {
                         Ok(paths) => {
                             let mut observed = HashMap::new();
@@ -286,6 +304,8 @@ async fn run_watcher(
                         }
                         Err(_) => { rescan.store(true, Ordering::Release); }
                     }
+                    probe_period = next_probe_period(probe_period,
+                        active || !pending.is_empty() || rescan.load(Ordering::Acquire));
                     last_probe = Instant::now();
                 }
                 let due = due || first_event.is_some_and(|first: Instant| first.elapsed() >= Duration::from_millis(MAX_BATCH_MS));
@@ -293,6 +313,17 @@ async fn run_watcher(
                 let rules_changed = applied_rules.as_ref().is_some_and(|applied| applied != &rules);
                 let recover = rescan.swap(false, Ordering::AcqRel) || branch_changed || rules_changed;
                 if !recover && !due && !head_changed { continue; }
+                // Cache only gates idle ticks; any write re-verifies via CLI.
+                if cached {
+                    branch_cache.invalidate();
+                    let expected = CheckoutState { branch: current.clone(), head: Some(head.clone()) };
+                    if checkout_state(&repo_root).as_ref() != Some(&expected) {
+                        events_pending.store(true, Ordering::Release);
+                        unhealthy.store(true, Ordering::Release);
+                        if recover { rescan.store(true, Ordering::Release); }
+                        continue;
+                    }
+                }
                 events_pending.store(true, Ordering::Release);
                 if recover || head_changed {
                     unhealthy.store(true, Ordering::Release);
@@ -337,6 +368,111 @@ async fn run_watcher(
     Ok(())
 }
 
+/// `branch` is the storage key from `helpers::detect_current_branch` (CLI), so
+/// ref/tag ambiguity (`heads/foo`) and `core.abbrev` match every other reader.
+/// `head` is the full commit id: `None` while HEAD is unborn or dangling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CheckoutState {
+    branch: String,
+    head: Option<String>,
+}
+
+const BRANCH_CACHE_TTL: Duration = Duration::from_secs(30);
+
+/// Cheap in-process HEAD fingerprint: symbolic target plus resolved full id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HeadKey {
+    symbolic: Option<Vec<u8>>,
+    head: Option<git2::Oid>,
+}
+
+fn head_key(root: &Path) -> Option<HeadKey> {
+    // `discover` mirrors git's upward search and resolves a linked worktree's
+    // `.git` file to its per-worktree HEAD.
+    let repo = git2::Repository::discover(root).ok()?;
+    let head_ref = repo.find_reference("HEAD").ok()?;
+    let symbolic = head_ref.symbolic_target_bytes().map(<[u8]>::to_vec);
+    let head = head_ref
+        .resolve()
+        .ok()
+        .and_then(|resolved| resolved.target())
+        .filter(|oid| repo.find_object(*oid, None).is_ok());
+    (symbolic.is_some() || head.is_some()).then_some(HeadKey { symbolic, head })
+}
+
+/// Uncached CLI resolution. Fails closed unless HEAD is identical before and
+/// after the subprocess, so the branch key provably belongs to `key.head`.
+fn resolve_checkout(root: &Path) -> Option<(HeadKey, CheckoutState)> {
+    let before = head_key(root)?;
+    let branch = super::helpers::detect_current_branch(root)?;
+    if head_key(root)? != before {
+        return None;
+    }
+    let head = before.head.map(|oid| oid.to_string());
+    Some((before, CheckoutState { branch, head }))
+}
+
+fn checkout_state(root: &Path) -> Option<CheckoutState> {
+    resolve_checkout(root).map(|(_, state)| state)
+}
+
+/// Idle-tick only cache of the CLI branch key. Ref-namespace changes that do
+/// not move HEAD (e.g. a colliding tag) are bounded by the TTL fallback.
+#[derive(Debug, Default)]
+struct BranchCache {
+    entry: Option<(HeadKey, String, Instant)>,
+}
+
+impl BranchCache {
+    fn invalidate(&mut self) {
+        self.entry = None;
+    }
+
+    fn get(&self, key: &HeadKey, now: Instant) -> Option<&str> {
+        let (cached, branch, at) = self.entry.as_ref()?;
+        (cached == key && now.saturating_duration_since(*at) < BRANCH_CACHE_TTL)
+            .then_some(branch.as_str())
+    }
+
+    /// Returns the state and whether it came from cache (not CLI-verified).
+    fn resolve(&mut self, root: &Path, now: Instant) -> Option<(CheckoutState, bool)> {
+        let Some(key) = head_key(root) else {
+            self.invalidate();
+            return None;
+        };
+        if let Some(branch) = self.get(&key, now) {
+            let head = key.head.map(|oid| oid.to_string());
+            return Some((
+                CheckoutState {
+                    branch: branch.to_owned(),
+                    head,
+                },
+                true,
+            ));
+        }
+        match resolve_checkout(root) {
+            Some((key, state)) => {
+                self.entry = Some((key, state.branch.clone(), now));
+                Some((state, false))
+            }
+            None => {
+                self.invalidate();
+                None
+            }
+        }
+    }
+}
+
+fn current_branch(root: &Path) -> Option<String> {
+    checkout_state(root).map(|state| state.branch)
+}
+
+fn checkout_matches(root: &Path, branch: &str, head: &str) -> bool {
+    checkout_state(root)
+        .is_some_and(|state| state.branch == branch && state.head.as_deref() == Some(head))
+}
+
+#[cfg(test)]
 fn git(root: &Path, args: &[&str]) -> Option<String> {
     let out = std::process::Command::new("git")
         .args(args)
@@ -428,8 +564,7 @@ fn apply_disk_batch_inner(
         diff
     };
     anyhow::ensure!(
-        super::helpers::detect_current_branch(root).as_deref() == Some(branch)
-            && git(root, &["rev-parse", "--verify", "HEAD"]).as_deref() == Some(head),
+        checkout_matches(root, branch, head),
         "checkout changed while indexing"
     );
     let changed_after = super::readiness::changed_sources(root)?;
@@ -545,8 +680,7 @@ fn apply_disk_batch_inner(
     }
     revision.fetch_add(1, Ordering::Release);
     anyhow::ensure!(
-        super::helpers::detect_current_branch(root).as_deref() == Some(branch)
-            && git(root, &["rev-parse", "--verify", "HEAD"]).as_deref() == Some(head),
+        checkout_matches(root, branch, head),
         "checkout changed while applying index"
     );
     Ok(())
@@ -587,8 +721,7 @@ pub(crate) fn sync_commit(
         );
     }
     anyhow::ensure!(
-        indexed_head == head
-            && super::helpers::detect_current_branch(root).as_deref() == Some(branch),
+        indexed_head == head && current_branch(root).as_deref() == Some(branch),
         "checkout changed during commit synchronization"
     );
     super::readiness::remove_overlay_checkpoint(root, branch)?;
@@ -696,6 +829,212 @@ mod tests {
         assert!(!indexes_event(EventKind::Access(
             notify::event::AccessKind::Any
         )));
+    }
+
+    fn init_repo(root: &Path, branch: &str) -> git2::Repository {
+        let repo = git2::Repository::init(root).expect("init");
+        repo.set_head(&format!("refs/heads/{branch}"))
+            .expect("unborn head");
+        repo
+    }
+
+    fn commit(repo: &git2::Repository) -> git2::Oid {
+        let sig = git2::Signature::now("Test", "t@t").expect("sig");
+        let tree_id = repo.index().expect("index").write_tree().expect("tree");
+        let tree = repo.find_tree(tree_id).expect("tree");
+        let parent = repo.head().ok().and_then(|h| h.peel_to_commit().ok());
+        let parents: Vec<_> = parent.iter().collect();
+        repo.commit(Some("HEAD"), &sig, &sig, "c", &tree, &parents)
+            .expect("commit")
+    }
+
+    #[test]
+    fn idle_reconciliation_backs_off_and_resets_on_activity() {
+        let mut period = MIN_IDLE_PROBE;
+        for seconds in [4, 8, 8] {
+            period = next_probe_period(period, false);
+            assert_eq!(period, Duration::from_secs(seconds));
+        }
+        assert_eq!(next_probe_period(period, true), MIN_IDLE_PROBE);
+    }
+
+    #[test]
+    fn checkout_state_reports_branch_and_head() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let repo = init_repo(tmp.path(), "feature/x");
+        let oid = commit(&repo);
+        assert_eq!(
+            checkout_state(tmp.path()),
+            Some(CheckoutState {
+                branch: "feature/x".into(),
+                head: Some(oid.to_string()),
+            })
+        );
+        assert!(checkout_matches(tmp.path(), "feature/x", &oid.to_string()));
+        assert!(!checkout_matches(tmp.path(), "main", &oid.to_string()));
+        assert_eq!(current_branch(tmp.path()).as_deref(), Some("feature/x"));
+    }
+
+    #[test]
+    fn checkout_state_unborn_branch_keeps_name_without_head() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        init_repo(tmp.path(), "main");
+        let state = checkout_state(tmp.path()).expect("state");
+        assert_eq!(state.branch, "main");
+        assert_eq!(state.head, None);
+    }
+
+    #[test]
+    fn checkout_state_detached_uses_abbreviated_sha() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let repo = init_repo(tmp.path(), "main");
+        let oid = commit(&repo);
+        repo.set_head_detached(oid).expect("detach");
+        let state = checkout_state(tmp.path()).expect("state");
+        let full = oid.to_string();
+        assert_eq!(state.head.as_deref(), Some(full.as_str()));
+        assert!(state.branch.len() >= 7 && state.branch.len() < full.len());
+        assert!(full.starts_with(&state.branch));
+    }
+
+    #[test]
+    fn checkout_state_dangling_detached_head_is_invalid() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let repo = init_repo(tmp.path(), "main");
+        commit(&repo);
+        let missing = git2::Oid::from_str("0123456789abcdef0123456789abcdef01234567").expect("oid");
+        std::fs::write(repo.path().join("HEAD"), format!("{missing}\n")).expect("head");
+        assert_eq!(checkout_state(tmp.path()), None);
+    }
+
+    #[test]
+    fn checkout_state_reads_linked_worktree_head() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let main_root = tmp.path().join("main");
+        std::fs::create_dir(&main_root).expect("dir");
+        let repo = init_repo(&main_root, "main");
+        let base = commit(&repo);
+        let wt_root = tmp.path().join("wt");
+        repo.worktree("wt", &wt_root, None).expect("worktree");
+        let wt_repo = git2::Repository::open(&wt_root).expect("open wt");
+        let wt_head = commit(&wt_repo);
+        assert_ne!(base, wt_head);
+        assert_eq!(
+            checkout_state(&wt_root),
+            Some(CheckoutState {
+                branch: "wt".into(),
+                head: Some(wt_head.to_string()),
+            })
+        );
+        assert_eq!(
+            checkout_state(&main_root).and_then(|s| s.head),
+            Some(base.to_string())
+        );
+    }
+
+    fn git_ok(root: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .expect("git");
+        assert!(out.status.success(), "{args:?}: {:?}", out.stderr);
+    }
+
+    fn assert_parity(root: &Path) {
+        let expected = super::super::helpers::detect_current_branch(root);
+        assert_eq!(checkout_state(root).map(|s| s.branch), expected);
+        let mut cache = BranchCache::default();
+        let now = Instant::now();
+        let (fresh, from_cache) = cache.resolve(root, now).expect("fresh");
+        assert!(!from_cache);
+        let (hit, from_cache) = cache.resolve(root, now).expect("cached");
+        assert!(from_cache);
+        assert_eq!(Some(fresh.branch.clone()), expected);
+        assert_eq!(hit, fresh);
+    }
+
+    #[test]
+    fn branch_key_parity_with_branch_tag_collision() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let repo = init_repo(tmp.path(), "foo");
+        commit(&repo);
+        git_ok(tmp.path(), &["tag", "foo"]);
+        assert_parity(tmp.path());
+    }
+
+    #[test]
+    fn branch_key_parity_detached_with_core_abbrev() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let repo = init_repo(tmp.path(), "main");
+        let oid = commit(&repo);
+        git_ok(tmp.path(), &["config", "core.abbrev", "16"]);
+        repo.set_head_detached(oid).expect("detach");
+        assert_parity(tmp.path());
+        let state = checkout_state(tmp.path()).expect("state");
+        assert_eq!(state.head, Some(oid.to_string()));
+    }
+
+    #[test]
+    fn branch_key_parity_plain_and_unborn() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let repo = init_repo(tmp.path(), "feature/x");
+        assert_eq!(
+            checkout_state(tmp.path()).map(|s| s.branch),
+            super::super::helpers::detect_current_branch(tmp.path())
+        );
+        commit(&repo);
+        assert_parity(tmp.path());
+    }
+
+    #[test]
+    fn branch_cache_misses_on_head_change_ttl_and_invalidate() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let repo = init_repo(tmp.path(), "main");
+        commit(&repo);
+        let mut cache = BranchCache::default();
+        let start = Instant::now();
+        cache.resolve(tmp.path(), start).expect("seed");
+        let key = head_key(tmp.path()).expect("key");
+        assert!(cache.get(&key, start).is_some());
+        assert!(cache.get(&key, start + BRANCH_CACHE_TTL).is_none());
+        commit(&repo);
+        let moved = head_key(tmp.path()).expect("key");
+        assert!(cache.get(&moved, start).is_none());
+        let switched = HeadKey {
+            symbolic: Some(b"refs/heads/other".to_vec()),
+            ..key.clone()
+        };
+        assert!(cache.get(&switched, start).is_none());
+        cache.invalidate();
+        assert!(cache.get(&key, start).is_none());
+    }
+
+    #[test]
+    fn branch_cache_fails_closed_on_dangling_head() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let repo = init_repo(tmp.path(), "main");
+        commit(&repo);
+        let mut cache = BranchCache::default();
+        cache.resolve(tmp.path(), Instant::now()).expect("seed");
+        std::fs::write(
+            repo.path().join("HEAD"),
+            "0123456789abcdef0123456789abcdef01234567\n",
+        )
+        .expect("head");
+        assert!(cache.resolve(tmp.path(), Instant::now()).is_none());
+        assert!(cache.entry.is_none());
+    }
+
+    #[test]
+    fn checkout_state_outside_repo_is_none() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let ceiling = tmp.path().to_owned();
+        // Guard against discovery escaping into an enclosing checkout.
+        if git2::Repository::discover(&ceiling).is_ok() {
+            return;
+        }
+        assert_eq!(checkout_state(&ceiling), None);
     }
 
     #[test]

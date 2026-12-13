@@ -379,6 +379,7 @@ impl GitCortexServer {
                 "lookup_symbol",
                 "find_callers",
                 "pre_edit_impact",
+                "blast_radius",
                 "symbol_context",
                 "list_definitions",
                 "branch_diff_graph",
@@ -808,6 +809,62 @@ impl GitCortexServer {
             }
             Err(e) => CallToolResult::error(vec![Content::text(format!("query failed: {e}"))]),
         }
+    }
+
+    #[tool(
+        description = "Use when reviewing changes between exact Git revisions. Reports changed symbols, affected callers, and risk. Requires committed snapshots indexed by full SHA."
+    )]
+    async fn blast_radius(&self, Parameters(p): Parameters<BlastRadiusParams>) -> CallToolResult {
+        let server = self.clone();
+        match tokio::task::spawn_blocking(move || server.blast_radius_inner(p)).await {
+            Ok(result) => result,
+            Err(_) => CallToolResult::error(vec![Content::text("Blast radius task failed.")]),
+        }
+    }
+
+    fn blast_radius_inner(&self, p: BlastRadiusParams) -> CallToolResult {
+        let resolve = |rev: &str| super::tree_jobs::resolve_commit(&self.repo_root, rev);
+        let (base, head) = match (resolve(&p.base), resolve(&p.head)) {
+            (Ok(base), Ok(head)) => (base, head),
+            _ => {
+                return CallToolResult::error(vec![Content::text(
+                    "Invalid Git base or head revision.",
+                )])
+            }
+        };
+        let Ok(store) = self.store.lock() else {
+            return CallToolResult::error(vec![Content::text("Graph store unavailable.")]);
+        };
+        let base_index = super::readiness::inspect_commit(&*store, &base, &base);
+        let head_index = super::readiness::inspect_commit(&*store, &head, &head);
+        if base_index.state != "ready" || head_index.state != "ready" {
+            return CallToolResult::structured(json!({
+                "state": "not_ready", "base": base, "head": head,
+                "base_index": base_index, "head_index": head_index,
+            }));
+        }
+
+        let impact = match super::impact::analyze(&*store, &base, &head, p.depth.unwrap_or(2)) {
+            Ok(impact) => impact,
+            Err(err) => return CallToolResult::error(vec![Content::text(err.to_string())]),
+        };
+        // Keep MCP responses bounded while retaining exact counts.
+        const MAX_ITEMS: usize = 50;
+        let mut report = super::impact::report_json(
+            &impact.changed[..impact.changed.len().min(MAX_ITEMS)],
+            &impact.affected[..impact.affected.len().min(MAX_ITEMS)],
+            &base,
+            &head,
+            impact.risk,
+        );
+        report["changed_count"] = json!(impact.changed.len());
+        report["affected_count"] = json!(impact.affected.len());
+        report["truncated"] =
+            json!(impact.changed.len() > MAX_ITEMS || impact.affected.len() > MAX_ITEMS);
+        report["state"] = json!("ready");
+        report["base_index"] = json!(base_index);
+        report["head_index"] = json!(head_index);
+        CallToolResult::structured(report)
     }
 
     /// Detect which indexed symbols are affected by current staged (or HEAD) changes.
@@ -1686,7 +1743,7 @@ impl GitCortexServer {
     /// Prefer this tool to keep per-turn schema overhead low. All individual
     /// tools remain available for direct use; this is an additive alias.
     #[tool(description = "Compact dispatch; text set from guidance::DISPATCH_ACTIONS.")]
-    fn gcx(&self, Parameters(p): Parameters<GcxDispatchParams>) -> CallToolResult {
+    async fn gcx(&self, Parameters(p): Parameters<GcxDispatchParams>) -> CallToolResult {
         let branch_val = p
             .params
             .get("branch")
@@ -1735,6 +1792,14 @@ impl GitCortexServer {
                     .map(|n| n as u8),
                 branch: branch_val,
             })),
+            "blast_radius" => {
+                let Ok(params) = serde_json::from_value(json!(p.params)) else {
+                    return CallToolResult::error(vec![Content::text(
+                        "blast_radius requires string base and head revisions and optional integer depth (0–255).",
+                    )]);
+                };
+                self.blast_radius(Parameters(params)).await
+            }
             "pre_edit_impact" => self.pre_edit_impact(Parameters(FindCallersParams {
                 function_name: str_field!("function_name"),
                 depth: p
@@ -2090,7 +2155,7 @@ impl GitCortexServer {
         } else {
             request.name.to_string()
         };
-        if action == "plan_query" || action.is_empty() {
+        if matches!(action.as_str(), "plan_query" | "blast_radius") || action.is_empty() {
             let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
             return self.active_tool_router().call(tcc).await;
         }
