@@ -12,7 +12,7 @@ use gitcortex_store::kuzu::KuzuGraphStore;
 use notify::event::{EventKind, ModifyKind};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::mpsc;
-use tokio::time::{interval, Instant, MissedTickBehavior};
+use tokio::time::{interval, sleep_until, Instant, Interval, MissedTickBehavior};
 use tracing::{info, warn};
 
 const DEBOUNCE_MS: u64 = 500;
@@ -39,6 +39,27 @@ fn skip_quiet_tick(
     probe_period: Duration,
 ) -> bool {
     healthy_idle && since_head_probe < MIN_IDLE_PROBE && since_source_probe < probe_period
+}
+
+/// When the active batch becomes due. Once `MAX_BATCH_MS` has passed, an armed
+/// wakeup stays put so a burst cannot postpone it; with none armed (the batch
+/// failed), retry after a debounce rather than on every event.
+fn batch_wakeup(armed: Option<Instant>, first: Instant, last: Instant) -> Instant {
+    let quiet = last + Duration::from_millis(DEBOUNCE_MS);
+    let cap = first + Duration::from_millis(MAX_BATCH_MS);
+    if cap > last {
+        quiet.min(cap)
+    } else {
+        armed.unwrap_or(quiet)
+    }
+}
+
+/// Wait for the periodic tick or the batch wakeup, whichever is first.
+async fn tick_or_wakeup(tick: &mut Interval, wakeup: Option<Instant>) {
+    tokio::select! {
+        _ = tick.tick() => {}
+        _ = sleep_until(wakeup.unwrap_or_else(Instant::now)), if wakeup.is_some() => {}
+    }
 }
 
 /// Rules file hash; `None` when it could not be read safely.
@@ -200,6 +221,7 @@ async fn run_watcher(
 
     let mut first_event = None;
     let mut last_event = Instant::now();
+    let mut wakeup: Option<Instant> = None;
     let mut previous_scope: Option<(String, String)> = None;
     let mut observed_disk: HashMap<PathBuf, Option<(u64, Option<std::time::SystemTime>)>> =
         HashMap::new();
@@ -267,13 +289,16 @@ async fn run_watcher(
                 let Some(path) = path else { break; };
                 branch_cache.invalidate();
                 probe_period = MIN_IDLE_PROBE;
-                first_event.get_or_insert_with(Instant::now);
                 last_event = Instant::now();
+                let first = *first_event.get_or_insert(last_event);
+                wakeup = Some(batch_wakeup(wakeup, first, last_event));
                 events_pending.store(true, Ordering::Release);
                 queue_pending(&mut pending, path, &rescan);
                 if rescan.load(Ordering::Acquire) { unhealthy.store(true, Ordering::Release); }
             }
-            _ = tick.tick() => {
+            _ = tick_or_wakeup(&mut tick, wakeup) => {
+                // One shot: failed batches retry on the periodic tick, not in a spin.
+                if wakeup.is_some_and(|at| at <= Instant::now()) { wakeup = None; }
                 if rescan.load(Ordering::Acquire) || events_pending.load(Ordering::Acquire) {
                     branch_cache.invalidate();
                 }
@@ -368,7 +393,7 @@ async fn run_watcher(
                         previous_scope = Some(scope);
                         applied_rules = Some(rules);
                         if let Ok(mut active) = branch.lock() { *active = current; }
-                        pending.clear(); first_event = None;
+                        pending.clear(); first_event = None; wakeup = None;
                         let more_events = event_epoch.load(Ordering::Acquire) != epoch || !rx.is_empty();
                         let needs_rescan = rescan.load(Ordering::Acquire);
                         events_pending.store(needs_rescan || more_events, Ordering::Release);
@@ -1010,6 +1035,34 @@ mod tests {
             MAX_IDLE_PROBE,
             MAX_IDLE_PROBE
         ));
+    }
+
+    #[test]
+    fn batch_wakeup_tracks_debounce_and_burst_cap() {
+        let first = Instant::now();
+        let at = |ms| first + Duration::from_millis(ms);
+        assert_eq!(batch_wakeup(None, first, first), at(500));
+        assert_eq!(batch_wakeup(Some(at(500)), first, at(300)), at(800));
+        assert_eq!(batch_wakeup(Some(at(800)), first, at(700)), at(1_000));
+        // Events past the cap neither postpone an owed wakeup...
+        assert_eq!(batch_wakeup(Some(at(1_000)), first, at(1_001)), at(1_000));
+        // ...nor retry a failed batch immediately.
+        assert_eq!(batch_wakeup(None, first, at(5_000)), at(5_500));
+        assert_eq!(batch_wakeup(Some(at(5_500)), first, at(5_100)), at(5_500));
+    }
+
+    #[tokio::test]
+    async fn batch_wakeup_does_not_wait_for_the_periodic_tick() {
+        let mut tick = interval(Duration::from_secs(3_600));
+        tick.tick().await;
+        let guard = Duration::from_secs(5);
+        tokio::time::timeout(guard, tick_or_wakeup(&mut tick, Some(Instant::now())))
+            .await
+            .expect("batch deadline must wake the loop between ticks");
+        let idle = Duration::from_millis(20);
+        assert!(tokio::time::timeout(idle, tick_or_wakeup(&mut tick, None))
+            .await
+            .is_err());
     }
 
     #[test]
