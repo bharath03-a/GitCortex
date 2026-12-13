@@ -30,7 +30,13 @@ fn lang(node: &Node) -> &'static str {
     file_lang(&node.file.to_string_lossy())
 }
 
-/// Containers carry no comparable declaration text of their own.
+fn text_verifiable(node: &Node) -> bool {
+    let body = &node.metadata.definition.body;
+    !body.is_empty() && body.len() < CAPTURE_LIMIT
+}
+
+/// Containers carry no comparable declaration text of their own; changes to
+/// them are not tracked (the evidence note says so).
 fn has_text(kind: &NodeKind) -> bool {
     !matches!(
         kind,
@@ -81,7 +87,7 @@ pub(super) fn changed_declarations(base_nodes: &[Node], a_nodes: &[Node]) -> Cha
         if same_signature.metadata.definition.body != def.body {
             out.changed
                 .push(changed(same_signature, &key, Change::Body));
-        } else if def.body.is_empty() || def.body.len() >= CAPTURE_LIMIT {
+        } else if !text_verifiable(node) {
             out.unverified.push(node.clone());
         }
     }
@@ -139,6 +145,9 @@ pub(super) struct Joined {
     pub interactions: Vec<Interaction>,
     /// New call edges whose endpoints are absent from B's node set.
     pub unresolved_references: usize,
+    /// Existing callers of a changed declaration whose text could not be
+    /// compared, so B's edits to them may be hidden.
+    pub unverified_callers: usize,
 }
 
 type ByIdentity<'a> = HashMap<Identity, Vec<&'a ChangedDecl>>;
@@ -175,6 +184,7 @@ pub(super) fn join(decls: &[ChangedDecl], base: Graph, b: Graph) -> Joined {
     }
 
     let mut joined = Joined::default();
+    let mut unverified_callers: HashSet<&NodeId> = HashSet::new();
     let mut grouped: BTreeMap<(String, String), Interaction> = BTreeMap::new();
     for edge in calls(b.edges) {
         let is_new = !base_pairs.contains(&(&edge.src, &edge.dst));
@@ -182,11 +192,19 @@ pub(super) fn join(decls: &[ChangedDecl], base: Graph, b: Graph) -> Joined {
             joined.unresolved_references += usize::from(is_new);
             continue;
         };
+        // Equal captured text proves nothing when either side is empty or cut
+        // at the capture limit, so such callers count as edited, unverified.
+        let unverified = !is_new
+            && match base_by_id.get(&edge.src) {
+                Some(old) => !text_verifiable(old) || !text_verifiable(caller),
+                None => true,
+            };
         let reason = if is_new {
             Reason::NewCall
-        } else if base_by_id
-            .get(&edge.src)
-            .is_some_and(|old| old.metadata.definition.body != caller.metadata.definition.body)
+        } else if unverified
+            || base_by_id
+                .get(&edge.src)
+                .is_some_and(|old| old.metadata.definition.body != caller.metadata.definition.body)
         {
             Reason::ExistingCallerModified
         } else {
@@ -198,6 +216,9 @@ pub(super) fn join(decls: &[ChangedDecl], base: Graph, b: Graph) -> Joined {
         let name_only = edge.confidence == EdgeConfidence::Inferred || fanned_out;
         let certain = reason == Reason::NewCall && !name_only;
         let matches = classify(certain, name_only, caller, callee, &by_identity, &by_name);
+        if unverified && !matches.is_empty() {
+            unverified_callers.insert(&edge.src);
+        }
         for (decl, label) in matches {
             let key = (decl.declaration.id.as_str(), caller.id.as_str());
             let entry = grouped.entry(key).or_insert_with(|| Interaction {
@@ -220,6 +241,7 @@ pub(super) fn join(decls: &[ChangedDecl], base: Graph, b: Graph) -> Joined {
         }
     }
     joined.interactions = grouped.into_values().collect();
+    joined.unverified_callers = unverified_callers.len();
     joined
 }
 
@@ -603,5 +625,31 @@ mod tests {
         let got = run(&[w.auth], (&b_nodes, &[]), (&b_nodes, &edges));
         assert!(got.interactions.is_empty());
         assert_eq!(got.unresolved_references, 1);
+    }
+
+    #[test]
+    fn caller_text_past_the_capture_limit_or_empty_is_unverified_not_skipped() {
+        let w = world();
+        let edge = call(&w.caller, &w.old_auth, EdgeConfidence::Resolved);
+        // B's edit sits past the 2 KiB cut, so both captured bodies are equal.
+        let long = with_body(w.caller.clone(), &"x".repeat(2048));
+        let empty = with_body(w.caller.clone(), "");
+        for caller in [long, empty] {
+            let nodes = [w.old_auth.clone(), caller];
+            let got = run(
+                std::slice::from_ref(&w.auth),
+                (&nodes, std::slice::from_ref(&edge)),
+                (&nodes, std::slice::from_ref(&edge)),
+            );
+            assert_eq!(
+                labels(&got),
+                vec![(
+                    "auth.Validate".to_owned(),
+                    Label::Potential,
+                    Reason::ExistingCallerModified
+                )]
+            );
+            assert_eq!(got.unverified_callers, 1);
+        }
     }
 }

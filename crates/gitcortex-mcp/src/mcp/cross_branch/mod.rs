@@ -72,6 +72,8 @@ pub struct Evidence {
     pub unverified_count: usize,
     /// New call edges on B whose endpoints are missing from B's graph.
     pub unresolved_references: usize,
+    /// Existing callers whose empty or capture-limited text hides B's edits.
+    pub unverified_callers: usize,
 }
 
 /// A call on B that targets a declaration A changed. Graph evidence only: it
@@ -132,7 +134,8 @@ pub enum Freshness {
         actual: Option<String>,
     },
     /// Tracked files differ from HEAD in the index or worktree, or the
-    /// status could not be read.
+    /// status could not be read. Untracked files are ignored: the evidence is
+    /// the graph of each commit, which untracked files are not part of.
     Dirty {
         side: Side,
     },
@@ -199,6 +202,7 @@ pub fn cross_branch_impact(
         unverified: changes.unverified.into_iter().take(cap).collect(),
         unverified_count,
         unresolved_references: joined.unresolved_references,
+        unverified_callers: joined.unverified_callers,
     })))
 }
 
@@ -303,6 +307,7 @@ impl Evidence {
             "unverified": self.unverified_count > self.unverified.len(),
             "depth_a": self.depth_limited(&self.a),
             "depth_b": self.depth_limited(&self.b),
+            "unverified_callers": self.unverified_callers > 0,
         });
         let truncated = truncation
             .as_object()
@@ -318,6 +323,7 @@ impl Evidence {
             "truncation": truncation,
             "interaction_count": self.interaction_count,
             "unresolved_references": self.unresolved_references,
+            "unverified_callers": self.unverified_callers,
             "unverified_count": self.unverified_count,
             "unverified": self.unverified.iter().map(node_to_json).collect::<Vec<_>>(),
             "changed_a_count": self.a.changed.len(),
@@ -327,7 +333,7 @@ impl Evidence {
                 "identified": "B's call binds to the same declaration A changed (unique qualified identity, path and language; not name-only). No arity or type check is made: same target, not a verified break.",
                 "potential": "Name-only, ambiguous, moved or edit-hidden evidence; unresolved until a person or a build checks it.",
             },
-            "note": "Graph evidence for these exact revisions only. Calls the indexer cannot resolve produce no edge, so an empty list is not a safety verdict; build the combined checkout.",
+            "note": "Graph evidence for these exact revisions only. Calls the indexer cannot resolve produce no edge, so an empty list is not a safety verdict; build the combined checkout. Changes to Folder, File, Module and Section nodes are not tracked.",
         })
     }
 }
@@ -354,4 +360,44 @@ fn interaction_json(i: &Interaction) -> Value {
         "declaration": node_to_json(&i.declaration),
         "caller": node_to_json(&i.caller),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn impact() -> Impact {
+        Impact {
+            changed: Vec::new(),
+            affected: Vec::new(),
+            risk: "NONE",
+        }
+    }
+
+    #[test]
+    fn unverified_callers_mark_the_report_truncated_and_untracked_kinds_are_named() {
+        let evidence = Evidence {
+            base: "o".into(),
+            head_a: "a".into(),
+            head_b: "b".into(),
+            worktrees: None,
+            caps: Caps::default(),
+            a: impact(),
+            b: impact(),
+            interactions: Vec::new(),
+            interaction_count: 0,
+            unverified: Vec::new(),
+            unverified_count: 0,
+            unresolved_references: 0,
+            unverified_callers: 2,
+        };
+        let json = evidence.to_json();
+        assert_eq!(json["unverified_callers"], 2);
+        assert_eq!(json["truncation"]["unverified_callers"], true);
+        assert_eq!(json["truncated"], true);
+        let note = json["note"].as_str().unwrap_or_default();
+        for kind in ["Folder", "File", "Module", "Section"] {
+            assert!(note.contains(kind), "{note}");
+        }
+    }
 }
