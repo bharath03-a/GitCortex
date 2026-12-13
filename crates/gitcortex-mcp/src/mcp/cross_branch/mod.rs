@@ -18,6 +18,9 @@ mod join;
 mod review_tests;
 #[cfg(test)]
 mod scenario_tests;
+pub mod surface;
+#[cfg(test)]
+mod tool_tests;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Caps {
