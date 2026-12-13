@@ -472,7 +472,7 @@ pub struct PruneReport {
     pub removed: u64,
     pub skipped_locked: Vec<PathBuf>,
     pub skipped_changed: Vec<PathBuf>,
-    /// Compaction backups kept, each with the reason it could not be proven redundant.
+    /// Backups kept, each with the reason it could not be proven redundant.
     pub skipped_recovery: Vec<(PathBuf, String)>,
 }
 
@@ -516,10 +516,40 @@ fn backup_keep_reason(store_dir: &Path, backup: &Path, removed: &[PathBuf]) -> O
         return (!removed.contains(&backup.with_extension("")))
             .then(|| "its backup database was not verified in this run".to_owned());
     }
+    graph_mismatch_reason(store_dir, backup)
+}
+
+fn graph_mismatch_reason(store_dir: &Path, backup: &Path) -> Option<String> {
     #[cfg(feature = "kuzu-backend")]
     return crate::kuzu::verify_live_matches_backup(store_dir, backup).err();
     #[cfg(not(feature = "kuzu-backend"))]
-    Some("this build cannot open graphs to verify them".to_owned())
+    {
+        let _ = (store_dir, backup);
+        Some("this build cannot open graphs to verify them".to_owned())
+    }
+}
+
+/// Why a `<id>.bak-*` directory must be kept, or `None` once the `<id>` store
+/// beside it is proven to hold the same graph. Callers hold both locks.
+fn backup_dir_keep_reason(store_dir: &Path, backup_dir: &Path) -> Option<String> {
+    let backup = backup_dir.join("graph.kuzu");
+    if !regular_file(&backup) {
+        return Some("it holds no graph to compare".to_owned());
+    }
+    if !data_dir_inventory_in_dir(backup_dir).is_ok_and(|files| !files.has_unknown()) {
+        return Some("it holds files that cannot be compared".to_owned());
+    }
+    if !regular_file(&store_dir.join("graph.kuzu")) {
+        return Some("the live graph is missing".to_owned());
+    }
+    graph_mismatch_reason(store_dir, &backup)
+}
+
+/// The store a `<id>.bak-*` directory was copied from.
+fn backed_up_store_dir(backup_dir: &Path) -> Option<PathBuf> {
+    let name = backup_dir.file_name()?.to_str()?;
+    let (id, _) = name.split_once(".bak-")?;
+    Some(backup_dir.with_file_name(id))
 }
 
 fn is_pre_compact_leftover(file_name: &str) -> bool {
@@ -657,8 +687,9 @@ fn try_lock_store_dir(store_dir: &Path) -> Result<Option<fs::File>> {
 }
 
 /// Execute a [`PrunePlan`], skipping any target whose repository `serve.lock`
-/// is currently held by another process. Compaction backups are removed only
-/// after the live graph is verified against them under that lock.
+/// is currently held by another process. Compaction backups and `*.bak-*`
+/// directories are removed only after the live graph is compared with them
+/// under that lock.
 pub fn apply_prune(plan: &PrunePlan) -> Result<PruneReport> {
     let mut report = PruneReport::default();
     let mut removed_backups = Vec::new();
@@ -706,6 +737,25 @@ pub fn apply_prune(plan: &PrunePlan) -> Result<PruneReport> {
             {
                 report.skipped_changed.push(target.clone());
                 continue;
+            }
+            let mut _live_lock = None;
+            if usage.status == RepoStatus::Backup {
+                let live = backed_up_store_dir(target)
+                    .filter(|dir| fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()));
+                let Some(live) = live else {
+                    let reason = "the store it was copied from is missing".to_owned();
+                    report.skipped_recovery.push((target.clone(), reason));
+                    continue;
+                };
+                _live_lock = try_lock_store_dir(&live)?;
+                if _live_lock.is_none() {
+                    report.skipped_locked.push(target.clone());
+                    continue;
+                }
+                if let Some(reason) = backup_dir_keep_reason(&live, target) {
+                    report.skipped_recovery.push((target.clone(), reason));
+                    continue;
+                }
             }
             fs::remove_dir_all(target)?;
         }
