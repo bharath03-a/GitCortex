@@ -77,14 +77,16 @@ fn check_base(repo: &Repository, rev: &str) -> Result<(), RevisionError> {
         return Ok(());
     }
     let object_id = full_object_id(repo, base).is_some();
-    let candidates = candidates(repo, base);
+    let (candidates, prefix_ambiguous) = candidates(repo, base);
     let commits: BTreeSet<&Oid> = candidates.iter().collect();
     // A reflog or upstream belongs to one ref, even if others share its tip.
-    let ambiguous = if reflog.is_some() {
-        object_id || candidates.len() > 1
-    } else {
-        !object_id && commits.len() > 1
-    };
+    let ref_or_prefix = prefix_ambiguous && !candidates.is_empty();
+    let ambiguous = ref_or_prefix
+        || if reflog.is_some() {
+            object_id || candidates.len() > 1
+        } else {
+            !object_id && commits.len() > 1
+        };
     if ambiguous {
         return Err(RevisionError::Ambiguous(rev.to_owned()));
     }
@@ -103,8 +105,9 @@ fn full_object_id(repo: &Repository, rev: &str) -> Option<Oid> {
 }
 
 /// The commit behind every meaning of a bare name, repeats included: Git's ref DWIM rules plus, for
-/// hex names, the object ID prefix.
-fn candidates(repo: &Repository, name: &str) -> Vec<Oid> {
+/// hex names, the object ID prefix. Also whether that prefix matches several
+/// objects, one of which may be the intended commit.
+fn candidates(repo: &Repository, name: &str) -> (Vec<Oid>, bool) {
     let mut found = Vec::new();
     for pattern in [
         "{}",
@@ -124,15 +127,14 @@ fn candidates(repo: &Repository, name: &str) -> Vec<Oid> {
         }
     }
     let hex = name.len() >= 4 && name.len() < 40 && name.bytes().all(|b| b.is_ascii_hexdigit());
+    let mut prefix_ambiguous = false;
     if hex {
-        if let Ok(commit) = repo
-            .find_object_by_prefix(name, None)
-            .and_then(|o| o.peel_to_commit())
-        {
-            found.push(commit.id());
+        match repo.find_object_by_prefix(name, None) {
+            Ok(object) => found.extend(object.peel_to_commit().map(|commit| commit.id())),
+            Err(e) => prefix_ambiguous = e.code() == ErrorCode::Ambiguous,
         }
     }
-    found
+    (found, prefix_ambiguous)
 }
 
 #[cfg(test)]
@@ -179,6 +181,28 @@ mod tests {
             resolve_exact_revision(r.repo.path(), &r.base).expect("full id"),
             r.base
         );
+    }
+
+    #[test]
+    fn ref_named_like_an_ambiguous_object_prefix_is_ambiguous() {
+        let r = two_commits();
+        let root = r.repo.path();
+        let prefix = &r.base[..4];
+        let twin = (0u32..)
+            .map(|n| n.to_string())
+            .find(|text| {
+                Oid::hash_object(git2::ObjectType::Blob, text.as_bytes())
+                    .is_ok_and(|oid| oid.to_string().starts_with(prefix))
+            })
+            .expect("colliding blob");
+        Repository::open(root)
+            .and_then(|repo| repo.blob(twin.as_bytes()))
+            .expect("write blob");
+        git(root, &["branch", prefix, &r.head]);
+        for rev in [prefix.to_owned(), format!("{prefix}~0")] {
+            let err = resolve_exact_revision(root, &rev).expect_err(&rev);
+            assert!(matches!(err, RevisionError::Ambiguous(_)), "{rev}: {err}");
+        }
     }
 
     #[test]
