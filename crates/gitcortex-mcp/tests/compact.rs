@@ -484,6 +484,8 @@ fn crash_between_renames_recovers_on_open() {
         inv.unknown_entries()
     );
     assert_eq!(fingerprint(&store, "main").diff(&fp_before), None);
+    // The unfinished swap proves the backup is current, so its claim stands.
+    assert!(store.last_indexed_sha("main").expect("sha").is_some());
 }
 
 /// Helper subprocess entry point used as a fallback if the `gcx` CLI binary is

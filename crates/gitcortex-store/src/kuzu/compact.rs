@@ -54,9 +54,33 @@ fn remove_dir_if_exists(path: &Path) -> Result<()> {
     }
 }
 
+/// Never equal to a rules hash, so the next index run replaces every file. A
+/// missing marker would match a repository without ignore rules, and files
+/// deleted since the restored graph was written would keep their symbols.
+const REBUILD_RULES_MARKER: &str = "rebuild-after-restore";
+
+/// Withdraw every branch's claim to hold its last indexed commit.
+fn withdraw_index_claims(dir: &Path) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|ext| ext == "sha") {
+            branch::write_atomic(
+                &path.with_extension("ignore"),
+                REBUILD_RULES_MARKER.as_bytes(),
+            )?;
+            remove_if_exists(&path)?;
+        }
+    }
+    Ok(())
+}
+
 /// If a previous compaction crashed between moving the live payload aside and
 /// renaming the compacted payload into place (`graph.kuzu` missing while a
 /// `graph.kuzu.pre-compact-*` backup exists), restore the backup before opening.
+///
+/// Only an unfinished swap, whose staged graph is still in place, proves the
+/// backup is the last live graph. Otherwise index claims are withdrawn first,
+/// so neither an older backup nor an empty graph is certified.
 ///
 /// Callers must hold the exclusive repository lock before calling this.
 pub(super) fn recover_pre_compact_if_needed(repo_id: &str) -> Result<bool> {
@@ -86,12 +110,15 @@ pub(super) fn recover_pre_compact_if_needed(repo_id: &str) -> Result<bool> {
         candidates.push((suffix.parse::<u64>().ok(), suffix.to_owned()));
     }
 
-    if candidates.is_empty() {
-        return Ok(false);
-    }
-
     candidates.sort();
-    let (_, suffix) = candidates.pop().expect("non-empty candidates");
+    let Some((_, suffix)) = candidates.pop() else {
+        withdraw_index_claims(&dir)?;
+        return Ok(false);
+    };
+    let staging = dir.join(format!("compact-{suffix}"));
+    if !staging.join("graph.kuzu").is_file() {
+        withdraw_index_claims(&dir)?;
+    }
     let bak_db = dir.join(format!("graph.kuzu.pre-compact-{suffix}"));
     let bak_wal = dir.join(format!("graph.kuzu.pre-compact-{suffix}.wal"));
 
@@ -102,13 +129,12 @@ pub(super) fn recover_pre_compact_if_needed(repo_id: &str) -> Result<bool> {
 
     // Remove the matching uncommitted staging dir, if any, so recovery leaves
     // the data directory clean.
-    let staging = dir.join(format!("compact-{suffix}"));
     let _ = remove_dir_if_exists(&staging);
 
     tracing::warn!(
         repo_id,
         backup = %suffix,
-        "restored graph.kuzu from interrupted compaction backup"
+        "graph.kuzu was missing; restored it from a compaction backup"
     );
     Ok(true)
 }
