@@ -472,7 +472,8 @@ pub struct PruneReport {
     pub removed: u64,
     pub skipped_locked: Vec<PathBuf>,
     pub skipped_changed: Vec<PathBuf>,
-    pub skipped_recovery: Vec<PathBuf>,
+    /// Compaction backups kept, each with the reason it could not be proven redundant.
+    pub skipped_recovery: Vec<(PathBuf, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -502,6 +503,23 @@ fn target_identity(path: &Path, metadata: &fs::Metadata) -> TargetIdentity {
 
 fn regular_file(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+}
+
+/// Why a compaction backup must be kept, or `None` once the live graph is
+/// proven to hold the same content. `removed` lists backups already proven
+/// redundant in this run: a WAL means nothing without its database.
+fn backup_keep_reason(store_dir: &Path, backup: &Path, removed: &[PathBuf]) -> Option<String> {
+    if !regular_file(&store_dir.join("graph.kuzu")) {
+        return Some("the live graph is missing".to_owned());
+    }
+    if backup.extension().is_some_and(|ext| ext == "wal") {
+        return (!removed.contains(&backup.with_extension("")))
+            .then(|| "its backup database was not verified in this run".to_owned());
+    }
+    #[cfg(feature = "kuzu-backend")]
+    return crate::kuzu::verify_live_matches_backup(store_dir, backup).err();
+    #[cfg(not(feature = "kuzu-backend"))]
+    Some("this build cannot open graphs to verify them".to_owned())
 }
 
 fn is_pre_compact_leftover(file_name: &str) -> bool {
@@ -574,8 +592,8 @@ pub fn plan_prune(root: &Path, policy: &PrunePolicy) -> Result<PrunePlan> {
             continue;
         }
 
-        // Only prune leftover `graph.kuzu.pre-compact-*` payloads when a live
-        // `graph.kuzu` is present so crash-recovery backups are never destroyed.
+        // Without a live graph these are crash-recovery copies. With one they are
+        // only candidates: `apply_prune` verifies the live graph before removal.
         if !regular_file(&repo.dir.join("graph.kuzu")) {
             continue;
         }
@@ -639,9 +657,11 @@ fn try_lock_store_dir(store_dir: &Path) -> Result<Option<fs::File>> {
 }
 
 /// Execute a [`PrunePlan`], skipping any target whose repository `serve.lock`
-/// is currently held by another process.
+/// is currently held by another process. Compaction backups are removed only
+/// after the live graph is verified against them under that lock.
 pub fn apply_prune(plan: &PrunePlan) -> Result<PruneReport> {
     let mut report = PruneReport::default();
+    let mut removed_backups = Vec::new();
 
     for (usage, reason) in &plan.items {
         let target = &usage.dir;
@@ -671,11 +691,12 @@ pub fn apply_prune(plan: &PrunePlan) -> Result<PruneReport> {
             continue;
         }
         if payload {
-            if !regular_file(&store_dir.join("graph.kuzu")) {
-                report.skipped_recovery.push(target.clone());
+            if let Some(reason) = backup_keep_reason(store_dir, target, &removed_backups) {
+                report.skipped_recovery.push((target.clone(), reason));
                 continue;
             }
             fs::remove_file(target)?;
+            removed_backups.push(target.clone());
         } else {
             // Lock creation adds an empty file. Compare the current inventory,
             // including Git reachability, before removing a directory.

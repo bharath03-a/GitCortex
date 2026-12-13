@@ -215,6 +215,11 @@ fn run_prune(
             paint(name_style(), &format_bytes(plan.bytes)),
             plan.items.len(),
         );
+        if plan.items.iter().any(|(_, r)| *r == "pre-compact backup") {
+            println!(
+                "Compaction backups are deleted only if the live graph verifies against them."
+            );
+        }
         return Ok(());
     }
 
@@ -230,11 +235,8 @@ fn run_prune(
             report.skipped_changed.len()
         );
     }
-    if !report.skipped_recovery.is_empty() {
-        println!(
-            "Preserved {} compaction backup file(s) because the live database is missing.",
-            report.skipped_recovery.len()
-        );
+    for (path, reason) in &report.skipped_recovery {
+        println!("Kept {}: {reason}.", path.display());
     }
 
     if !report.skipped_locked.is_empty() {

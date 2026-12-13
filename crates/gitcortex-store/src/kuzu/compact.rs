@@ -244,6 +244,29 @@ fn compute_db_fingerprints(
     Ok(digests)
 }
 
+/// Prove that the live graph in `dir` opens and holds exactly the content of
+/// `backup`. Both databases are opened read-only. Callers must hold the
+/// repository lock.
+pub(crate) fn verify_live_matches_backup(
+    dir: &Path,
+    backup: &Path,
+) -> std::result::Result<(), String> {
+    let contents = |path: &Path| -> Result<BTreeMap<String, [u8; 32]>> {
+        let db = Database::new(path, SystemConfig::default().read_only(true))
+            .map_err(|e| GitCortexError::Store(format!("open db: {e}")))?;
+        let conn =
+            Connection::new(&db).map_err(|e| GitCortexError::Store(format!("connect db: {e}")))?;
+        compute_db_fingerprints(&conn, &db_schema::list_branch_table_keys(&conn)?)
+    };
+    let [live_db, _] = branch::payload_files_in_dir(dir);
+    let live = contents(&live_db).map_err(|e| format!("the live graph cannot be read: {e}"))?;
+    let saved = contents(backup).map_err(|e| format!("the backup cannot be read: {e}"))?;
+    if live != saved {
+        return Err("the live graph's content differs from this backup".to_owned());
+    }
+    Ok(())
+}
+
 fn allocate_compact_ts(repo_id: &str) -> u64 {
     let mut ts = meta::now_unix_secs();
     loop {
