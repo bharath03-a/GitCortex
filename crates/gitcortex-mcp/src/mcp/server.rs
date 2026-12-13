@@ -983,6 +983,34 @@ mod tests {
     }
 
     #[test]
+    fn last_disconnect_keeps_index_after_case_only_branch_rename() {
+        run_async(|repo| async move {
+            let (handler, sha) = seed_stale_branch(repo.path());
+            {
+                let store = handler.store_context().store;
+                let mut store = store.lock().expect("store");
+                git(repo.path(), &["switch", "-c", "Foo"]);
+                super::super::tree_jobs::apply_tree_index(repo.path(), &mut *store, "Foo", &sha)
+                    .expect("index Foo");
+                git(repo.path(), &["branch", "-M", "Foo", "foo"]);
+                super::super::tree_jobs::apply_tree_index(repo.path(), &mut *store, "foo", &sha)
+                    .expect("index foo");
+            }
+            let daemon = listen(&handler);
+            let client = connect_compact_client(&daemon.path).await;
+            client.cancel().await.expect("cancel");
+            exits(daemon.daemon).await;
+
+            assert_eq!(indexed_sha(&handler, "to-delete"), None, "cleanup ran");
+            assert_eq!(indexed_sha(&handler, "foo"), Some(sha));
+            let store = handler.store_context().store;
+            let store = store.lock().expect("store");
+            let found = store.lookup_symbol("foo", "target", false).expect("lookup");
+            assert_eq!(found.len(), 1);
+        });
+    }
+
+    #[test]
     fn graceful_shutdown_skips_branch_gc_when_not_due() {
         run_async(|repo| async move {
             let (handler, sha) = seed_stale_branch(repo.path());
