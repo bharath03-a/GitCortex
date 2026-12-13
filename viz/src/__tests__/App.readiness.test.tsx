@@ -164,6 +164,18 @@ describe("open viewer readiness", () => {
     expect(notice()).toBe("Graph not current (stale)");
   });
 
+  it("says when the graph includes uncommitted edits", async () => {
+    await openCleanViewer();
+    manifest = manifestWith({
+      ...EDITED,
+      only_uncommitted_edits: false,
+      includes_uncommitted_edits: true,
+    });
+    fireEvent.focus(window);
+    await advance(0);
+    expect(notice()).toBe("Includes uncommitted edits");
+  });
+
   it("shares one request between overlapping triggers and pauses while hidden", async () => {
     await openCleanViewer();
     fireEvent.focus(window);

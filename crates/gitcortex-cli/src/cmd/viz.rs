@@ -15,10 +15,12 @@ pub fn run(branch: String, port: u16, format: VizFormat, allow_stale: bool) -> R
         state,
         next_action,
         only_uncommitted_edits,
+        includes_uncommitted_edits,
     } = inspect(&repo_root, &store, &branch);
     if state != "ready" {
         // Static files outlive the session, so they get no exception.
-        let viewable = matches!(format, VizFormat::Web) && only_uncommitted_edits;
+        let viewable = matches!(format, VizFormat::Web)
+            && (only_uncommitted_edits || includes_uncommitted_edits);
         if !allow_stale && !viewable {
             return Err(anyhow::Error::new(CliExit::NotReady).context(format!(
                 "index is {state} on branch '{branch}': {next_action} (pass --allow-stale to visualise anyway)"
@@ -33,15 +35,25 @@ pub fn run(branch: String, port: u16, format: VizFormat, allow_stale: bool) -> R
 
 fn inspect(repo_root: &Path, store: &dyn GraphStore, branch: &str) -> GraphReadiness {
     let index = readiness::inspect(repo_root, store, branch);
+    // `ready` also covers edits `gcx serve` indexed and verified. Queries want
+    // those; a picture labelled with a commit must say it shows more than that.
+    let includes_uncommitted_edits =
+        index.state == "ready" && !matches!(store.working_tree_dirty(branch), Ok(false));
     let next_action = match index.state {
+        _ if includes_uncommitted_edits => "The graph includes uncommitted edits, so it does not match HEAD. Commit or revert them, then run gcx init to clear this.".to_owned(),
         _ if index.only_uncommitted_edits => "Uncommitted edits are not included; the graph matches HEAD. Commit or revert them to clear this.".to_owned(),
         // The shared text assumes working-tree edits; a failed apply leaves a clean tree.
         "unverified" => "Commit or revert source edits; if the working tree is already clean, run gcx init to repair the graph.".to_owned(),
         _ => index.next_action,
     };
     GraphReadiness {
-        state: index.state,
+        state: if includes_uncommitted_edits {
+            "unverified"
+        } else {
+            index.state
+        },
         next_action,
         only_uncommitted_edits: index.only_uncommitted_edits,
+        includes_uncommitted_edits,
     }
 }

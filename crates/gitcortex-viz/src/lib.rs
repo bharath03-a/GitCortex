@@ -81,6 +81,8 @@ pub struct GraphReadiness {
     pub next_action: String,
     /// The graph matches HEAD; only uncommitted edits are missing from it.
     pub only_uncommitted_edits: bool,
+    /// The graph matches the working tree, including edits that HEAD lacks.
+    pub includes_uncommitted_edits: bool,
 }
 
 /// Supplied by the caller because the readiness logic lives in `gitcortex-mcp`,

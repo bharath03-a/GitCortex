@@ -5,7 +5,7 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     process::{Child, ChildStderr, Command, Output, Stdio},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde_json::Value;
@@ -42,6 +42,43 @@ fn make_dirty(f: &Fixture) {
         .find(|path| path.is_file())
         .expect("indexed sha sidecar");
     std::fs::write(sha.with_extension("dirty"), b"").unwrap();
+}
+
+/// Indexes the current uncommitted edits the way an editor session does.
+fn index_edits_with_serve(f: &Fixture) {
+    let mut serve = Command::new(GCX)
+        .arg("serve")
+        .current_dir(f.repo.path())
+        .env("GCX_STORE_PATH", f.data.path())
+        .env("GCX_CACHE_PATH", f.home.path())
+        .env("HOME", f.home.path())
+        .env("GCX_DISABLE_SEMANTIC", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let initialize = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#;
+    writeln!(serve.stdin.as_mut().unwrap(), "{initialize}").unwrap();
+    let checkpoint = || {
+        std::fs::read_dir(f.data.path())
+            .unwrap()
+            .any(|entry| entry.unwrap().path().join("main.overlay").is_file())
+    };
+    wait_for("overlay checkpoint", checkpoint);
+    drop(serve.stdin.take());
+    serve.wait().unwrap();
+    wait_for("released graph lock", || {
+        !message(&f.run(&["status"])).contains("busy")
+    });
+}
+
+fn wait_for(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 struct Server {
@@ -284,4 +321,29 @@ fn reindexing_the_same_commit_changes_the_graph_epoch() {
     for path in ["/api/graph/nodes", "/api/graph/edges"] {
         assert_eq!(server.get(path)["epoch"], after["epoch"], "{path}");
     }
+}
+
+#[test]
+fn indexed_uncommitted_edits_open_the_viewer_with_a_warning() {
+    let f = Fixture::new();
+    f.init();
+    edit_source(&f);
+    index_edits_with_serve(&f);
+
+    for format in ["html", "dot", "svg", "graphml", "cypher"] {
+        let refused = f.run(&["viz", "--format", format]);
+        assert_refused(&refused, "unverified", "gcx init");
+    }
+    let server = Server::start(&f, &[]);
+    for needle in ["warning", "includes uncommitted edits"] {
+        assert!(server.startup.contains(needle), "{}", server.startup);
+    }
+    server.assert_state("unverified");
+    let readiness = server.get("/api/graph/manifest")["readiness"].clone();
+    assert_eq!(readiness["includes_uncommitted_edits"], true);
+    assert_eq!(readiness["only_uncommitted_edits"], false);
+
+    std::fs::write(f.repo.path().join("sample.rs"), "pub fn third() {}\n").unwrap();
+    let readiness = server.get("/api/graph/manifest")["readiness"].clone();
+    assert_eq!(readiness["includes_uncommitted_edits"], false);
 }

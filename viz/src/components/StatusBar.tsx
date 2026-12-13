@@ -52,9 +52,11 @@ export function StatusBar({
           <span role="status" title={readiness.next_action} className="text-(--color-warn)">
             {readiness.only_uncommitted_edits
               ? "Uncommitted edits are not included"
-              : readiness.state === "check_failed"
-                ? "Could not check whether the graph is current"
-                : `Graph not current (${readiness.state})`}
+              : readiness.includes_uncommitted_edits
+                ? "Includes uncommitted edits"
+                : readiness.state === "check_failed"
+                  ? "Could not check whether the graph is current"
+                  : `Graph not current (${readiness.state})`}
           </span>
         )}
         {diffOverlay && (

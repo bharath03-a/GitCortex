@@ -35,6 +35,7 @@ export interface GraphReadiness {
   state: string;
   next_action: string;
   only_uncommitted_edits: boolean;
+  includes_uncommitted_edits?: boolean;
 }
 
 export interface GraphManifest {
