@@ -823,11 +823,12 @@ impl GitCortexServer {
     }
 
     fn blast_radius_inner(&self, p: BlastRadiusParams) -> CallToolResult {
-        let resolve = |rev: &str| super::revision::resolve_exact_revision(&self.repo_root, rev);
+        use super::revision::{resolve_exact_revision, RevisionError};
+        let resolve = |rev: &str| resolve_exact_revision(&self.repo_root, rev);
         let (base, head) = match (resolve(&p.base), resolve(&p.head)) {
             (Ok(base), Ok(head)) => (base, head),
-            (Err(err @ super::revision::RevisionError::Ambiguous(_)), _)
-            | (_, Err(err @ super::revision::RevisionError::Ambiguous(_))) => {
+            (Err(err @ (RevisionError::Ambiguous(_) | RevisionError::Unsupported(_))), _)
+            | (_, Err(err @ (RevisionError::Ambiguous(_) | RevisionError::Unsupported(_)))) => {
                 return CallToolResult::error(vec![Content::text(format!("{err}."))])
             }
             _ => {

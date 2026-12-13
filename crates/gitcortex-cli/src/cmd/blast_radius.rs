@@ -213,7 +213,7 @@ fn git_output(root: &Path, args: &[&str]) -> Result<std::process::Output> {
 fn resolve_ref(root: &Path, reference: &str) -> Result<String> {
     resolve_exact_revision(root, reference).map_err(|err| match err {
         RevisionError::Repository(_) => anyhow::Error::new(err),
-        RevisionError::Invalid(_) | RevisionError::Ambiguous(_) => {
+        RevisionError::Invalid(_) | RevisionError::Ambiguous(_) | RevisionError::Unsupported(_) => {
             anyhow::Error::new(CliExit::InvalidInput).context(err.to_string())
         }
     })

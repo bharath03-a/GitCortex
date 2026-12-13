@@ -523,6 +523,47 @@ fn exact_blast_radius_matches_cli_in_both_mcp_modes() {
     assert_eq!(cli["changed_nodes"][0]["name"], "target");
     assert_eq!(cli["affected_callers"][0]["name"], "caller");
 
+    // A branch named like the base's short ID must not turn into a silent
+    // head-to-head comparison, with or without a revision suffix.
+    let short = &base[..8];
+    git(repo, &["branch", short, &head]);
+    let refused = [
+        short.to_owned(),
+        format!("{short}~0"),
+        format!("{short}^0"),
+        format!("{short}@{{0}}"),
+    ];
+    let accepted = [
+        (base.clone(), &base),
+        (format!("{base}~0"), &base),
+        (format!("refs/heads/{short}~0"), &head),
+        ("HEAD~1".to_owned(), &base),
+    ];
+    let blast = |rev: &str| {
+        gcx(repo, data, cache)
+            .args(["blast-radius", "--base", rev, "--head", &head])
+            .args(["--format", "json"])
+            .output()
+            .expect("run CLI")
+    };
+    for rev in &refused {
+        let output = blast(rev);
+        let text = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{rev}: {output:?}");
+        assert!(text.contains("ambiguous"), "{rev}: {text}");
+    }
+    for (rev, want) in &accepted {
+        // `refs/heads/<short>` is a branch without its own index.
+        if rev.starts_with("refs/") {
+            continue;
+        }
+        let output = blast(rev);
+        assert!(output.status.success(), "{rev}: {output:?}");
+        let report: Value = serde_json::from_slice(&output.stdout).expect("CLI JSON");
+        assert_eq!(&report["base"], want.as_str(), "{rev}");
+        assert_eq!(report["changed_nodes"][0]["name"], "target", "{rev}");
+    }
+
     for full in [false, true] {
         let mut client = McpClient::start(repo, data, cache, full);
         let tools = client.initialize_and_list_tools();
@@ -542,6 +583,33 @@ fn exact_blast_radius_matches_cli_in_both_mcp_modes() {
         assert_eq!(report["state"], "ready", "{response}");
         for (key, value) in cli.as_object().expect("report") {
             assert_eq!(&report[key], value, "{key}: {response}");
+        }
+        let mut call = |rev: &str| {
+            let params = json!({"base": rev, "head": head});
+            let arguments = if full {
+                params
+            } else {
+                json!({"action":"blast_radius", "params":params})
+            };
+            client.send(json!({
+                "jsonrpc":"2.0", "id":4, "method":"tools/call",
+                "params":{"name":name, "arguments":arguments}
+            }));
+            client.receive()
+        };
+        for rev in &refused {
+            let response = call(rev);
+            assert_eq!(response["result"]["isError"], true, "{rev}: {response}");
+            assert!(
+                response.to_string().contains("ambiguous"),
+                "{rev}: {response}"
+            );
+        }
+        for (rev, want) in &accepted {
+            let response = call(rev);
+            let report = &response["result"]["structuredContent"];
+            assert_eq!(report["state"], "ready", "{rev}: {response}");
+            assert_eq!(&report["base"], want.as_str(), "{rev}: {response}");
         }
         client.close();
     }
