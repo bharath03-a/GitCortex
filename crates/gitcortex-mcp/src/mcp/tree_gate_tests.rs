@@ -447,6 +447,40 @@ fn checked_out_branch_never_starts_a_tree_job() {
 }
 
 #[test]
+fn blast_radius_never_reports_unassessed_files_as_safe() {
+    both_modes(|repo, compact| async move {
+        let live = Harness::start(repo, compact).await;
+        let root = live.repo.path();
+        let base = live.head.clone();
+        let unsupported_only = commit_file(root, "input.txt", "changed\n", "text");
+        let mixed = commit_file(root, "new.rs", "pub fn added() {}\n", "code");
+        {
+            let context = live.server.store_context();
+            let mut store = context.store.lock().expect("store");
+            for sha in [&base, &unsupported_only, &mixed] {
+                apply_tree_index(root, &mut *store, sha, sha).expect("index SHA");
+            }
+        }
+        for (head, risk) in [(&unsupported_only, "UNKNOWN"), (&mixed, "LOW")] {
+            let report = live
+                .call("blast_radius", json!({"base": base, "head": head}))
+                .await;
+            assert_eq!(report["state"], "ready", "{report}");
+            assert_eq!(report["risk"], risk, "{report}");
+            assert_eq!(report["changed_count"] == 0, risk == "UNKNOWN", "{report}");
+            assert_eq!(
+                report["coverage"],
+                json!({
+                    "state": "partial", "unassessed_file_count": 1,
+                    "unassessed_files": ["input.txt"], "truncated": false,
+                })
+            );
+        }
+        live.stop().await;
+    });
+}
+
+#[test]
 fn blast_radius_is_discoverable_and_requires_exact_snapshots() {
     both_modes(|repo, compact| async move {
         let live = Harness::start(repo, compact).await;
@@ -498,15 +532,33 @@ fn blast_radius_is_discoverable_and_requires_exact_snapshots() {
             .unwrap()
             .iter()
             .any(|n| n["name"] == "target"));
-        assert!(ready["affected_callers"]
+        let caller = ready["affected_callers"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|n| n["name"] == "caller"));
+            .find(|n| n["name"] == "caller")
+            .cloned()
+            .expect("caller");
+        assert_eq!(caller["confidence"], "extracted", "{caller}");
+        assert_eq!(caller["potential"], false, "{caller}");
         let empty = live
             .call("blast_radius", json!({"base": head, "head": head}))
             .await;
         assert_eq!(empty["risk"], "NONE");
+        assert_eq!(empty["coverage"]["state"], "complete", "{empty}");
+        assert_eq!(ready["coverage"]["state"], "complete", "{ready}");
+
+        git(live.repo.path(), &["branch", &base[..7], &head]);
+        let ambiguous = live
+            .client
+            .call_tool(live.request("blast_radius", json!({"base": &base[..7], "head": head})))
+            .await
+            .expect("call");
+        assert_eq!(ambiguous.is_error, Some(true), "{ambiguous:?}");
+        assert!(
+            format!("{ambiguous:?}").contains("ambiguous"),
+            "{ambiguous:?}"
+        );
         live.stop().await;
     });
 }

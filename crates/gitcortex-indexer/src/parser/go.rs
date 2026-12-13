@@ -1,16 +1,21 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
 };
 
 use gitcortex_core::{
     error::{GitCortexError, Result},
     graph::{Edge, Node, NodeId, NodeMetadata, Span},
+    resolution::is_major_version,
     schema::{EdgeConfidence, EdgeKind, NodeKind, Visibility},
 };
 use tree_sitter::{Node as TsNode, Parser};
 
 use super::{capture_definition, LanguageParser, ParseResult};
+
+/// Import path no `go.mod` can settle: the indexer reduces calls through it to a
+/// name-only match.
+const UNSETTLED_IMPORT: &str = ".";
 
 pub struct GoParser {
     language: tree_sitter::Language,
@@ -53,8 +58,9 @@ impl LanguageParser for GoParser {
 
         let mut visitor = FileVisitor::new(path, source, tree.root_node());
         visitor.collect_names(tree.root_node());
-        visitor.visit_source_file(tree.root_node());
+        // Imports first: package-qualified calls need the alias map.
         visitor.collect_imports(tree.root_node());
+        visitor.visit_source_file(tree.root_node());
         visitor.collect_interface_assertions(tree.root_node());
 
         Ok(ParseResult {
@@ -90,6 +96,12 @@ struct FileVisitor<'src> {
     deferred_implements: Vec<(NodeId, String)>,
     deferred_imports: Vec<(NodeId, String)>,
     deferred_inherits: Vec<(NodeId, String)>,
+    /// import name → import path
+    import_paths: HashMap<String, String>,
+    /// `(name implied by the path, import path)` of imports without an alias
+    implicit_imports: Vec<(String, String)>,
+    /// Names declared in the function being visited; they shadow imports.
+    local_names: HashSet<String>,
 }
 
 impl<'src> FileVisitor<'src> {
@@ -149,6 +161,9 @@ impl<'src> FileVisitor<'src> {
             deferred_implements: Vec::new(),
             deferred_imports: Vec::new(),
             deferred_inherits: Vec::new(),
+            import_paths: HashMap::new(),
+            implicit_imports: Vec::new(),
+            local_names: HashSet::new(),
         }
     }
 
@@ -309,7 +324,9 @@ impl<'src> FileVisitor<'src> {
         self.extract_fn_type_uses(node, &id);
 
         if let Some(body) = node.child_by_field_name("body") {
+            self.local_names = self.declared_names(node);
             self.collect_calls(body, &id);
+            self.local_names.clear();
         }
     }
 
@@ -351,7 +368,9 @@ impl<'src> FileVisitor<'src> {
         self.extract_fn_type_uses(node, &id);
 
         if let Some(body) = node.child_by_field_name("body") {
+            self.local_names = self.declared_names(node);
             self.collect_calls(body, &id);
+            self.local_names.clear();
         }
     }
 
@@ -479,6 +498,26 @@ impl<'src> FileVisitor<'src> {
                 }
             }
         }
+        self.settle_implicit_imports();
+    }
+
+    /// A path only suggests its package name. An explicit alias is certain, so
+    /// it wins; a name several imports may declare belongs to none of them.
+    fn settle_implicit_imports(&mut self) {
+        let implicit = std::mem::take(&mut self.implicit_imports);
+        for (name, path) in &implicit {
+            let contested = implicit
+                .iter()
+                .any(|(other, from)| from != path && may_declare(other, name));
+            let path = if contested {
+                UNSETTLED_IMPORT
+            } else {
+                path.as_str()
+            };
+            self.import_paths
+                .entry(name.clone())
+                .or_insert_with(|| path.to_owned());
+        }
     }
 
     fn record_import_spec(&mut self, spec: TsNode<'_>) {
@@ -492,15 +531,20 @@ impl<'src> FileVisitor<'src> {
             return;
         }
 
-        let pkg_name = if let Some(alias) = alias {
-            alias
-        } else if let Some(path_node) = spec.child_by_field_name("path") {
-            // Derive package name from the last path segment, stripping quotes.
-            let raw = self.text(path_node).trim_matches('"').trim_matches('\'');
-            raw.split('/').next_back().unwrap_or(raw).to_owned()
-        } else {
+        let path = spec
+            .child_by_field_name("path")
+            .map(|node| self.text(node).trim_matches(['"', '`']).to_owned());
+        let aliased = alias.is_some();
+        let Some(pkg_name) = alias.or_else(|| path.as_deref().map(import_package_name)) else {
             return;
         };
+        if let Some(path) = path.filter(|_| pkg_name != ".") {
+            if aliased {
+                self.import_paths.insert(pkg_name.clone(), path);
+            } else {
+                self.implicit_imports.push((pkg_name.clone(), path));
+            }
+        }
 
         self.deferred_imports
             .push((self.package_id.clone(), pkg_name));
@@ -774,10 +818,68 @@ impl<'src> FileVisitor<'src> {
         let func = call_expr.child_by_field_name("function")?;
         match func.kind() {
             "identifier" => Some(self.text(func).to_owned()),
-            "selector_expression" => func
-                .child_by_field_name("field")
-                .map(|n| self.text(n).to_owned()),
+            "selector_expression" => {
+                let field = self.text(func.child_by_field_name("field")?);
+                // `pkg.Fn()` keeps its import path, which the indexer maps to
+                // a repository directory.
+                let package = func
+                    .child_by_field_name("operand")
+                    .filter(|operand| operand.kind() == "identifier")
+                    .map(|operand| self.text(operand))
+                    .filter(|name| !self.local_names.contains(*name))
+                    .and_then(|name| self.import_paths.get(name));
+                Some(match package {
+                    Some(path) => format!("{path}.{field}"),
+                    None => field.to_owned(),
+                })
+            }
             _ => None,
+        }
+    }
+
+    /// Every identifier a function declares (parameters, receiver, results,
+    /// `:=`, `var`, `const`, `type`, `range`, select receive, type-switch
+    /// alias), at any depth. Function-wide on purpose: a block-scoped shadow
+    /// also suppresses qualification elsewhere in the function, which leaves
+    /// that call ambiguous rather than linked to the wrong package.
+    fn declared_names(&self, node: TsNode<'_>) -> HashSet<String> {
+        let mut names = HashSet::new();
+        let mut stack = vec![node];
+        while let Some(current) = stack.pop() {
+            let field = match current.kind() {
+                "parameter_declaration"
+                | "variadic_parameter_declaration"
+                | "var_spec"
+                | "const_spec"
+                | "type_spec"
+                | "type_alias" => Some("name"),
+                "short_var_declaration" | "range_clause" | "receive_statement" => Some("left"),
+                "type_switch_statement" => Some("alias"),
+                _ => None,
+            };
+            if let Some(field) = field {
+                let mut cursor = current.walk();
+                for declared in current.children_by_field_name(field, &mut cursor) {
+                    self.collect_identifiers(declared, &mut names);
+                }
+            }
+            let mut cursor = current.walk();
+            stack.extend(current.named_children(&mut cursor));
+        }
+        names
+    }
+
+    fn collect_identifiers(&self, node: TsNode<'_>, out: &mut HashSet<String>) {
+        let is_name = |n: TsNode<'_>| matches!(n.kind(), "identifier" | "type_identifier");
+        if is_name(node) {
+            out.insert(self.text(node).to_owned());
+            return;
+        }
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            if is_name(child) {
+                out.insert(self.text(child).to_owned());
+            }
         }
     }
 
@@ -791,6 +893,30 @@ impl<'src> FileVisitor<'src> {
             self.deferred_calls.push((caller_id, callee_name, line));
         }
     }
+}
+
+/// Package name implied by an import path: its last element, skipping a
+/// `/vN` major-version suffix and dropping gopkg.in's `.vN` (`yaml.v3`).
+fn import_package_name(path: &str) -> String {
+    let mut segments = path.rsplit('/');
+    let last = segments.next().unwrap_or(path);
+    let name = if is_major_version(last) {
+        segments.next().unwrap_or(last)
+    } else {
+        last
+    };
+    match name.rsplit_once('.') {
+        Some((base, version)) if !base.is_empty() && is_major_version(version) => base.to_owned(),
+        _ => name.to_owned(),
+    }
+}
+
+/// Whether an import whose path implies `implied` may declare package `name`.
+/// `go-util` is no identifier, so that package is probably named `util`.
+fn may_declare(implied: &str, name: &str) -> bool {
+    implied
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .any(|part| part == name)
 }
 
 /// Returns true for Go built-in types that don't correspond to user-defined symbols.
@@ -861,6 +987,109 @@ mod tests {
             r.deferred_implements,
             r.deferred_imports,
         )
+    }
+
+    fn call_targets(src: &str) -> Vec<String> {
+        let (_, _, calls, _, _, _) = parse_full(src);
+        calls.into_iter().map(|(_, name, _)| name).collect()
+    }
+
+    #[test]
+    fn package_qualified_call_keeps_import_path() {
+        let src = "package app\nimport \"example.com/fixture/billing\"\nfunc Bill() { billing.Validate(1) }";
+        assert_eq!(call_targets(src), ["example.com/fixture/billing.Validate"]);
+    }
+
+    #[test]
+    fn aliased_package_call_uses_import_path() {
+        let src = "package app\nimport (\n  b \"example.com/fixture/billing\"\n  \"fmt\"\n)\nfunc Bill() { b.Validate(1); fmt.Println() }";
+        assert_eq!(
+            call_targets(src),
+            ["example.com/fixture/billing.Validate", "fmt.Println"]
+        );
+    }
+
+    #[test]
+    fn value_selector_call_stays_unqualified() {
+        let src = "package app\nimport \"example.com/fixture/billing\"\nfunc Bill(v billing.V) { v.Validate() }";
+        assert_eq!(call_targets(src), ["Validate"]);
+    }
+
+    #[test]
+    fn major_version_and_gopkg_imports_use_the_package_name() {
+        let src = "package app\nimport (\n  \"example.com/x/billing/v2\"\n  \"gopkg.in/yaml.v3\"\n)\nfunc Bill() { billing.Validate(); yaml.Marshal() }";
+        assert_eq!(
+            call_targets(src),
+            [
+                "example.com/x/billing/v2.Validate",
+                "gopkg.in/yaml.v3.Marshal"
+            ]
+        );
+    }
+
+    #[test]
+    fn package_name_differing_from_dir_without_alias_stays_unqualified() {
+        let src =
+            "package app\nimport \"example.com/x/go-billing\"\nfunc Bill() { billing.Validate() }";
+        assert_eq!(call_targets(src), ["Validate"]);
+    }
+
+    #[test]
+    fn name_implied_by_several_imports_belongs_to_none() {
+        for (first, second) in [
+            ("x/a/util", "x/b/util"),
+            ("x/b/util", "x/a/util"),
+            ("x/a/util", "x/go-util"),
+            ("x/go-util", "x/a/util"),
+        ] {
+            // The local `Do` must not capture the call either.
+            let src = format!(
+                "package app\nimport (\n  \"{first}\"\n  \"{second}\"\n)\nfunc Do() {{}}\nfunc Run() {{ util.Do() }}"
+            );
+            assert_eq!(call_targets(&src), ["..Do"], "{first}, {second}");
+        }
+    }
+
+    #[test]
+    fn explicit_alias_wins_over_an_implied_name() {
+        for imports in [
+            "util \"x/b/util\"\n  \"x/a/util\"",
+            "\"x/a/util\"\n  util \"x/b/util\"",
+        ] {
+            let src = format!("package app\nimport (\n  {imports}\n)\nfunc Run() {{ util.Do() }}");
+            assert_eq!(call_targets(&src), ["x/b/util.Do"], "{imports}");
+        }
+    }
+
+    #[test]
+    fn local_names_shadowing_an_import_are_not_qualified() {
+        let src = "package app\nimport \"example.com/x/billing\"\nfunc A(billing Svc) { billing.Validate() }\nfunc B() { billing := New(); billing.Charge() }\nfunc C() { for _, billing := range all { billing.Refund() } }\nfunc D() { billing.Validate() }";
+        assert_eq!(
+            call_targets(src),
+            [
+                "Validate",
+                "New",
+                "Charge",
+                "Refund",
+                "example.com/x/billing.Validate"
+            ]
+        );
+    }
+
+    #[test]
+    fn select_receive_and_local_type_shadow_imports() {
+        let src = "package app\nimport \"example.com/x/billing\"\nfunc A(ch chan Svc) { select { case billing := <-ch: billing.Validate() } }\nfunc B() { type billing struct{}; billing.Charge() }";
+        assert_eq!(call_targets(src), ["Validate", "Charge"]);
+    }
+
+    #[test]
+    fn package_call_does_not_bind_to_same_named_local_function() {
+        let src = "package auth\nimport \"example.com/fixture/billing\"\nfunc Validate() {}\nfunc Check() { billing.Validate(); Validate() }";
+        let (_, edges, calls, _, _, _) = parse_full(src);
+        let local_calls = edges.iter().filter(|e| e.kind == EdgeKind::Calls).count();
+        assert_eq!(local_calls, 1);
+        let deferred: Vec<_> = calls.into_iter().map(|(_, name, _)| name).collect();
+        assert_eq!(deferred, ["example.com/fixture/billing.Validate"]);
     }
 
     #[test]

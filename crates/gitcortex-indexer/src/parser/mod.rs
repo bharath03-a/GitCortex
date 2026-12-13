@@ -22,7 +22,8 @@ pub(crate) use deftext::capture as capture_definition;
 pub struct ParseResult {
     pub nodes: Vec<Node>,
     pub edges: Vec<Edge>,
-    /// Unresolved call sites — resolved cross-file by the indexer.
+    /// Unresolved call sites — resolved cross-file by the indexer. Go calls
+    /// through an import are `<import path>.<Name>`.
     pub deferred_calls: Vec<(NodeId, String, u32)>,
     /// Unresolved parameter/return-type references: (fn_id, type_name).
     pub deferred_uses: Vec<(NodeId, String)>,
