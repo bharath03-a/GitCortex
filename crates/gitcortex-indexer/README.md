@@ -166,6 +166,13 @@ Keep it outside Git and outside store maintenance roots, and do not share it
 between users. The directory is disposable and separate from graph databases —
 deleting it is always safe.
 
+Supported only for binaries built from the GitCortex workspace with `--locked`.
+Registry and vendored builds (including `cargo install gitcortex`) silently
+disable the cache even when the variable is set. Do not enable it for unlocked
+builds, Git/path dependencies from another workspace, or `[patch]`ed parser
+crates: the build script checks the source layout, not which lockfile Cargo
+resolved, so stale entries could be reused.
+
 Only committed tree reads (`run_tree`) opt in; dirty working-tree files always
 use the direct parser. Every cache key hashes the canonical common Git
 directory, repo-relative path, source content hash, live grammar/parser version

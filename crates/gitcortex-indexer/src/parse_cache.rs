@@ -84,7 +84,11 @@ impl CacheSettings {
 ///
 /// Off by default: returns `None` unless `GCX_PARSE_CACHE_DIR` is set to a
 /// non-empty absolute path (and `GCX_PARSE_CACHE_MAX_BYTES` is not `0`).
+/// Always `None` when `build.rs` did not recognize the workspace layout.
 pub(crate) fn settings_from_env() -> Option<CacheSettings> {
+    if !build_info::PARSE_CACHE_SUPPORTED {
+        return None;
+    }
     settings_from_lookup(|name| std::env::var_os(name))
 }
 
@@ -409,6 +413,9 @@ impl ParseCache {
         repo: &Repository,
         config: CacheConfig,
     ) -> Option<Self> {
+        if !build_info::PARSE_CACHE_SUPPORTED {
+            return None;
+        }
         let root = &settings.root;
         if !root.is_absolute() || settings.max_bytes == 0 {
             return None;
@@ -2200,6 +2207,7 @@ mod tests {
         collect_dir_files(crate_dir, &crate_dir.join("src/parser"), &mut files);
         for rel in [
             "src/indexer.rs",
+            "src/parse_cache.rs",
             "src/tree_source.rs",
             "src/differ.rs",
             "src/lib.rs",
@@ -2545,6 +2553,38 @@ mod tests {
         .unwrap();
         let (after_tree_edit, _) = build_script::compute_extractor_digest(&crate_dir);
         assert_ne!(base, after_tree_edit);
+    }
+
+    #[test]
+    fn build_script_rejects_registry_like_layouts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let crates_dir = tmp.path().join("crates");
+        let crate_dir = crates_dir.join("gitcortex-indexer");
+        fs::create_dir_all(crate_dir.join("src/parser")).unwrap();
+        fs::create_dir_all(crates_dir.join("gitcortex-core/src")).unwrap();
+        fs::write(crate_dir.join("src/indexer.rs"), b"fn stabilize() {}\n").unwrap();
+        fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"),
+            tmp.path().join("Cargo.lock"),
+        )
+        .unwrap();
+        assert!(build_script::resolve_workspace_build_info(&crate_dir).is_some());
+
+        let versioned = crates_dir.join("gitcortex-indexer-0.8.0");
+        fs::rename(&crate_dir, &versioned).unwrap();
+        assert!(
+            build_script::resolve_workspace_build_info(&versioned).is_none(),
+            "versioned registry directory must disable the cache"
+        );
+        fs::rename(&versioned, &crate_dir).unwrap();
+
+        let vendor_dir = tmp.path().join("vendor");
+        fs::rename(&crates_dir, &vendor_dir).unwrap();
+        assert!(
+            build_script::resolve_workspace_build_info(&vendor_dir.join("gitcortex-indexer"))
+                .is_none(),
+            "vendored directory must disable the cache"
+        );
     }
 
     #[test]

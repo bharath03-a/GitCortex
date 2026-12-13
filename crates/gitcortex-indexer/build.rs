@@ -24,30 +24,17 @@ fn main() {
 
     println!("cargo:rerun-if-changed=build.rs");
 
-    let (extractor_digest, rerun_paths) = compute_extractor_digest(&manifest_dir);
-    for path in &rerun_paths {
-        println!("cargo:rerun-if-changed={path}");
-    }
+    let resolved = resolve_workspace_build_info(&manifest_dir);
+    let supported = resolved.is_some();
+    let (extractor_version, markdown_version, versions) = match &resolved {
+        Some((ext, md, vers)) => (ext.as_str(), md.as_str(), Some(vers)),
+        None => ("unsupported", "unsupported", None),
+    };
 
-    let lock_path = find_cargo_lock(&manifest_dir).unwrap_or_else(|| {
-        panic!(
-            "Cargo.lock not found in {} or its ancestors",
-            manifest_dir.display()
-        )
-    });
-    println!("cargo:rerun-if-changed={}", lock_path.display());
-
-    let lock_text = fs::read_to_string(&lock_path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", lock_path.display()));
-    let versions = parse_cargo_lock_versions(&lock_text);
-
-    let pulldown_version = versions
-        .get("pulldown-cmark")
-        .unwrap_or_else(|| panic!("pulldown-cmark version missing from Cargo.lock"));
-
-    let extractor_version = format!("parse-cache-v2-{extractor_digest}");
-    let markdown_version = format!("pulldown-cmark-{pulldown_version}");
     let mut generated = String::new();
+    generated.push_str(&format!(
+        "pub(super) const PARSE_CACHE_SUPPORTED: bool = {supported};\n"
+    ));
     generated.push_str(&format!(
         "pub(super) const EXTRACTOR_VERSION: &str = {extractor_version:?};\n"
     ));
@@ -56,8 +43,8 @@ fn main() {
     ));
     for &(crate_name, const_name) in TRACKED_CRATES {
         let ver = versions
-            .get(crate_name)
-            .unwrap_or_else(|| panic!("{crate_name} version missing from Cargo.lock"));
+            .and_then(|map| map.get(crate_name))
+            .map_or("unsupported", String::as_str);
         generated.push_str(&format!("pub(super) const {const_name}: &str = {ver:?};\n"));
     }
 
@@ -66,11 +53,42 @@ fn main() {
         .unwrap_or_else(|e| panic!("failed to write {}: {e}", out_path.display()));
 }
 
-fn find_cargo_lock(manifest_dir: &Path) -> Option<PathBuf> {
-    manifest_dir
-        .ancestors()
-        .map(|dir| dir.join("Cargo.lock"))
-        .find(|candidate| candidate.is_file())
+pub(crate) fn resolve_workspace_build_info(
+    manifest_dir: &Path,
+) -> Option<(String, String, BTreeMap<String, String>)> {
+    if manifest_dir.file_name().and_then(|n| n.to_str()) != Some("gitcortex-indexer") {
+        return None;
+    }
+    let crates_dir = manifest_dir.parent()?;
+    if crates_dir.file_name().and_then(|n| n.to_str()) != Some("crates") {
+        return None;
+    }
+    let lock_path = crates_dir.parent()?.join("Cargo.lock");
+    let core_src = crates_dir.join("gitcortex-core/src");
+    if lock_path.is_file() {
+        println!("cargo:rerun-if-changed={}", lock_path.display());
+    }
+    if !lock_path.is_file()
+        || !core_src.is_dir()
+        || !manifest_dir.join("src/parser").is_dir()
+        || !manifest_dir.join("src/indexer.rs").is_file()
+    {
+        return None;
+    }
+
+    let lock_text = fs::read_to_string(&lock_path).ok()?;
+    let versions = try_parse_cargo_lock_versions(&lock_text)?;
+    let pulldown_version = versions.get("pulldown-cmark")?.clone();
+
+    let (extractor_digest, rerun_paths) = compute_extractor_digest(manifest_dir);
+    for path in &rerun_paths {
+        println!("cargo:rerun-if-changed={path}");
+    }
+    Some((
+        format!("parse-cache-v2-{extractor_digest}"),
+        format!("pulldown-cmark-{pulldown_version}"),
+        versions,
+    ))
 }
 
 pub(crate) fn compute_extractor_digest(crate_dir: &Path) -> (String, Vec<String>) {
@@ -86,7 +104,12 @@ pub(crate) fn compute_extractor_digest(crate_dir: &Path) -> (String, Vec<String>
     }
     files.push(("src/indexer.rs".to_owned(), indexer_file));
 
-    for rel in ["src/tree_source.rs", "src/differ.rs", "src/lib.rs"] {
+    for rel in [
+        "src/parse_cache.rs",
+        "src/tree_source.rs",
+        "src/differ.rs",
+        "src/lib.rs",
+    ] {
         let abs = crate_dir.join(rel);
         if abs.is_file() {
             files.push((rel.to_owned(), abs));
@@ -181,24 +204,28 @@ struct LockPackage {
     dependencies: Vec<String>,
 }
 
+#[allow(dead_code)]
 pub(crate) fn parse_cargo_lock_versions(lock_text: &str) -> BTreeMap<String, String> {
+    try_parse_cargo_lock_versions(lock_text)
+        .unwrap_or_else(|| panic!("failed to resolve tracked crate versions from Cargo.lock"))
+}
+
+fn try_parse_cargo_lock_versions(lock_text: &str) -> Option<BTreeMap<String, String>> {
     let packages = parse_lock_packages(lock_text);
-    let indexer_pkg = packages
+    let mut indexer_pkgs = packages
         .iter()
-        .find(|pkg| pkg.name == "gitcortex-indexer")
-        .unwrap_or_else(|| panic!("gitcortex-indexer package entry not found in Cargo.lock"));
+        .filter(|pkg| pkg.name == "gitcortex-indexer");
+    let indexer_pkg = indexer_pkgs.next()?;
+    if indexer_pkgs.next().is_some() {
+        return None;
+    }
 
     let mut resolved = BTreeMap::new();
     for &(crate_name, _) in TRACKED_CRATES {
-        let version = resolve_dependency_version(crate_name, indexer_pkg, &packages)
-            .unwrap_or_else(|| {
-                panic!(
-                    "failed to resolve locked version of `{crate_name}` for gitcortex-indexer in Cargo.lock"
-                )
-            });
+        let version = resolve_dependency_version(crate_name, indexer_pkg, &packages)?;
         resolved.insert(crate_name.to_owned(), version);
     }
-    resolved
+    Some(resolved)
 }
 
 fn parse_lock_packages(lock_text: &str) -> Vec<LockPackage> {
