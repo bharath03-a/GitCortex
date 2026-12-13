@@ -92,8 +92,8 @@ struct FileVisitor<'src> {
     deferred_implements: Vec<(NodeId, String)>,
     deferred_imports: Vec<(NodeId, String)>,
     deferred_inherits: Vec<(NodeId, String)>,
-    /// import alias → imported package directory (last import path segment)
-    import_dirs: HashMap<String, String>,
+    /// import name → import path
+    import_paths: HashMap<String, String>,
     /// Names declared in the function being visited; they shadow imports.
     local_names: HashSet<String>,
 }
@@ -155,7 +155,7 @@ impl<'src> FileVisitor<'src> {
             deferred_implements: Vec::new(),
             deferred_imports: Vec::new(),
             deferred_inherits: Vec::new(),
-            import_dirs: HashMap::new(),
+            import_paths: HashMap::new(),
             local_names: HashSet::new(),
         }
     }
@@ -504,15 +504,14 @@ impl<'src> FileVisitor<'src> {
             return;
         }
 
-        let dir = spec.child_by_field_name("path").map(|path_node| {
-            let raw = self.text(path_node).trim_matches('"').trim_matches('\'');
-            import_package_dir(raw)
-        });
-        let Some(pkg_name) = alias.or_else(|| dir.clone()) else {
+        let path = spec
+            .child_by_field_name("path")
+            .map(|node| self.text(node).trim_matches(['"', '`']).to_owned());
+        let Some(pkg_name) = alias.or_else(|| path.as_deref().map(import_package_name)) else {
             return;
         };
-        if let Some(dir) = dir.filter(|_| pkg_name != ".") {
-            self.import_dirs.insert(pkg_name.clone(), dir);
+        if let Some(path) = path.filter(|_| pkg_name != ".") {
+            self.import_paths.insert(pkg_name.clone(), path);
         }
 
         self.deferred_imports
@@ -789,16 +788,16 @@ impl<'src> FileVisitor<'src> {
             "identifier" => Some(self.text(func).to_owned()),
             "selector_expression" => {
                 let field = self.text(func.child_by_field_name("field")?);
-                // `pkg.Fn()` keeps its package so resolution cannot pick a
-                // same-named function in another package.
+                // `pkg.Fn()` keeps its import path, which the indexer maps to
+                // a repository directory.
                 let package = func
                     .child_by_field_name("operand")
                     .filter(|operand| operand.kind() == "identifier")
                     .map(|operand| self.text(operand))
                     .filter(|name| !self.local_names.contains(*name))
-                    .and_then(|name| self.import_dirs.get(name));
+                    .and_then(|name| self.import_paths.get(name));
                 Some(match package {
-                    Some(dir) => format!("{dir}.{field}"),
+                    Some(path) => format!("{path}.{field}"),
                     None => field.to_owned(),
                 })
             }
@@ -866,7 +865,7 @@ impl<'src> FileVisitor<'src> {
 
 /// Package name implied by an import path: its last element, skipping a
 /// `/vN` major-version suffix and dropping gopkg.in's `.vN` (`yaml.v3`).
-fn import_package_dir(path: &str) -> String {
+fn import_package_name(path: &str) -> String {
     let mut segments = path.rsplit('/');
     let last = segments.next().unwrap_or(path);
     let name = if is_major_version(last) {
@@ -956,15 +955,18 @@ mod tests {
     }
 
     #[test]
-    fn package_qualified_call_keeps_import_dir() {
+    fn package_qualified_call_keeps_import_path() {
         let src = "package app\nimport \"example.com/fixture/billing\"\nfunc Bill() { billing.Validate(1) }";
-        assert_eq!(call_targets(src), ["billing.Validate"]);
+        assert_eq!(call_targets(src), ["example.com/fixture/billing.Validate"]);
     }
 
     #[test]
-    fn aliased_package_call_uses_import_dir() {
+    fn aliased_package_call_uses_import_path() {
         let src = "package app\nimport (\n  b \"example.com/fixture/billing\"\n  \"fmt\"\n)\nfunc Bill() { b.Validate(1); fmt.Println() }";
-        assert_eq!(call_targets(src), ["billing.Validate", "fmt.Println"]);
+        assert_eq!(
+            call_targets(src),
+            ["example.com/fixture/billing.Validate", "fmt.Println"]
+        );
     }
 
     #[test]
@@ -976,7 +978,13 @@ mod tests {
     #[test]
     fn major_version_and_gopkg_imports_use_the_package_name() {
         let src = "package app\nimport (\n  \"example.com/x/billing/v2\"\n  \"gopkg.in/yaml.v3\"\n)\nfunc Bill() { billing.Validate(); yaml.Marshal() }";
-        assert_eq!(call_targets(src), ["billing.Validate", "yaml.Marshal"]);
+        assert_eq!(
+            call_targets(src),
+            [
+                "example.com/x/billing/v2.Validate",
+                "gopkg.in/yaml.v3.Marshal"
+            ]
+        );
     }
 
     #[test]
@@ -991,7 +999,13 @@ mod tests {
         let src = "package app\nimport \"example.com/x/billing\"\nfunc A(billing Svc) { billing.Validate() }\nfunc B() { billing := New(); billing.Charge() }\nfunc C() { for _, billing := range all { billing.Refund() } }\nfunc D() { billing.Validate() }";
         assert_eq!(
             call_targets(src),
-            ["Validate", "New", "Charge", "Refund", "billing.Validate"]
+            [
+                "Validate",
+                "New",
+                "Charge",
+                "Refund",
+                "example.com/x/billing.Validate"
+            ]
         );
     }
 
@@ -1008,7 +1022,7 @@ mod tests {
         let local_calls = edges.iter().filter(|e| e.kind == EdgeKind::Calls).count();
         assert_eq!(local_calls, 1);
         let deferred: Vec<_> = calls.into_iter().map(|(_, name, _)| name).collect();
-        assert_eq!(deferred, ["billing.Validate"]);
+        assert_eq!(deferred, ["example.com/fixture/billing.Validate"]);
     }
 
     #[test]

@@ -3,8 +3,6 @@
 /// edges and must be left unresolved.
 pub const MAX_RESOLVE_FANOUT: usize = 8;
 
-use std::path::Path;
-
 use crate::schema::{EdgeKind, NodeKind};
 
 /// Whether a name-only candidate set is precise enough to resolve.
@@ -64,34 +62,41 @@ pub fn target_kind_labels(edge: &EdgeKind) -> Option<&'static [&'static str]> {
     }
 }
 
-/// Go calls through an imported package are recorded as `<package dir>.<Name>`
-/// (the import path's last segment), so resolution can stay inside that
-/// package. Returns `(package dir, name)`; other targets are unqualified.
+/// Marks a Go call target whose import maps to one repository directory.
+const GO_PACKAGE: &str = "//";
+
+/// Call target for `name` in the Go package at repository directory `dir`
+/// (empty for the root).
+pub fn go_package_target(dir: &str, name: &str) -> String {
+    format!("{GO_PACKAGE}{dir}.{name}")
+}
+
+/// Go calls whose import is known to name one repository directory are recorded
+/// as [`go_package_target`], so resolution stays inside that package. Returns
+/// `(package, name)`; other targets are unqualified.
 pub fn split_call_target<'a>(caller_file: &str, target: &'a str) -> (Option<&'a str>, &'a str) {
-    if !caller_file.ends_with(".go") {
+    if !caller_file.ends_with(".go") || !target.starts_with(GO_PACKAGE) {
         return (None, target);
     }
     match target.rsplit_once('.') {
-        Some((dir, name)) if !dir.is_empty() && !name.is_empty() => (Some(dir), name),
+        Some((dir, name)) if !name.is_empty() => (Some(dir), name),
         _ => (None, target),
     }
 }
 
-/// Whether `file` lives directly in a directory named `dir`, or in its Go
-/// major-version subdirectory (`dir/v2/`).
-pub fn file_in_package_dir(file: &str, dir: &str) -> bool {
-    let mut parents = Path::new(file)
-        .parent()
-        .into_iter()
-        .flat_map(Path::ancestors);
-    match parents.next().and_then(Path::file_name) {
-        Some(name) if name == dir => true,
-        Some(name) if name.to_str().is_some_and(is_major_version) => parents
-            .next()
-            .and_then(Path::file_name)
-            .is_some_and(|name| name == dir),
-        _ => false,
-    }
+/// Whether `file` belongs to the Go `package` of [`split_call_target`].
+pub fn file_in_package_dir(file: &str, package: &str) -> bool {
+    package.strip_prefix(GO_PACKAGE) == Some(go_package_dir(file))
+}
+
+fn go_package_dir(file: &str) -> &str {
+    file.rsplit_once('/').map_or("", |(dir, _)| dir)
+}
+
+/// Whether a candidate can be what a call through `package` names. Methods are
+/// never reached through a package name.
+pub fn is_package_call_target(file: &str, kind: &NodeKind, package: &str) -> bool {
+    *kind == NodeKind::Function && file_in_package_dir(file, package)
 }
 
 /// Go module major-version path element such as `v2`.
@@ -103,11 +108,8 @@ pub fn is_major_version(segment: &str) -> bool {
 
 /// The qualified call target under which other Go files reach `name` in `file`.
 pub fn package_call_target(file: &str, name: &str) -> Option<String> {
-    if !file.ends_with(".go") {
-        return None;
-    }
-    let dir = Path::new(file).parent()?.file_name()?.to_str()?;
-    Some(format!("{dir}.{name}"))
+    file.ends_with(".go")
+        .then(|| go_package_target(go_package_dir(file), name))
 }
 
 #[cfg(test)]
@@ -115,34 +117,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn go_package_calls_split_on_the_last_dot_only_for_go_callers() {
+    fn only_go_package_targets_are_qualified() {
+        let split = |file, target| split_call_target(file, target);
         assert_eq!(
-            split_call_target("app/bill.go", "billing.Validate"),
-            (Some("billing"), "Validate")
+            split("app/a.go", "//internal/yaml.v3.Marshal"),
+            (Some("//internal/yaml.v3"), "Marshal")
         );
-        assert_eq!(
-            split_call_target("app/a.go", "yaml.v3.Marshal"),
-            (Some("yaml.v3"), "Marshal")
-        );
-        assert_eq!(
-            split_call_target("app/a.go", "Validate"),
-            (None, "Validate")
-        );
-        assert_eq!(split_call_target("a.py", "os.path"), (None, "os.path"));
+        assert_eq!(split("app/a.go", "//.Open"), (Some("//"), "Open"));
+        assert_eq!(split("app/a.go", "Validate"), (None, "Validate"));
+        assert_eq!(split("a.py", "os.path"), (None, "os.path"));
     }
 
     #[test]
-    fn package_dir_matches_the_parent_directory() {
-        assert!(file_in_package_dir("billing/billing.go", "billing"));
-        assert!(file_in_package_dir("internal/billing/b.go", "billing"));
-        assert!(!file_in_package_dir("auth/auth.go", "billing"));
-        assert!(!file_in_package_dir("billing.go", "billing"));
-        assert!(file_in_package_dir("billing/v2/b.go", "billing"));
-        assert!(!file_in_package_dir("auth/v2/a.go", "billing"));
-        assert_eq!(
-            package_call_target("internal/billing/b.go", "Validate").as_deref(),
-            Some("billing.Validate")
-        );
+    fn package_targets_match_exactly_one_directory() {
+        assert!(file_in_package_dir(
+            "internal/billing/b.go",
+            "//internal/billing"
+        ));
+        assert!(file_in_package_dir("fx.go", "//"));
+        assert!(!file_in_package_dir("billing/b.go", "//internal/billing"));
+        assert!(!file_in_package_dir("billing/v2/b.go", "//billing"));
+        assert!(!file_in_package_dir("billing/b.go", "//"));
+        for file in ["billing/v2/b.go", "fx.go"] {
+            let target = package_call_target(file, "Open").unwrap_or_default();
+            let (package, name) = split_call_target("app/a.go", &target);
+            assert_eq!(name, "Open");
+            let package = package.unwrap_or_default();
+            assert!(is_package_call_target(file, &NodeKind::Function, package));
+            assert!(!is_package_call_target(file, &NodeKind::Method, package));
+        }
         assert_eq!(package_call_target("lib.rs", "validate"), None);
     }
 

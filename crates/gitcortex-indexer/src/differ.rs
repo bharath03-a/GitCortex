@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 use git2::{Delta, DiffOptions, Repository};
 use gitcortex_core::error::{GitCortexError, Result};
 
+use crate::go_modules::GoModules;
+
 // ── Types ─────────────────────────────────────────────────────────────────────
 
 /// What happened to a file between two commits.
@@ -71,6 +73,24 @@ impl Differ {
             .and_then(|commit| commit.tree())
             .map_err(git)?;
         Ok(rules(&from)? != rules(&head)?)
+    }
+
+    /// Whether `go.mod` files map imports differently in `from_sha` and HEAD.
+    pub(crate) fn go_modules_changed(&self, from_sha: Option<&str>) -> Result<bool> {
+        let Some(sha) = from_sha else {
+            return Ok(false);
+        };
+        let git = |e: git2::Error| GitCortexError::Git(e.message().to_owned());
+        let head = self
+            .repo
+            .head()
+            .and_then(|h| h.peel_to_tree())
+            .map_err(git)?;
+        let from = git2::Oid::from_str(sha)
+            .and_then(|oid| self.repo.find_commit(oid))
+            .and_then(|commit| commit.tree())
+            .map_err(git)?;
+        GoModules::differ(&self.repo, &from, &head)
     }
 
     /// Compute which files changed between `from_sha` (exclusive) and HEAD.
