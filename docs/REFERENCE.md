@@ -542,7 +542,7 @@ gcx viz [OPTIONS]
 
 `gcx serve` and `gcx init` index uncommitted edits into the graph and leave its dirty marker set. That graph does not match `HEAD`, so the exception does not apply and `gcx viz` refuses it. Commit or revert the edits and run `gcx init`, or pass `--allow-stale`.
 
-With `--allow-stale`, static formats print the same bytes as before, with the warning only on stderr. In `web` mode, `/api/graph/manifest` and `/data` include `readiness: { state, next_action, only_uncommitted_edits }`, and the status bar shows a notice when the state is not `ready`. The state is recomputed on each of those requests, so a server that started on a `ready` graph keeps serving but reports `stale` or `unverified` later; reload the page to refresh the notice. Other `/api/*` responses do not carry the state. Because `gcx viz` holds the graph lock, stop it before running `gcx hook` or `gcx init`.
+With `--allow-stale`, static formats print the same bytes as before, with the warning only on stderr. In `web` mode, `/api/graph/manifest` and `/data` include `readiness: { state, next_action, only_uncommitted_edits }`, and the status bar shows a notice when the state is not `ready`. The state is recomputed on each of those requests, so a server that started on a `ready` graph keeps serving but reports `stale` or `unverified` later. An open page checks it again when it regains focus and every 30 seconds while visible, without reloading the graph, and says so if a check fails. Other `/api/*` responses do not carry the state. Because `gcx viz` holds the graph lock, stop it before running `gcx hook` or `gcx init`.
 
 **Exit codes:** `0` success, `1` operational/store error, `2` argument error, `3` index refused as not ready (see above) unless `--allow-stale` is set.
 
