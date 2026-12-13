@@ -24,7 +24,10 @@ impl From<std::process::Output> for GitOutput {
     }
 }
 
+const BRANCH_REF: &str = "branch refs/heads/";
+
 pub struct GitKeepState {
+    /// Full names under `refs/heads/`, plus every checked-out spelling.
     local_branches: HashSet<String>,
     preserve_detached: bool,
     /// `(worktree_id_8hex, full_head_sha)` for each currently detached worktree.
@@ -65,7 +68,7 @@ impl GitKeepState {
     }
 
     fn from_inventory(
-        local_branches: HashSet<String>,
+        mut local_branches: HashSet<String>,
         wt_out: &GitOutput,
         legacy_list: impl FnOnce() -> Result<GitOutput>,
     ) -> Result<Self> {
@@ -79,6 +82,12 @@ impl GitKeepState {
             if legacy.code != Some(0) || !legacy.stdout.starts_with(b"worktree ") {
                 anyhow::bail!("legacy git worktree inventory unavailable");
             }
+            local_branches.extend(
+                String::from_utf8_lossy(&legacy.stdout)
+                    .lines()
+                    .filter_map(|line| line.strip_prefix(BRANCH_REF))
+                    .map(ToOwned::to_owned),
+            );
             return Ok(Self {
                 local_branches,
                 preserve_detached: true,
@@ -102,6 +111,8 @@ impl GitKeepState {
                     head = Some(value);
                 } else if field == "detached" {
                     detached = true;
+                } else if let Some(value) = field.strip_prefix(BRANCH_REF) {
+                    local_branches.insert(value.to_owned());
                 }
             }
             if detached {
@@ -120,8 +131,18 @@ impl GitKeepState {
     }
 
     pub fn should_keep(&self, entry: &BranchEntry) -> bool {
-        // A valid local ref can look like a detached snapshot key.
-        if self.local_branches.contains(&entry.name) {
+        // A valid local ref can look like a detached snapshot key. Indexing uses
+        // Git's short name, which gains a prefix when a tag shares the name.
+        let name = entry.name.as_str();
+        if [
+            Some(name),
+            name.strip_prefix("heads/"),
+            name.strip_prefix("refs/heads/"),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|branch| self.local_branches.contains(branch))
+        {
             return true;
         }
         match entry.kind {
@@ -229,6 +250,52 @@ mod tests {
         assert!(state.should_keep(&entry("detached_aa_ffff", BranchKind::Detached, Some("aa"))));
         assert!(state.should_keep(&entry("main", BranchKind::Branch, None)));
         assert!(!state.should_keep(&entry("gone", BranchKind::Branch, None)));
+    }
+
+    #[test]
+    fn every_short_form_of_a_live_branch_is_kept() {
+        let state = GitKeepState::from_inventory(
+            HashSet::from(["main".to_owned()]),
+            &out(0, b"worktree /r\0branch refs/heads/main\0\0", ""),
+            no_legacy,
+        )
+        .expect("inventory");
+        for name in ["main", "heads/main", "refs/heads/main"] {
+            assert!(
+                state.should_keep(&entry(name, BranchKind::Branch, None)),
+                "{name}"
+            );
+        }
+        for name in ["gone", "heads/gone", "refs/heads/gone", "tags/main"] {
+            assert!(
+                !state.should_keep(&entry(name, BranchKind::Branch, None)),
+                "{name}"
+            );
+        }
+    }
+
+    // On case-insensitive filesystems HEAD can spell a branch differently from
+    // the ref listing, and indexing follows HEAD.
+    #[test]
+    fn branch_checked_out_under_another_spelling_is_kept() {
+        let modern = format!("worktree /r\0HEAD {SHA}\0branch refs/heads/Main\0\0");
+        let legacy = format!("worktree /r\nHEAD {SHA}\nbranch refs/heads/Main\n\n");
+        let branches = HashSet::from(["main".to_owned()]);
+        let states = [
+            GitKeepState::from_inventory(
+                branches.clone(),
+                &out(0, modern.as_bytes(), ""),
+                no_legacy,
+            ),
+            GitKeepState::from_inventory(branches, &legacy_reject(), || {
+                Ok(out(0, legacy.as_bytes(), ""))
+            }),
+        ];
+        for state in states {
+            let state = state.expect("inventory");
+            assert!(state.should_keep(&entry("Main", BranchKind::Branch, None)));
+            assert!(state.should_keep(&entry("heads/Main", BranchKind::Branch, None)));
+        }
     }
 
     #[test]
