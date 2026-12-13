@@ -18,14 +18,18 @@ use gitcortex_core::{
     error::{GitCortexError, Result},
     graph::{Edge, Node, NodeId},
     resolution::{
-        database_candidate_count_is_resolvable, file_in_package_dir, target_kind_is_valid,
+        database_candidate_count_is_resolvable, qualified_call_falls_back_to_name,
+        qualifier_match_is_proven, target_kind_is_valid, target_matches_qualifier,
     },
     schema::{EdgeConfidence, EdgeKind},
 };
 use kuzu::Connection;
 
 use super::conv::{language_extensions, vis_str};
-use super::RawReference;
+use super::{
+    clears::{EdgeView, ReferenceClears},
+    RawReference,
+};
 
 /// Quote a string field for an RFC-4180 CSV cell: always wrap in double quotes
 /// and double any interior quote. Safe for values containing commas, quotes,
@@ -101,6 +105,7 @@ pub(super) fn reconcile_full_index_edges(
         id: NodeId,
         id_str: String,
         name: &'a str,
+        qualified_name: &'a str,
         kind: gitcortex_core::schema::NodeKind,
         file: String,
     }
@@ -121,29 +126,14 @@ pub(super) fn reconcile_full_index_edges(
             id: n.id.clone(),
             id_str,
             name: n.name.as_str(),
+            qualified_name: n.qualified_name.as_str(),
             kind: n.kind.clone(),
             file: n.file.to_string_lossy().into_owned(),
         });
     }
 
-    // Drop any pre-existing edge that `reconcile_reference_names` would clear:
-    // same source, kind and target name, and for a package-qualified call only
-    // targets inside that package, so a same-named local call survives.
-    let mut cleared: HashMap<(&str, &str, &EdgeKind), Vec<Option<&str>>> = HashMap::new();
-    for fact in unique_refs {
-        let (package, name) = fact.target();
-        cleared
-            .entry((fact.src_id.as_str(), name, &fact.kind))
-            .or_default()
-            .push(package);
-    }
-    let is_cleared = |src: &str, dst: &IndexedNode<'_>, kind: &EdgeKind| {
-        cleared.get(&(src, dst.name, kind)).is_some_and(|packages| {
-            packages
-                .iter()
-                .any(|package| package.map_or(true, |dir| file_in_package_dir(&dst.file, dir)))
-        })
-    };
+    // Drop any pre-existing edge that `reconcile_reference_names` would clear.
+    let clears = ReferenceClears::new(unique_refs);
 
     let mut out: Vec<Edge> = Vec::with_capacity(edges.len());
     let mut seen_non_call: HashSet<(String, String, EdgeKind)> = HashSet::new();
@@ -161,7 +151,16 @@ pub(super) fn reconcile_full_index_edges(
         {
             continue;
         }
-        if is_cleared(s.as_str(), &dedup_nodes[dst_idx], &e.kind) {
+        let dst = &dedup_nodes[dst_idx];
+        if clears.clears(&EdgeView {
+            src_id: &s,
+            kind: &e.kind,
+            dst_file: &dst.file,
+            dst_qualified_name: dst.qualified_name,
+            dst_name: dst.name,
+            line: e.line.map_or(-1, i64::from),
+            inferred: e.confidence == EdgeConfidence::Inferred,
+        }) {
             continue;
         }
         if e.kind == EdgeKind::Imports {
@@ -173,7 +172,7 @@ pub(super) fn reconcile_full_index_edges(
         out.push(e.clone());
     }
 
-    let resolve_targets = |(package, target_name): (Option<&str>, &str),
+    let resolve_targets = |(qualifier, target_name): (Option<&str>, &str),
                            edge_kind: &EdgeKind,
                            caller_file: &str|
      -> Vec<usize> {
@@ -187,7 +186,15 @@ pub(super) fn reconcile_full_index_edges(
             .filter(|&idx| {
                 let node = &dedup_nodes[idx];
                 if !target_kind_is_valid(edge_kind, &node.kind)
-                    || package.is_some_and(|dir| !file_in_package_dir(&node.file, dir))
+                    || qualifier.is_some_and(|q| {
+                        !target_matches_qualifier(
+                            caller_file,
+                            &node.file,
+                            node.qualified_name,
+                            target_name,
+                            q,
+                        )
+                    })
                 {
                     return false;
                 }
@@ -242,6 +249,8 @@ pub(super) fn reconcile_full_index_edges(
         imported_by_file.entry(file).or_default().insert(name);
     }
 
+    let mut fallbacks: Vec<Edge> = Vec::new();
+
     // Pass 2: resolve `Calls` (preserving every call-site line) and remaining
     // relationship kinds.
     for fact in unique_refs.iter().filter(|f| f.kind != EdgeKind::Imports) {
@@ -264,15 +273,58 @@ pub(super) fn reconcile_full_index_edges(
         let Some(&src_idx) = node_index_by_id.get(&fact.src_id) else {
             continue;
         };
-        let (package, target_name) = fact.target();
-        let targets = resolve_targets((package, target_name), &fact.kind, &fact.src_file);
+        let (qualifier, target_name) = fact.target();
+        let targets = resolve_targets((qualifier, target_name), &fact.kind, &fact.src_file);
         if targets.is_empty() {
+            let in_scope = |idx: &usize| {
+                let node = &dedup_nodes[*idx];
+                qualifier.is_some_and(|q| {
+                    target_kind_is_valid(&fact.kind, &node.kind)
+                        && target_matches_qualifier(
+                            &fact.src_file,
+                            &node.file,
+                            node.qualified_name,
+                            target_name,
+                            q,
+                        )
+                })
+            };
+            let too_ambiguous = nodes_by_name
+                .get(target_name)
+                .is_some_and(|found| found.iter().any(in_scope));
+            if qualifier.is_some()
+                && !too_ambiguous
+                && qualified_call_falls_back_to_name(&fact.src_file)
+            {
+                for idx in resolve_targets((None, target_name), &fact.kind, &fact.src_file) {
+                    fallbacks.push(
+                        Edge::call(
+                            dedup_nodes[src_idx].id.clone(),
+                            dedup_nodes[idx].id.clone(),
+                            fact.line as u32,
+                        )
+                        .with_confidence(EdgeConfidence::Inferred),
+                    );
+                }
+            }
             continue;
         }
-        let verified = (package.is_some() && targets.len() == 1)
-            || imported_by_file
+        let verified = match (targets.as_slice(), qualifier) {
+            ([only], Some(q)) => {
+                let node = &dedup_nodes[*only];
+                qualifier_match_is_proven(
+                    &fact.src_file,
+                    &node.file,
+                    node.qualified_name,
+                    target_name,
+                    q,
+                )
+            }
+            ([_], None) => imported_by_file
                 .get(&dedup_nodes[src_idx].file)
-                .is_some_and(|names| names.contains(target_name));
+                .is_some_and(|names| names.contains(target_name)),
+            _ => false,
+        };
         let confidence = if verified {
             EdgeConfidence::Resolved
         } else {
@@ -292,6 +344,22 @@ pub(super) fn reconcile_full_index_edges(
                 confidence,
             });
         }
+    }
+
+    // A name-only fallback adds nothing where another reference on the same line
+    // already reaches the target. `Extracted` edges are not facts, so they do
+    // not count here or in `resolve_calls_batch`.
+    if !fallbacks.is_empty() {
+        let mut placed: HashSet<(String, String, Option<u32>)> = out
+            .iter()
+            .filter(|e| e.kind == EdgeKind::Calls && e.confidence != EdgeConfidence::Extracted)
+            .map(|e| (e.src.as_str(), e.dst.as_str(), e.line))
+            .collect();
+        out.extend(
+            fallbacks
+                .into_iter()
+                .filter(|e| placed.insert((e.src.as_str(), e.dst.as_str(), e.line))),
+        );
     }
 
     // Suppress unused-field lint if `id_str` is only used for map insertion.

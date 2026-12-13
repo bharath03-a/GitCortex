@@ -42,10 +42,24 @@ fn run_pipeline_multi(
     Vec<gitcortex_core::graph::Edge>,
     KuzuGraphStore,
 ) {
+    run_pipeline_multi_in("", fixtures)
+}
+
+/// [`run_pipeline_multi`] with the fixtures committed under `subdir`.
+fn run_pipeline_multi_in(
+    subdir: &str,
+    fixtures: &[&str],
+) -> (
+    Vec<gitcortex_core::graph::Node>,
+    Vec<gitcortex_core::graph::Edge>,
+    KuzuGraphStore,
+) {
     let _lock = KUZU_LOCK.lock().expect("lock");
     let tmp = tempfile::tempdir().expect("tempdir");
     init_repo(tmp.path());
-    commit_files(tmp.path(), fixtures);
+    let dest = tmp.path().join(subdir);
+    std::fs::create_dir_all(&dest).expect("mkdir");
+    commit_files(&dest, fixtures);
 
     let indexer = IncrementalIndexer::new(tmp.path()).expect("indexer");
     let (diff, head_sha) = indexer.run(None).expect("indexer.run");
@@ -1224,7 +1238,7 @@ fn cross_file_calls_edge_multiple_callers() {
 fn agent_callers_returns_ranked_exact_evidence() {
     use gitcortex_mcp::mcp::agent::{self, AgentQueryOptions, AgentStatus};
 
-    let (_nodes, _, store) = run_pipeline_multi(&["xfile_callee.rs", "xfile_caller.rs"]);
+    let (_nodes, _, store) = run_pipeline_multi_in("src", &["xfile_callee.rs", "xfile_caller.rs"]);
     let response = agent::find_callers(
         &store,
         "main",
@@ -1470,7 +1484,7 @@ fn edge_confidence_cross_file_resolved_extracted_structural() {
     // promoted to Resolved (import-verified). Structural Contains edges are
     // always directly observed in-file => Extracted.
     let (_, edges, _store) =
-        run_pipeline_multi(&["xfile_callee.rs", "xfile_caller.rs", "sample.rs"]);
+        run_pipeline_multi_in("src", &["xfile_callee.rs", "xfile_caller.rs", "sample.rs"]);
     let calls: Vec<_> = edges.iter().filter(|e| e.kind == EdgeKind::Calls).collect();
     assert!(
         calls
@@ -1489,6 +1503,25 @@ fn edge_confidence_cross_file_resolved_extracted_structural() {
             .all(|e| e.confidence == EdgeConfidence::Extracted),
         "structural Contains edges must all be Extracted"
     );
+}
+
+#[test]
+fn crate_paths_outside_a_known_crate_root_stay_inferred() {
+    use gitcortex_core::schema::EdgeConfidence;
+    let (nodes, _, store) = run_pipeline_multi(&["xfile_callee.rs", "xfile_caller.rs"]);
+    let callee = nodes
+        .iter()
+        .find(|n| n.name == "compute_value")
+        .expect("compute_value");
+    let confidences: Vec<_> = store
+        .list_all_edges("main")
+        .expect("edges")
+        .into_iter()
+        .filter(|e| e.kind == EdgeKind::Calls && e.dst == callee.id)
+        .map(|e| e.confidence)
+        .collect();
+    assert!(!confidences.is_empty());
+    assert!(confidences.iter().all(|c| *c == EdgeConfidence::Inferred));
 }
 
 #[test]
@@ -1978,4 +2011,426 @@ fn markdown_doc_ref_resolves_cross_file_incrementally() {
             && e.dst == make_greeting.id),
         "expected store-resolved References edge from Usage section to make_greeting"
     );
+}
+
+#[test]
+fn python_and_rust_import_resolution_round_trip_bulk_equals_incremental() {
+    let _lock = KUZU_LOCK.lock().expect("lock");
+    let repo_incr = tempfile::tempdir().expect("incr repo");
+    let repo_bulk = tempfile::tempdir().expect("bulk repo");
+    init_repo(repo_incr.path());
+    init_repo(repo_bulk.path());
+
+    let write_and_commit = |root: &Path, files: &[(&str, &str)], msg: &str| {
+        for (rel, body) in files {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            std::fs::write(path, body).expect("write");
+        }
+        for args in [&["add", "-A"][..], &["commit", "-m", msg]] {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .status()
+                .expect("git");
+            assert!(status.success(), "git {args:?}");
+        }
+    };
+
+    let commit1 = [
+        ("app/__init__.py", ""),
+        (
+            "app/auth.py",
+            "def validate(user):\n    return bool(user)\n",
+        ),
+        (
+            "app/from_fn.py",
+            "from app.auth import validate\n\ndef login_direct(user):\n    return validate(user)\n",
+        ),
+        (
+            "app/alias_mod.py",
+            "import app.auth as a\n\ndef login_alias(user):\n    return a.validate(user)\n",
+        ),
+        (
+            "app/from_mod.py",
+            "from app import auth\n\ndef login_mod(user):\n    return auth.validate(user)\n",
+        ),
+        (
+            "app/bill_caller.py",
+            "from app.billing import validate\n\ndef charge(amount):\n    return validate(amount)\n",
+        ),
+        ("app/pkg/__init__.py", "from app.pkg.impl import helper\n"),
+        ("app/pkg/impl.py", "def helper():\n    return 1\n"),
+        (
+            "app/use_pkg.py",
+            "from app.pkg import helper\n\ndef run():\n    return helper()\n",
+        ),
+        (
+            "src/reexport.rs",
+            "use crate::validate;\n\npub fn via_root(user: &str) -> bool { validate(user) }\n",
+        ),
+        (
+            "app/ambiguous.py",
+            "from app.auth import validate\n\ndef unknown(svc):\n    return svc.validate()\n",
+        ),
+        (
+            "src/lib.rs",
+            "pub mod auth;\npub mod billing;\npub mod from_fn;\npub mod from_mod;\npub mod bill_caller;\npub mod reexport;\npub use auth::validate;\n\npub fn lib_call(user: &str) -> bool { auth::validate(user) }\n",
+        ),
+        (
+            "src/auth.rs",
+            "pub fn validate(user: &str) -> bool { !user.is_empty() }\n",
+        ),
+        (
+            "src/from_fn.rs",
+            "use crate::auth::validate;\n\npub fn login_direct(user: &str) -> bool { validate(user) }\n",
+        ),
+        (
+            "src/from_mod.rs",
+            "use crate::auth;\n\npub fn login_mod(user: &str) -> bool { auth::validate(user) }\n",
+        ),
+        (
+            "src/bill_caller.rs",
+            "use crate::billing::validate;\n\npub fn charge(amount: i32) -> bool { validate(amount) }\n",
+        ),
+    ];
+    let commit2 = [
+        (
+            "app/billing.py",
+            "from app import auth\n\ndef validate(amount):\n    return amount > 0\n\ndef audit(user):\n    return validate(1) and auth.validate(user)\n",
+        ),
+        (
+            "src/billing/mod.rs",
+            "use crate::auth;\n\npub fn validate(amount: i32) -> bool { amount > 0 }\n\npub fn audit(user: &str) -> bool { validate(1) && auth::validate(user) }\n",
+        ),
+    ];
+
+    write_and_commit(repo_incr.path(), &commit1, "base");
+    let indexer_incr = IncrementalIndexer::new(repo_incr.path()).expect("indexer incr");
+    let (diff1, sha1) = indexer_incr.run(None).expect("full 1");
+    let mut store_incr = KuzuGraphStore::open_for_init(repo_incr.path()).expect("store incr");
+    store_incr.apply_diff("main", &diff1).expect("apply 1");
+
+    write_and_commit(repo_incr.path(), &commit2, "add billing");
+    let (diff2, _) = indexer_incr.run(Some(&sha1)).expect("incr 2");
+    store_incr.apply_diff("main", &diff2).expect("apply 2");
+
+    let mut all_files = Vec::new();
+    all_files.extend_from_slice(&commit1);
+    all_files.extend_from_slice(&commit2);
+    write_and_commit(repo_bulk.path(), &all_files, "full");
+    let indexer_bulk = IncrementalIndexer::new(repo_bulk.path()).expect("indexer bulk");
+    let (diff_bulk, _) = indexer_bulk.run(None).expect("full bulk");
+    let mut store_bulk = KuzuGraphStore::open_for_init(repo_bulk.path()).expect("store bulk");
+    store_bulk
+        .apply_diff("main", &diff_bulk)
+        .expect("apply bulk");
+
+    let summarize_calls = |store: &KuzuGraphStore| {
+        let nodes: std::collections::HashMap<_, _> = store
+            .list_all_nodes("main")
+            .expect("nodes")
+            .into_iter()
+            .map(|n| {
+                (
+                    n.id.as_str(),
+                    (n.file.to_string_lossy().into_owned(), n.qualified_name),
+                )
+            })
+            .collect();
+        let mut calls: Vec<_> = store
+            .list_all_edges("main")
+            .expect("edges")
+            .into_iter()
+            .filter(|e| e.kind == EdgeKind::Calls)
+            .map(|e| {
+                (
+                    nodes[&e.src.as_str()].clone(),
+                    nodes[&e.dst.as_str()].clone(),
+                    e.line,
+                    e.confidence.to_string(),
+                )
+            })
+            .collect();
+        calls.sort();
+        calls
+    };
+
+    let bulk_calls = summarize_calls(&store_bulk);
+    let incr_calls = summarize_calls(&store_incr);
+    assert_eq!(bulk_calls, incr_calls, "bulk and incremental must agree");
+
+    let targets_of = |file: &str, qname: &str| -> Vec<(String, String, String)> {
+        bulk_calls
+            .iter()
+            .filter(|((sf, sq), _, _, _)| sf == file && sq == qname)
+            .map(|(_, (df, dq), _, cf)| (df.clone(), dq.clone(), cf.clone()))
+            .collect()
+    };
+
+    // Python callers resolve only to their imported module.
+    assert_eq!(
+        targets_of("app/from_fn.py", "login_direct"),
+        [("app/auth.py".into(), "validate".into(), "resolved".into())]
+    );
+    assert_eq!(
+        targets_of("app/alias_mod.py", "login_alias"),
+        [("app/auth.py".into(), "validate".into(), "resolved".into())]
+    );
+    assert_eq!(
+        targets_of("app/from_mod.py", "login_mod"),
+        [("app/auth.py".into(), "validate".into(), "resolved".into())]
+    );
+    assert_eq!(
+        targets_of("app/bill_caller.py", "charge"),
+        [(
+            "app/billing.py".into(),
+            "validate".into(),
+            "resolved".into()
+        )]
+    );
+    let py_amb = targets_of("app/ambiguous.py", "unknown");
+    assert_eq!(py_amb.len(), 2);
+    assert!(py_amb.iter().all(|(_, _, cf)| cf == "inferred"));
+
+    // `__init__` re-export: the qualifier names no defining module, so the
+    // call falls back to name resolution as `Inferred`.
+    assert_eq!(
+        targets_of("app/use_pkg.py", "run"),
+        [("app/pkg/impl.py".into(), "helper".into(), "inferred".into())]
+    );
+
+    // Rust callers resolve only to their imported module; node identity stays
+    // file-independent (`crate::validate`).
+    assert_eq!(
+        targets_of("src/lib.rs", "crate::lib_call"),
+        [(
+            "src/auth.rs".into(),
+            "crate::validate".into(),
+            "resolved".into()
+        )]
+    );
+    assert_eq!(
+        targets_of("src/from_fn.rs", "crate::login_direct"),
+        [(
+            "src/auth.rs".into(),
+            "crate::validate".into(),
+            "resolved".into()
+        )]
+    );
+    assert_eq!(
+        targets_of("src/from_mod.rs", "crate::login_mod"),
+        [(
+            "src/auth.rs".into(),
+            "crate::validate".into(),
+            "resolved".into()
+        )]
+    );
+    assert_eq!(
+        targets_of("src/bill_caller.rs", "crate::charge"),
+        [(
+            "src/billing/mod.rs".into(),
+            "crate::validate".into(),
+            "resolved".into()
+        )]
+    );
+    // `pub use` re-export at the crate root: falls back to every `validate`.
+    assert_eq!(
+        targets_of("src/reexport.rs", "crate::via_root"),
+        [
+            (
+                "src/auth.rs".into(),
+                "crate::validate".into(),
+                "inferred".into()
+            ),
+            (
+                "src/billing/mod.rs".into(),
+                "crate::validate".into(),
+                "inferred".into()
+            ),
+        ]
+    );
+}
+
+/// `(caller file, caller name) → [(callee file, confidence)]`.
+type CallConfidences = std::collections::BTreeMap<(String, String), Vec<(String, String)>>;
+
+/// Calls after indexing `files`, once as a single full index and once with `late` files added by a
+/// second, incremental commit.
+fn call_confidences(files: &[(&str, &str)], late: &[&str]) -> Vec<CallConfidences> {
+    let _lock = KUZU_LOCK.lock().expect("lock");
+    let commit = |root: &Path, files: &[(&str, &str)]| {
+        for (rel, body) in files {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            std::fs::write(path, body).expect("write");
+        }
+        for args in [&["add", "-A"][..], &["commit", "-qm", "files"]] {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .status()
+                .expect("git");
+            assert!(status.success(), "git {args:?}");
+        }
+    };
+    let (second, first): (Vec<_>, Vec<_>) = files
+        .iter()
+        .copied()
+        .partition(|(rel, _)| late.contains(rel));
+    let summarize = |steps: &[&[(&str, &str)]]| {
+        let repo = tempfile::tempdir().expect("repo");
+        init_repo(repo.path());
+        let indexer = IncrementalIndexer::new(repo.path()).expect("indexer");
+        let mut store = KuzuGraphStore::open_for_init(repo.path()).expect("store");
+        let mut sha = None;
+        for step in steps {
+            commit(repo.path(), step);
+            let (diff, head) = indexer.run(sha.as_deref()).expect("index");
+            store.apply_diff("main", &diff).expect("apply");
+            sha = Some(head);
+        }
+        let nodes: std::collections::HashMap<_, _> = store
+            .list_all_nodes("main")
+            .expect("nodes")
+            .into_iter()
+            .map(|n| {
+                (
+                    n.id.as_str(),
+                    (n.file.to_string_lossy().into_owned(), n.name),
+                )
+            })
+            .collect();
+        let mut out = std::collections::BTreeMap::new();
+        for e in store.list_all_edges("main").expect("edges") {
+            if e.kind == EdgeKind::Calls {
+                out.entry(nodes[&e.src.as_str()].clone())
+                    .or_insert_with(Vec::new)
+                    .push((nodes[&e.dst.as_str()].0.clone(), e.confidence.to_string()));
+            }
+        }
+        out.values_mut().for_each(|targets| targets.sort());
+        out
+    };
+    let full = summarize(&[files]);
+    let incremental = summarize(&[&first, &second]);
+    assert_eq!(full, incremental, "bulk and incremental must agree");
+    vec![full, incremental]
+}
+
+#[test]
+fn rust_external_paths_resolve_only_to_provable_crates() {
+    let load = "pub fn load() -> u8 { 1 }\n";
+    let files = [
+        // Extern crate `config` versus an unrelated module of the same name.
+        ("crates/app/src/lib.rs", "mod ext;\nmod ext_use;\nmod sibling;\nmod own;\nmod typed;\n"),
+        ("crates/app/src/ext.rs", "pub fn path_call() -> u8 { config::load() }\n"),
+        ("crates/app/src/ext_use.rs", "use config::load;\npub fn use_call() -> u8 { load() }\n"),
+        ("crates/other/src/lib.rs", "pub mod config;\n"),
+        ("crates/other/src/config.rs", load),
+        // Workspace sibling, named by its crate directory.
+        ("crates/app/src/sibling.rs", "use core_lib::settings;\npub fn sibling_call() -> u8 { settings::fetch() }\n"),
+        ("crates/core-lib/src/lib.rs", "pub mod settings;\n"),
+        ("crates/core-lib/src/settings.rs", "pub fn fetch() -> u8 { 1 }\n"),
+        // A declared local module stays precise.
+        ("crates/app/src/own.rs", "mod local;\npub fn own_call() -> u8 { local::read() }\n"),
+        ("crates/app/src/own/local.rs", "pub fn read() -> u8 { 1 }\n"),
+        // So does a type declared in the calling module.
+        (
+            "crates/app/src/typed.rs",
+            "pub struct Foo;\nimpl Foo { pub fn make() -> Foo { Foo } }\npub fn typed_call() -> Foo { Foo::make() }\nmod tests {\n    use super::*;\n    fn nested_call() -> Foo { Foo::make() }\n}\n",
+        ),
+    ];
+    let late = [
+        "crates/other/src/config.rs",
+        "crates/core-lib/src/settings.rs",
+    ];
+    for calls in call_confidences(&files, &late) {
+        let of = |file: &str, name: &str| calls[&(file.to_owned(), name.to_owned())].clone();
+        let one = |file: &str, conf: &str| vec![(file.to_owned(), conf.to_owned())];
+        let wrong = one("crates/other/src/config.rs", "inferred");
+        assert_eq!(of("crates/app/src/ext.rs", "path_call"), wrong);
+        assert_eq!(of("crates/app/src/ext_use.rs", "use_call"), wrong);
+        assert_eq!(
+            of("crates/app/src/sibling.rs", "sibling_call"),
+            one("crates/core-lib/src/settings.rs", "resolved")
+        );
+        assert_eq!(
+            of("crates/app/src/own.rs", "own_call"),
+            one("crates/app/src/own/local.rs", "resolved")
+        );
+        for caller in ["typed_call", "nested_call"] {
+            assert_eq!(
+                of("crates/app/src/typed.rs", caller),
+                one("crates/app/src/typed.rs", "resolved"),
+                "{caller}"
+            );
+        }
+    }
+}
+
+#[test]
+fn python_third_party_imports_resolve_only_to_provable_modules() {
+    let files = [
+        // Site-packages `config` versus an unrelated nested module.
+        (
+            "app/main.py",
+            "import config\n\ndef path_call():\n    return config.load()\n",
+        ),
+        (
+            "app/direct.py",
+            "from config import load\n\ndef from_call():\n    return load()\n",
+        ),
+        ("tools/config.py", "def load():\n    return 1\n"),
+        // Two nested modules of one name: both, inferred.
+        (
+            "app/short.py",
+            "import auth\n\ndef short_call():\n    return auth.check()\n",
+        ),
+        ("one/auth.py", "def check():\n    return 1\n"),
+        ("two/auth.py", "def check():\n    return 2\n"),
+        // Importable from the repository root, a `src` root, or relatively.
+        (
+            "app/rooted.py",
+            "from settings import fetch\n\ndef rooted_call():\n    return fetch()\n",
+        ),
+        ("settings.py", "def fetch():\n    return 1\n"),
+        (
+            "src/pkg/a.py",
+            "from pkg.b import read\n\ndef src_call():\n    return read()\n",
+        ),
+        ("src/pkg/b.py", "def read():\n    return 1\n"),
+        (
+            "svc/rel/a.py",
+            "from .b import write\n\ndef relative_call():\n    return write()\n",
+        ),
+        ("svc/rel/b.py", "def write():\n    return 1\n"),
+    ];
+    for calls in call_confidences(&files, &["tools/config.py", "settings.py"]) {
+        let of = |file: &str, name: &str| calls[&(file.to_owned(), name.to_owned())].clone();
+        let one = |file: &str, conf: &str| vec![(file.to_owned(), conf.to_owned())];
+        let wrong = one("tools/config.py", "inferred");
+        assert_eq!(of("app/main.py", "path_call"), wrong);
+        assert_eq!(of("app/direct.py", "from_call"), wrong);
+        assert_eq!(
+            of("app/short.py", "short_call"),
+            [
+                one("one/auth.py", "inferred"),
+                one("two/auth.py", "inferred")
+            ]
+            .concat()
+        );
+        assert_eq!(
+            of("app/rooted.py", "rooted_call"),
+            one("settings.py", "resolved")
+        );
+        assert_eq!(
+            of("src/pkg/a.py", "src_call"),
+            one("src/pkg/b.py", "resolved")
+        );
+        assert_eq!(
+            of("svc/rel/a.py", "relative_call"),
+            one("svc/rel/b.py", "resolved")
+        );
+    }
 }

@@ -1,11 +1,12 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
 };
 
 use gitcortex_core::{
     error::{GitCortexError, Result},
     graph::{Edge, Node, NodeId, NodeMetadata, Span},
+    resolution::rust_file_module_segments,
     schema::{EdgeConfidence, EdgeKind, NodeKind, Visibility},
 };
 use tree_sitter::{Node as TsNode, Parser};
@@ -54,13 +55,18 @@ impl LanguageParser for RustParser {
             })?;
 
         let mut visitor = FileVisitor::new(path, source);
+        let root_scope = visitor.file_scope.clone();
         // Pass 1 — pre-allocate NodeIds for all named items so forward
         // references (impl blocks, call sites) can resolve correctly.
-        visitor.collect_names(tree.root_node());
-        // Pass 2 — full walk: create nodes and edges.
-        visitor.visit_items(tree.root_node(), &[], None);
-        // Pass 3 — collect use declarations for Imports edges.
+        visitor.collect_names(tree.root_node(), &root_scope);
+        // Pass 2 — collect use declarations before walking function bodies so
+        // imported calls carry their module qualifiers.
         visitor.collect_imports(tree.root_node());
+        visitor.current_imports =
+            visitor.collect_scope_imports(tree.root_node(), &root_scope, None);
+        visitor.mod_scope = root_scope.clone();
+        // Pass 3 — full walk: create nodes and edges.
+        visitor.visit_items(tree.root_node(), &root_scope, None);
 
         Ok(ParseResult {
             nodes: visitor.nodes,
@@ -79,16 +85,36 @@ impl LanguageParser for RustParser {
 
 // ── Internal visitor ──────────────────────────────────────────────────────────
 
+#[derive(Clone, Default)]
+struct RustScopeImports {
+    /// Local binding name → canonical path segments (e.g. `validate` →
+    /// `["crate", "auth", "validate"]`, `a` → `["crate", "auth"]`).
+    bindings: HashMap<String, Vec<String>>,
+    /// Modules and types declared directly in this module. They shadow external
+    /// crate names, so paths through them start at this module.
+    local_items: HashSet<String>,
+}
+
 struct FileVisitor<'src> {
     source: &'src [u8],
     file: PathBuf,
+    /// File-derived module path segments (`src/auth.rs` → `["auth"]`,
+    /// `src/lib.rs` → `[]`).
+    file_scope: Vec<String>,
+    /// Enclosing module segments while walking items (includes inline `mod`).
+    mod_scope: Vec<String>,
     /// File-level module node id — the `src` for this file's `Imports` edges,
     /// mirroring the Python/Go/Java/TypeScript parsers.
     module_id: NodeId,
     nodes: Vec<Node>,
     edges: Vec<Edge>,
     type_index: HashMap<String, NodeId>,
+    /// Qualified free-function name → NodeId.
     fn_index: HashMap<String, NodeId>,
+    /// Active `use` bindings and child `mod` declarations for the current scope.
+    current_imports: RustScopeImports,
+    /// Local value bindings inside the current function (shadow bare calls).
+    local_names: HashSet<String>,
     deferred_calls: Vec<(NodeId, String, u32)>,
     deferred_uses: Vec<(NodeId, String)>,
     deferred_implements: Vec<(NodeId, String)>,
@@ -100,6 +126,9 @@ impl<'src> FileVisitor<'src> {
     fn new(file: &Path, source: &'src str) -> Self {
         // File-level module node — derive the name from the file stem
         // (e.g. "auth" from "auth.rs"). Imports attach to this node.
+        // `file_scope` is resolution input only: node identity stays
+        // file-independent so stored `NodeId`s are unchanged.
+        let file_scope = rust_file_module_segments(file);
         let module_id = NodeId::new();
         let module_name = file
             .file_stem()
@@ -125,11 +154,15 @@ impl<'src> FileVisitor<'src> {
         Self {
             source: source.as_bytes(),
             file: file.to_owned(),
+            file_scope,
+            mod_scope: Vec::new(),
             module_id,
             nodes: vec![module_node],
             edges: Vec::new(),
             type_index: HashMap::new(),
             fn_index: HashMap::new(),
+            current_imports: RustScopeImports::default(),
+            local_names: HashSet::new(),
             deferred_calls: Vec::new(),
             deferred_uses: Vec::new(),
             deferred_implements: Vec::new(),
@@ -284,7 +317,12 @@ impl<'src> FileVisitor<'src> {
     ) -> Node {
         Node {
             id,
-            qualified_name: Self::qualified(scope, &name),
+            qualified_name: Self::qualified(
+                scope
+                    .strip_prefix(self.file_scope.as_slice())
+                    .unwrap_or(scope),
+                &name,
+            ),
             kind,
             name,
             file: self.file.clone(),
@@ -321,7 +359,7 @@ impl<'src> FileVisitor<'src> {
 
     // ── Pass 1: pre-allocate NodeIds for all named items ─────────────────────
 
-    fn collect_names(&mut self, node: TsNode<'_>) {
+    fn collect_names(&mut self, node: TsNode<'_>, scope: &[String]) {
         let mut cursor = node.walk();
         let children: Vec<TsNode<'_>> = node.named_children(&mut cursor).collect();
         for child in children {
@@ -333,7 +371,9 @@ impl<'src> FileVisitor<'src> {
                 }
                 "function_item" => {
                     if let Some(name) = self.field_text(child, "name") {
-                        self.fn_index.entry(name).or_default();
+                        self.fn_index
+                            .entry(Self::qualified(scope, &name))
+                            .or_default();
                     }
                 }
                 "impl_item" => {
@@ -342,8 +382,13 @@ impl<'src> FileVisitor<'src> {
                     // Methods are never targets of bare call_expression resolution.
                 }
                 "mod_item" => {
-                    if let Some(body) = child.child_by_field_name("body") {
-                        self.collect_names(body);
+                    if let (Some(mod_name), Some(body)) = (
+                        self.field_text(child, "name"),
+                        child.child_by_field_name("body"),
+                    ) {
+                        let mut child_scope = scope.to_vec();
+                        child_scope.push(mod_name);
+                        self.collect_names(body, &child_scope);
                     }
                 }
                 _ => {}
@@ -393,7 +438,7 @@ impl<'src> FileVisitor<'src> {
             NodeId::new()
         } else {
             self.fn_index
-                .get(&name)
+                .get(&Self::qualified(scope, &name))
                 .cloned()
                 .unwrap_or_else(NodeId::new)
         };
@@ -428,7 +473,13 @@ impl<'src> FileVisitor<'src> {
 
         // Walk the function body for call sites.
         if let Some(body) = node.child_by_field_name("body") {
-            self.collect_calls(body, &id);
+            let locals = self.declared_names(node);
+            let saved_locals = std::mem::replace(&mut self.local_names, locals);
+            let saved_imports = self.current_imports.clone();
+            self.collect_body_imports(body);
+            self.collect_calls(body, &id, scope);
+            self.current_imports = saved_imports;
+            self.local_names = saved_locals;
         }
     }
 
@@ -482,14 +533,19 @@ impl<'src> FileVisitor<'src> {
     /// Called both on container nodes (blocks, statements) and directly on
     /// call/method-call nodes when recursing into chained receivers. We match
     /// on `node.kind()` first so the node itself is never silently skipped.
-    fn collect_calls(&mut self, node: TsNode<'_>, caller_id: &NodeId) {
+    fn collect_calls(&mut self, node: TsNode<'_>, caller_id: &NodeId, item_scope: &[String]) {
         match node.kind() {
             "call_expression" => {
-                if let Some(callee) = self.callee_name(node) {
-                    self.record_call(caller_id.clone(), callee, Self::span(node).start_line);
+                if let Some((callee, is_field_call)) = self.callee_name(node, item_scope) {
+                    self.record_call(
+                        caller_id.clone(),
+                        callee,
+                        Self::span(node).start_line,
+                        is_field_call,
+                    );
                 }
                 if let Some(args) = node.child_by_field_name("arguments") {
-                    self.collect_calls(args, caller_id);
+                    self.collect_calls(args, caller_id, item_scope);
                 }
                 // For chained calls like `store.apply_diff(...).context("x")`,
                 // tree-sitter represents .context as a call_expression whose
@@ -497,7 +553,7 @@ impl<'src> FileVisitor<'src> {
                 // call_expression for .apply_diff. Recurse into that value.
                 if let Some(func) = node.child_by_field_name("function") {
                     if let Some(value) = func.child_by_field_name("value") {
-                        self.collect_calls(value, caller_id);
+                        self.collect_calls(value, caller_id, item_scope);
                     }
                 }
             }
@@ -506,50 +562,141 @@ impl<'src> FileVisitor<'src> {
                 // but method_call_expression may appear for other constructs.
                 if let Some(name_node) = node.child_by_field_name("name") {
                     let method = self.text(name_node).to_owned();
-                    self.record_call(caller_id.clone(), method, Self::span(node).start_line);
+                    self.record_call(caller_id.clone(), method, Self::span(node).start_line, true);
                 }
                 if let Some(args) = node.child_by_field_name("arguments") {
-                    self.collect_calls(args, caller_id);
+                    self.collect_calls(args, caller_id, item_scope);
                 }
                 if let Some(recv) = node.child_by_field_name("receiver") {
-                    self.collect_calls(recv, caller_id);
+                    self.collect_calls(recv, caller_id, item_scope);
                 }
             }
             _ => {
                 let mut cursor = node.walk();
                 let children: Vec<TsNode<'_>> = node.named_children(&mut cursor).collect();
                 for child in children {
-                    self.collect_calls(child, caller_id);
+                    self.collect_calls(child, caller_id, item_scope);
                 }
             }
         }
     }
 
-    /// Extract the simple callee name from a `call_expression` function field.
-    fn callee_name(&self, call_expr: TsNode<'_>) -> Option<String> {
-        let func = call_expr.child_by_field_name("function")?;
+    /// Extract `(callee_name, is_field_call)` from a `call_expression` function field.
+    /// Imported or path-qualified calls keep their canonical module qualifier
+    /// (e.g. `crate::auth::validate` or `auth::validate`) so resolution stays
+    /// within that module.
+    fn callee_name(&self, call_expr: TsNode<'_>, item_scope: &[String]) -> Option<(String, bool)> {
+        let mut func = call_expr.child_by_field_name("function")?;
+        if func.kind() == "generic_function" {
+            func = func.child_by_field_name("function")?;
+        }
         match func.kind() {
-            "identifier" => Some(self.text(func).to_owned()),
-            "scoped_identifier" => func
-                .child_by_field_name("name")
-                .and_then(|n| n.utf8_text(self.source).ok())
-                .map(str::to_owned),
+            "identifier" => {
+                let name = self.text(func);
+                if !self.local_names.contains(name)
+                    && !self
+                        .fn_index
+                        .contains_key(&Self::qualified(&self.mod_scope, name))
+                {
+                    if let Some(path) = self.current_imports.bindings.get(name) {
+                        return Some((path.join("::"), false));
+                    }
+                }
+                Some((name.to_owned(), false))
+            }
+            "scoped_identifier" => {
+                if let Some(segs) = self.extract_scoped_path(func) {
+                    if segs.len() >= 2 {
+                        let resolved = match segs[0].as_str() {
+                            "crate" => Some(segs),
+                            "self" => {
+                                let mut out = vec!["crate".to_owned()];
+                                out.extend(self.mod_scope.iter().cloned());
+                                out.extend(segs.into_iter().skip(1));
+                                Some(out)
+                            }
+                            "super" => {
+                                let ups = segs.iter().take_while(|s| s.as_str() == "super").count();
+                                if ups <= self.mod_scope.len() {
+                                    let mut out = vec!["crate".to_owned()];
+                                    out.extend(
+                                        self.mod_scope[..self.mod_scope.len() - ups]
+                                            .iter()
+                                            .cloned(),
+                                    );
+                                    out.extend(segs.into_iter().skip(ups));
+                                    Some(out)
+                                } else {
+                                    None
+                                }
+                            }
+                            "Self" => {
+                                if item_scope.len() > self.mod_scope.len() {
+                                    let mut out = vec!["crate".to_owned()];
+                                    out.extend(item_scope.iter().cloned());
+                                    out.extend(segs.into_iter().skip(1));
+                                    Some(out)
+                                } else {
+                                    None
+                                }
+                            }
+                            first => {
+                                if let Some(bound) = self.current_imports.bindings.get(first) {
+                                    let mut out = bound.clone();
+                                    out.extend(segs.into_iter().skip(1));
+                                    Some(out)
+                                } else if self.current_imports.local_items.contains(first) {
+                                    let mut out = vec!["crate".to_owned()];
+                                    out.extend(self.mod_scope.iter().cloned());
+                                    out.extend(segs);
+                                    Some(out)
+                                } else {
+                                    Some(segs)
+                                }
+                            }
+                        };
+                        if let Some(path) = resolved {
+                            return Some((path.join("::"), false));
+                        }
+                    }
+                }
+                func.child_by_field_name("name")
+                    .and_then(|n| n.utf8_text(self.source).ok())
+                    .map(|s| (s.to_owned(), false))
+            }
             "field_expression" => func
                 .child_by_field_name("field")
                 .and_then(|n| n.utf8_text(self.source).ok())
-                .map(str::to_owned),
+                .map(|s| (s.to_owned(), true)),
             _ => None,
         }
     }
 
     /// Resolve a call: create an intra-file edge or push to deferred list.
     /// `line` is the 1-indexed source line of the call expression.
-    fn record_call(&mut self, caller_id: NodeId, callee_name: String, line: u32) {
+    fn record_call(
+        &mut self,
+        caller_id: NodeId,
+        callee_name: String,
+        line: u32,
+        is_field_call: bool,
+    ) {
         if callee_name.is_empty() {
             return;
         }
-        if let Some(callee_id) = self.fn_index.get(&callee_name).cloned() {
-            self.edges.push(Edge::call(caller_id, callee_id, line));
+        if callee_name.contains("::") {
+            if let Some(callee_id) = self.fn_index.get(&callee_name).cloned() {
+                self.edges.push(Edge::call(caller_id, callee_id, line));
+            } else {
+                self.deferred_calls.push((caller_id, callee_name, line));
+            }
+        } else if !is_field_call {
+            let local_qname = Self::qualified(&self.mod_scope, &callee_name);
+            if let Some(callee_id) = self.fn_index.get(&local_qname).cloned() {
+                self.edges.push(Edge::call(caller_id, callee_id, line));
+            } else {
+                self.deferred_calls.push((caller_id, callee_name, line));
+            }
         } else {
             self.deferred_calls.push((caller_id, callee_name, line));
         }
@@ -684,7 +831,13 @@ impl<'src> FileVisitor<'src> {
         if let Some(body) = node.child_by_field_name("body") {
             let mut new_scope = scope.to_vec();
             new_scope.push(name);
+            let saved_mod_scope = std::mem::replace(&mut self.mod_scope, new_scope.clone());
+            let child_imports =
+                self.collect_scope_imports(body, &new_scope, Some(&self.current_imports));
+            let saved_imports = std::mem::replace(&mut self.current_imports, child_imports);
             self.visit_items(body, &new_scope, Some(id));
+            self.current_imports = saved_imports;
+            self.mod_scope = saved_mod_scope;
         }
     }
 
@@ -802,6 +955,309 @@ impl<'src> FileVisitor<'src> {
                 // `use foo as bar` — record bar (the alias).
                 if let Some(alias) = node.child_by_field_name("alias") {
                     self.collect_import_leaves(alias);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_scope_imports(
+        &self,
+        parent: TsNode<'_>,
+        mod_scope: &[String],
+        parent_imports: Option<&RustScopeImports>,
+    ) -> RustScopeImports {
+        let mut out = RustScopeImports::default();
+        let mut cursor = parent.walk();
+        let children: Vec<TsNode<'_>> = parent.named_children(&mut cursor).collect();
+        for child in &children {
+            if matches!(
+                child.kind(),
+                "mod_item"
+                    | "struct_item"
+                    | "enum_item"
+                    | "union_item"
+                    | "trait_item"
+                    | "type_item"
+            ) {
+                if let Some(name) = self.field_text(*child, "name") {
+                    out.local_items.insert(name);
+                }
+            }
+        }
+        for child in &children {
+            if child.kind() == "use_declaration" {
+                if let Some(arg) = child.child_by_field_name("argument") {
+                    self.collect_use_bindings(arg, &[], mod_scope, parent_imports, &mut out);
+                }
+            }
+        }
+        out
+    }
+
+    fn collect_body_imports(&mut self, body: TsNode<'_>) {
+        let mod_scope = self.mod_scope.clone();
+        let mut stack = vec![body];
+        while let Some(current) = stack.pop() {
+            match current.kind() {
+                "use_declaration" => {
+                    if let Some(arg) = current.child_by_field_name("argument") {
+                        let mut extra = RustScopeImports {
+                            bindings: HashMap::new(),
+                            local_items: self.current_imports.local_items.clone(),
+                        };
+                        self.collect_use_bindings(arg, &[], &mod_scope, None, &mut extra);
+                        self.current_imports.bindings.extend(extra.bindings);
+                    }
+                }
+                "function_item" | "mod_item" | "closure_expression" => {}
+                _ => {
+                    let mut cursor = current.walk();
+                    stack.extend(current.named_children(&mut cursor));
+                }
+            }
+        }
+    }
+
+    fn collect_use_bindings(
+        &self,
+        node: TsNode<'_>,
+        prefix: &[String],
+        mod_scope: &[String],
+        parent_imports: Option<&RustScopeImports>,
+        out: &mut RustScopeImports,
+    ) {
+        match node.kind() {
+            "identifier" | "type_identifier" => {
+                let seg = self.text(node);
+                if !seg.is_empty() && seg != "_" {
+                    let mut raw = prefix.to_vec();
+                    raw.push(seg.to_owned());
+                    if let Some(norm) = self.normalize_rust_path(raw, mod_scope, &out.local_items) {
+                        out.bindings.insert(seg.to_owned(), norm);
+                    }
+                }
+            }
+            "self" => {
+                if let Some(last) = prefix.last().cloned() {
+                    if let Some(norm) =
+                        self.normalize_rust_path(prefix.to_vec(), mod_scope, &out.local_items)
+                    {
+                        out.bindings.insert(last, norm);
+                    }
+                }
+            }
+            "scoped_identifier" => {
+                if let Some(segs) = self.extract_scoped_path(node) {
+                    let mut raw = prefix.to_vec();
+                    raw.extend(segs);
+                    if let Some(local) = raw.last().cloned() {
+                        if let Some(norm) =
+                            self.normalize_rust_path(raw, mod_scope, &out.local_items)
+                        {
+                            out.bindings.insert(local, norm);
+                        }
+                    }
+                }
+            }
+            "scoped_use_list" => {
+                let mut next_prefix = prefix.to_vec();
+                if let Some(path_node) = node.child_by_field_name("path") {
+                    if let Some(segs) = self.extract_scoped_path(path_node) {
+                        next_prefix.extend(segs);
+                    } else {
+                        return;
+                    }
+                }
+                if let Some(list) = node.child_by_field_name("list") {
+                    self.collect_use_bindings(list, &next_prefix, mod_scope, parent_imports, out);
+                }
+            }
+            "use_list" => {
+                let mut cursor = node.walk();
+                for child in node.named_children(&mut cursor) {
+                    self.collect_use_bindings(child, prefix, mod_scope, parent_imports, out);
+                }
+            }
+            "use_as_clause" => {
+                let Some(alias) = node
+                    .child_by_field_name("alias")
+                    .map(|n| self.text(n))
+                    .filter(|a| !a.is_empty() && *a != "_")
+                else {
+                    return;
+                };
+                let Some(path_node) = node.child_by_field_name("path") else {
+                    return;
+                };
+                let raw = if path_node.kind() == "self" {
+                    prefix.to_vec()
+                } else if let Some(segs) = self.extract_scoped_path(path_node) {
+                    let mut r = prefix.to_vec();
+                    r.extend(segs);
+                    r
+                } else {
+                    return;
+                };
+                if let Some(norm) = self.normalize_rust_path(raw, mod_scope, &out.local_items) {
+                    out.bindings.insert(alias.to_owned(), norm);
+                }
+            }
+            "use_wildcard" => {
+                // `use super::*;` inside an inline module (e.g. `mod tests`)
+                // inherits the parent module's bindings and items.
+                let is_super_glob = prefix.is_empty()
+                    && node
+                        .named_child(0)
+                        .is_some_and(|c| c.kind() == "super" || self.text(c) == "super");
+                if is_super_glob {
+                    if let Some(parent) = parent_imports {
+                        for (k, v) in &parent.bindings {
+                            out.bindings.entry(k.clone()).or_insert_with(|| v.clone());
+                        }
+                        let parent_scope = &mod_scope[..mod_scope.len().saturating_sub(1)];
+                        for item in &parent.local_items {
+                            if !out.local_items.contains(item) {
+                                let mut path = vec!["crate".to_owned()];
+                                path.extend(parent_scope.iter().cloned());
+                                path.push(item.clone());
+                                out.bindings.entry(item.clone()).or_insert(path);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn extract_scoped_path(&self, node: TsNode<'_>) -> Option<Vec<String>> {
+        match node.kind() {
+            "identifier" | "type_identifier" | "crate" | "self" | "super" => {
+                let t = self.text(node);
+                (!t.is_empty()).then(|| vec![t.to_owned()])
+            }
+            "scoped_identifier" => {
+                let name = self.text(node.child_by_field_name("name")?);
+                if name.is_empty() {
+                    return None;
+                }
+                let mut segs = match node.child_by_field_name("path") {
+                    Some(path) => self.extract_scoped_path(path)?,
+                    None => Vec::new(),
+                };
+                segs.push(name.to_owned());
+                Some(segs)
+            }
+            _ => None,
+        }
+    }
+
+    fn normalize_rust_path(
+        &self,
+        raw: Vec<String>,
+        mod_scope: &[String],
+        local_items: &HashSet<String>,
+    ) -> Option<Vec<String>> {
+        let first = raw.first()?.as_str();
+        match first {
+            "crate" => Some(raw),
+            "self" => {
+                let mut out = vec!["crate".to_owned()];
+                out.extend(mod_scope.iter().cloned());
+                out.extend(raw.into_iter().skip(1));
+                Some(out)
+            }
+            "super" => {
+                let ups = raw.iter().take_while(|s| s.as_str() == "super").count();
+                if ups > mod_scope.len() {
+                    return None;
+                }
+                let mut out = vec!["crate".to_owned()];
+                out.extend(mod_scope[..mod_scope.len() - ups].iter().cloned());
+                out.extend(raw.into_iter().skip(ups));
+                Some(out)
+            }
+            seg if local_items.contains(seg) => {
+                let mut out = vec!["crate".to_owned()];
+                out.extend(mod_scope.iter().cloned());
+                out.extend(raw);
+                Some(out)
+            }
+            _ => Some(raw),
+        }
+    }
+
+    /// Every local value identifier declared in a function (parameters, `let`,
+    /// `for`, `if let`/`while let`, closures, nested functions/consts), at any
+    /// depth. Function-wide on purpose: a block-scoped shadow suppresses bare
+    /// import qualification elsewhere in the function so calls stay inferred
+    /// rather than linked to the wrong module.
+    fn declared_names(&self, fn_node: TsNode<'_>) -> HashSet<String> {
+        let mut names = HashSet::new();
+        let root_id = fn_node.id();
+        let mut stack = vec![fn_node];
+        while let Some(current) = stack.pop() {
+            match current.kind() {
+                "parameter" | "let_declaration" | "for_expression" | "let_condition" => {
+                    if let Some(pat) = current.child_by_field_name("pattern") {
+                        self.collect_pattern_identifiers(pat, &mut names);
+                    }
+                }
+                "closure_parameters" => {
+                    let mut c = current.walk();
+                    for child in current.named_children(&mut c) {
+                        self.collect_pattern_identifiers(child, &mut names);
+                    }
+                }
+                "function_item" | "const_item" | "static_item" if current.id() != root_id => {
+                    if let Some(name) = current.child_by_field_name("name") {
+                        names.insert(self.text(name).to_owned());
+                    }
+                }
+                _ => {}
+            }
+            let mut cursor = current.walk();
+            stack.extend(current.named_children(&mut cursor));
+        }
+        names
+    }
+
+    fn collect_pattern_identifiers(&self, node: TsNode<'_>, out: &mut HashSet<String>) {
+        match node.kind() {
+            "identifier" | "shorthand_field_identifier" => {
+                let name = self.text(node);
+                if !name.is_empty() && name != "_" {
+                    out.insert(name.to_owned());
+                }
+            }
+            "field_pattern" => {
+                if let Some(pat) = node.child_by_field_name("pattern") {
+                    self.collect_pattern_identifiers(pat, out);
+                } else if let Some(name) = node.child_by_field_name("name") {
+                    self.collect_pattern_identifiers(name, out);
+                }
+            }
+            "mut_pattern"
+            | "ref_pattern"
+            | "reference_pattern"
+            | "tuple_pattern"
+            | "slice_pattern"
+            | "captured_pattern"
+            | "or_pattern"
+            | "struct_pattern"
+            | "tuple_struct_pattern" => {
+                let mut c = node.walk();
+                for child in node.named_children(&mut c) {
+                    // Skip the type path of struct/tuple-struct patterns.
+                    if matches!(node.kind(), "struct_pattern" | "tuple_struct_pattern")
+                        && node
+                            .child_by_field_name("type")
+                            .is_some_and(|t| t.id() == child.id())
+                    {
+                        continue;
+                    }
+                    self.collect_pattern_identifiers(child, out);
                 }
             }
             _ => {}
@@ -992,6 +1448,13 @@ pub mod inner {
         let (nodes, _) = parse(src);
         let foo = nodes.iter().find(|n| n.name == "foo").unwrap();
         assert_eq!(foo.qualified_name, "crate::inner::foo");
+
+        let lib_nodes = RustParser::new()
+            .parse(Path::new("src/lib.rs"), src)
+            .unwrap()
+            .nodes;
+        let lib_foo = lib_nodes.iter().find(|n| n.name == "foo").unwrap();
+        assert_eq!(lib_foo.qualified_name, "crate::inner::foo");
     }
 
     #[test]
@@ -1024,5 +1487,167 @@ pub fn caller() { external_fn(); }
         let result = RustParser::new().parse(Path::new("test.rs"), src).unwrap();
         assert_eq!(result.deferred_calls.len(), 1);
         assert_eq!(result.deferred_calls[0].1, "external_fn");
+    }
+
+    fn call_targets_at(path: &str, src: &str) -> Vec<String> {
+        let r = RustParser::new().parse(Path::new(path), src).unwrap();
+        r.deferred_calls
+            .into_iter()
+            .map(|(_, name, _)| name)
+            .collect()
+    }
+
+    #[test]
+    fn file_module_scope_never_changes_node_identity() {
+        let src = "pub fn validate() {}\nmod inner { pub fn check() {} }\n";
+        let names = |path: &str| {
+            let r = RustParser::new().parse(Path::new(path), src).unwrap();
+            let mut out: Vec<(String, String)> = r
+                .nodes
+                .into_iter()
+                .map(|n| (n.name, n.qualified_name))
+                .collect();
+            out.sort();
+            out
+        };
+        assert_eq!(
+            names("src/auth/tokens.rs"),
+            [
+                ("check".to_owned(), "crate::inner::check".to_owned()),
+                ("inner".to_owned(), "crate::inner".to_owned()),
+                ("tokens".to_owned(), "tokens".to_owned()),
+                ("validate".to_owned(), "crate::validate".to_owned()),
+            ]
+        );
+        let mod_rs = names("src/auth/mod.rs");
+        assert!(mod_rs.contains(&("mod".to_owned(), "mod".to_owned())));
+        assert!(mod_rs.contains(&("validate".to_owned(), "crate::validate".to_owned())));
+    }
+
+    #[test]
+    fn calls_carry_the_file_module_scope_for_resolution() {
+        let src = "\
+pub fn run() {
+    self::helper();
+    super::sibling::check();
+    inner::deep();
+}
+mod inner { pub fn deep() {} }
+";
+        assert_eq!(
+            call_targets_at("src/auth/tokens.rs", src),
+            ["crate::auth::tokens::helper", "crate::auth::sibling::check"]
+        );
+    }
+
+    #[test]
+    fn use_item_qualifies_direct_call() {
+        let src = "use crate::auth::validate;\npub fn login() { validate(); }\n";
+        assert_eq!(
+            call_targets_at("src/login.rs", src),
+            ["crate::auth::validate"]
+        );
+    }
+
+    #[test]
+    fn use_item_alias_qualifies_direct_call() {
+        let src = "use crate::auth::validate as check;\npub fn login() { check(); }\n";
+        assert_eq!(
+            call_targets_at("src/login.rs", src),
+            ["crate::auth::validate"]
+        );
+    }
+
+    #[test]
+    fn use_module_qualifies_scoped_call() {
+        let src = "use crate::auth;\npub fn login() { auth::validate(); }\n";
+        assert_eq!(
+            call_targets_at("src/login.rs", src),
+            ["crate::auth::validate"]
+        );
+    }
+
+    #[test]
+    fn use_module_alias_and_group_qualify_calls() {
+        let src = "\
+use crate::auth as a;
+use crate::billing::{self, validate as bill_validate};
+pub fn run() {
+    a::validate();
+    billing::validate();
+    bill_validate();
+}
+";
+        assert_eq!(
+            call_targets_at("src/handler.rs", src),
+            [
+                "crate::auth::validate",
+                "crate::billing::validate",
+                "crate::billing::validate",
+            ]
+        );
+    }
+
+    #[test]
+    fn mod_decl_and_path_calls_qualify_calls() {
+        let src = "\
+mod auth;
+pub fn run() {
+    auth::validate();
+    crate::billing::validate();
+}
+";
+        assert_eq!(
+            call_targets_at("src/lib.rs", src),
+            ["crate::auth::validate", "crate::billing::validate"]
+        );
+    }
+
+    #[test]
+    fn super_and_unimported_scoped_calls_keep_module_qualifier() {
+        let src = "\
+pub fn run() {
+    super::auth::validate();
+    auth::validate();
+}
+";
+        assert_eq!(
+            call_targets_at("src/handler.rs", src),
+            ["crate::auth::validate", "auth::validate"]
+        );
+    }
+
+    #[test]
+    fn local_shadowing_and_method_calls_stay_unqualified() {
+        let src = "\
+use crate::auth::validate;
+pub fn a(validate: fn()) { validate(); }
+pub fn b() { let validate = || {}; validate(); }
+pub fn c(svc: Svc) { svc.validate(); }
+pub fn d() { validate(); }
+";
+        assert_eq!(
+            call_targets_at("src/handler.rs", src),
+            ["validate", "validate", "validate", "crate::auth::validate"]
+        );
+    }
+
+    #[test]
+    fn module_qualified_call_does_not_bind_to_same_named_local_function() {
+        let src = "\
+use crate::billing;
+pub fn validate() {}
+pub fn check() {
+    billing::validate();
+    validate();
+}
+";
+        let r = RustParser::new()
+            .parse(Path::new("src/auth.rs"), src)
+            .unwrap();
+        let local_calls = r.edges.iter().filter(|e| e.kind == EdgeKind::Calls).count();
+        assert_eq!(local_calls, 1);
+        let deferred: Vec<_> = r.deferred_calls.into_iter().map(|(_, n, _)| n).collect();
+        assert_eq!(deferred, ["crate::billing::validate"]);
     }
 }

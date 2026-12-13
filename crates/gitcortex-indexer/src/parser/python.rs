@@ -1,6 +1,6 @@
 use std::{
-    collections::HashMap,
-    path::{Path, PathBuf},
+    collections::{HashMap, HashSet},
+    path::{Component, Path, PathBuf},
 };
 
 use gitcortex_core::{
@@ -52,9 +52,10 @@ impl LanguageParser for PythonParser {
             })?;
 
         let mut visitor = FileVisitor::new(path, source);
-        visitor.collect_names(tree.root_node());
-        visitor.visit_module(tree.root_node());
+        visitor.collect_names(tree.root_node(), true);
+        // Imports first: module-qualified calls need the import binding maps.
         visitor.collect_imports(tree.root_node());
+        visitor.visit_module(tree.root_node());
 
         Ok(ParseResult {
             nodes: visitor.nodes,
@@ -84,6 +85,17 @@ struct FileVisitor<'src> {
     class_index: HashMap<String, NodeId>,
     /// function/method name → NodeId (pass 1)
     fn_index: HashMap<String, NodeId>,
+    /// Top-level `def` / `class` names declared in this module (shadow imports).
+    top_level_defs: HashSet<String>,
+    /// `from pkg.mod import sym [as alias]` → `alias -> pkg.mod.sym`.
+    from_imports: HashMap<String, String>,
+    /// `import pkg.mod as alias`, `import mod`, `from pkg import mod [as alias]`
+    /// → `local -> dotted module path`.
+    module_aliases: HashMap<String, String>,
+    /// Full dotted module paths imported via `import pkg.mod` (no alias).
+    imported_modules: HashSet<String>,
+    /// Names bound in the function currently being visited; they shadow imports.
+    local_names: HashSet<String>,
     deferred_calls: Vec<(NodeId, String, u32)>,
     deferred_uses: Vec<(NodeId, String)>,
     deferred_implements: Vec<(NodeId, String)>,
@@ -127,6 +139,11 @@ impl<'src> FileVisitor<'src> {
             edges: Vec::new(),
             class_index: HashMap::new(),
             fn_index: HashMap::new(),
+            top_level_defs: HashSet::new(),
+            from_imports: HashMap::new(),
+            module_aliases: HashMap::new(),
+            imported_modules: HashSet::new(),
+            local_names: HashSet::new(),
             deferred_calls: Vec::new(),
             deferred_uses: Vec::new(),
             deferred_implements: Vec::new(),
@@ -193,7 +210,7 @@ impl<'src> FileVisitor<'src> {
 
     // ── Pass 1: pre-allocate NodeIds ──────────────────────────────────────────
 
-    fn collect_names(&mut self, node: TsNode<'_>) {
+    fn collect_names(&mut self, node: TsNode<'_>, top_level: bool) {
         let mut cursor = node.walk();
         let children: Vec<TsNode<'_>> = node.named_children(&mut cursor).collect();
         for child in children {
@@ -201,16 +218,22 @@ impl<'src> FileVisitor<'src> {
                 "class_definition" => {
                     if let Some(name_node) = child.child_by_field_name("name") {
                         let name = self.text(name_node).to_owned();
+                        if top_level {
+                            self.top_level_defs.insert(name.clone());
+                        }
                         self.class_index.entry(name).or_default();
                     }
                     // Recurse into class body to index nested classes and methods.
                     if let Some(body) = child.child_by_field_name("body") {
-                        self.collect_names(body);
+                        self.collect_names(body, false);
                     }
                 }
                 "function_definition" => {
                     if let Some(name_node) = child.child_by_field_name("name") {
                         let name = self.text(name_node).to_owned();
+                        if top_level {
+                            self.top_level_defs.insert(name.clone());
+                        }
                         self.fn_index.entry(name).or_default();
                     }
                 }
@@ -221,17 +244,23 @@ impl<'src> FileVisitor<'src> {
                             "function_definition" => {
                                 if let Some(name_node) = def.child_by_field_name("name") {
                                     let name = self.text(name_node).to_owned();
+                                    if top_level {
+                                        self.top_level_defs.insert(name.clone());
+                                    }
                                     self.fn_index.entry(name).or_default();
                                 }
                             }
                             "class_definition" => {
                                 if let Some(name_node) = def.child_by_field_name("name") {
                                     let name = self.text(name_node).to_owned();
+                                    if top_level {
+                                        self.top_level_defs.insert(name.clone());
+                                    }
                                     self.class_index.entry(name).or_default();
                                 }
                                 // Recurse into decorated nested class body.
                                 if let Some(body) = def.child_by_field_name("body") {
-                                    self.collect_names(body);
+                                    self.collect_names(body, false);
                                 }
                             }
                             _ => {}
@@ -359,7 +388,17 @@ impl<'src> FileVisitor<'src> {
         }
 
         if let Some(body) = node.child_by_field_name("body") {
+            let locals = self.declared_names(node);
+            let saved_locals = std::mem::replace(&mut self.local_names, locals);
+            let saved_from = self.from_imports.clone();
+            let saved_aliases = self.module_aliases.clone();
+            let saved_modules = self.imported_modules.clone();
+            self.collect_body_imports(body);
             self.collect_calls(body, &id);
+            self.local_names = saved_locals;
+            self.from_imports = saved_from;
+            self.module_aliases = saved_aliases;
+            self.imported_modules = saved_modules;
         }
     }
 
@@ -538,53 +577,161 @@ impl<'src> FileVisitor<'src> {
         let mut cursor = node.walk();
         let children: Vec<TsNode<'_>> = node.named_children(&mut cursor).collect();
         for child in children {
-            match child.kind() {
-                "import_statement" => {
-                    // `import foo`, `import foo.bar`, `import foo as f`
-                    let mut c = child.walk();
-                    for name_node in child.named_children(&mut c) {
-                        let leaf = match name_node.kind() {
-                            "dotted_name" => {
-                                let text = self.text(name_node);
-                                text.split('.').next_back().map(|s| s.to_owned())
-                            }
-                            "aliased_import" => name_node
-                                .child_by_field_name("name")
-                                .map(|n| self.text(n))
-                                .map(|t| t.split('.').next_back().unwrap_or(t).to_owned()),
-                            _ => None,
-                        };
-                        if let Some(name) = leaf {
-                            self.deferred_imports.push((self.module_id.clone(), name));
-                        }
-                    }
+            self.record_import_node(child, true);
+        }
+    }
+
+    fn collect_body_imports(&mut self, body: TsNode<'_>) {
+        let mut stack = vec![body];
+        while let Some(current) = stack.pop() {
+            match current.kind() {
+                "import_statement" | "import_from_statement" => {
+                    self.record_import_node(current, false);
                 }
-                "import_from_statement" => {
-                    // `from foo import bar, baz`
-                    // Named children: first is the source module (dotted_name or
-                    // relative_import), the rest are the imported names.
-                    let mut c = child.walk();
-                    let all_children: Vec<TsNode<'_>> = child.named_children(&mut c).collect();
-                    for name_node in all_children.iter().skip(1) {
-                        let leaf = match name_node.kind() {
-                            "dotted_name" => {
-                                let text = self.text(*name_node);
-                                Some(text.split('.').next_back().unwrap_or(text).to_owned())
-                            }
-                            "aliased_import" => name_node
-                                .child_by_field_name("name")
-                                .map(|n| self.text(n))
-                                .map(|t| t.split('.').next_back().unwrap_or(t).to_owned()),
-                            "wildcard_import" => None,
-                            _ => None,
-                        };
-                        if let Some(name) = leaf {
-                            self.deferred_imports.push((self.module_id.clone(), name));
-                        }
-                    }
+                "function_definition" | "class_definition" => {}
+                _ => {
+                    let mut cursor = current.walk();
+                    stack.extend(current.named_children(&mut cursor));
                 }
-                _ => {}
             }
+        }
+    }
+
+    fn record_import_node(&mut self, node: TsNode<'_>, emit_deferred: bool) {
+        match node.kind() {
+            "import_statement" => {
+                // `import foo`, `import foo.bar`, `import foo.bar as f`
+                let mut c = node.walk();
+                for name_node in node.named_children(&mut c) {
+                    match name_node.kind() {
+                        "dotted_name" => {
+                            let full = self.text(name_node).trim();
+                            if full.is_empty() {
+                                continue;
+                            }
+                            self.imported_modules.insert(full.to_owned());
+                            if !full.contains('.') {
+                                self.module_aliases.insert(full.to_owned(), full.to_owned());
+                            }
+                            if emit_deferred {
+                                if let Some(leaf) = full.split('.').next_back() {
+                                    self.deferred_imports
+                                        .push((self.module_id.clone(), leaf.to_owned()));
+                                }
+                            }
+                        }
+                        "aliased_import" => {
+                            let orig = name_node
+                                .child_by_field_name("name")
+                                .map(|n| self.text(n).trim())
+                                .filter(|s| !s.is_empty());
+                            let alias = name_node
+                                .child_by_field_name("alias")
+                                .map(|n| self.text(n).trim())
+                                .filter(|s| !s.is_empty());
+                            if let Some(orig) = orig {
+                                if let Some(alias) = alias {
+                                    self.module_aliases
+                                        .insert(alias.to_owned(), orig.to_owned());
+                                }
+                                if emit_deferred {
+                                    let leaf = orig.split('.').next_back().unwrap_or(orig);
+                                    self.deferred_imports
+                                        .push((self.module_id.clone(), leaf.to_owned()));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "import_from_statement" => {
+                // `from foo.bar import baz, qux as q`
+                // Named children: first is the source module (dotted_name or
+                // relative_import), the rest are the imported names.
+                let mut c = node.walk();
+                let all_children: Vec<TsNode<'_>> = node.named_children(&mut c).collect();
+                let resolved_module = all_children
+                    .first()
+                    .and_then(|src| self.resolve_from_module(*src));
+                for name_node in all_children.iter().skip(1) {
+                    let parsed = match name_node.kind() {
+                        "dotted_name" => {
+                            let orig = self.text(*name_node).trim();
+                            (!orig.is_empty()).then_some((orig, orig))
+                        }
+                        "aliased_import" => {
+                            let orig = name_node
+                                .child_by_field_name("name")
+                                .map(|n| self.text(n).trim())
+                                .filter(|s| !s.is_empty());
+                            let alias = name_node
+                                .child_by_field_name("alias")
+                                .map(|n| self.text(n).trim())
+                                .filter(|s| !s.is_empty());
+                            orig.map(|o| (o, alias.unwrap_or(o)))
+                        }
+                        "wildcard_import" => None,
+                        _ => None,
+                    };
+                    if let Some((orig, local)) = parsed {
+                        if emit_deferred {
+                            let leaf = orig.split('.').next_back().unwrap_or(orig);
+                            self.deferred_imports
+                                .push((self.module_id.clone(), leaf.to_owned()));
+                        }
+                        if let Some(ref mod_prefix) = resolved_module {
+                            let target = if mod_prefix.is_empty() {
+                                orig.to_owned()
+                            } else {
+                                format!("{mod_prefix}.{orig}")
+                            };
+                            if !mod_prefix.is_empty() {
+                                self.from_imports.insert(local.to_owned(), target.clone());
+                            }
+                            self.module_aliases.insert(local.to_owned(), target);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn resolve_from_module(&self, source: TsNode<'_>) -> Option<String> {
+        match source.kind() {
+            "dotted_name" => {
+                let text = self.text(source).trim();
+                (!text.is_empty()).then(|| text.to_owned())
+            }
+            "relative_import" => {
+                let raw = self.text(source).trim();
+                let dots = raw.bytes().take_while(|&b| b == b'.').count();
+                if dots == 0 {
+                    return None;
+                }
+                let rest = &raw[dots..];
+                let parent_dirs: Vec<String> = self
+                    .file
+                    .parent()
+                    .map(|p| {
+                        p.components()
+                            .filter_map(|c| match c {
+                                Component::Normal(seg) => seg.to_str().map(str::to_owned),
+                                _ => None,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let climb = dots - 1;
+                if climb > parent_dirs.len() {
+                    return None;
+                }
+                let mut segments = parent_dirs[..parent_dirs.len() - climb].to_vec();
+                segments.extend(rest.split('.').filter(|s| !s.is_empty()).map(str::to_owned));
+                Some(segments.join("."))
+            }
+            _ => None,
         }
     }
 
@@ -615,11 +762,137 @@ impl<'src> FileVisitor<'src> {
     fn callee_name(&self, call_node: TsNode<'_>) -> Option<String> {
         let func = call_node.child_by_field_name("function")?;
         match func.kind() {
-            "identifier" => Some(self.text(func).to_owned()),
-            "attribute" => func
-                .child_by_field_name("attribute")
-                .map(|n| self.text(n).to_owned()),
+            "identifier" => {
+                let name = self.text(func);
+                if !self.local_names.contains(name) && !self.top_level_defs.contains(name) {
+                    if let Some(qualified) = self.from_imports.get(name) {
+                        return Some(qualified.clone());
+                    }
+                }
+                Some(name.to_owned())
+            }
+            "attribute" => {
+                let attr = self.text(func.child_by_field_name("attribute")?);
+                if let Some(obj) = func.child_by_field_name("object") {
+                    if let Some(chain) = self.attr_chain(obj) {
+                        if let Some(root) = chain.first().copied() {
+                            if !self.local_names.contains(root) {
+                                if let Some(prefix) = self.module_aliases.get(root) {
+                                    let mut full = prefix.clone();
+                                    for seg in &chain[1..] {
+                                        full.push('.');
+                                        full.push_str(seg);
+                                    }
+                                    return Some(format!("{full}.{attr}"));
+                                }
+                                let mut prefix = String::new();
+                                for (i, seg) in chain.iter().enumerate() {
+                                    if i > 0 {
+                                        prefix.push('.');
+                                    }
+                                    prefix.push_str(seg);
+                                    if self.imported_modules.contains(&prefix) {
+                                        let full = chain.join(".");
+                                        return Some(format!("{full}.{attr}"));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Some(attr.to_owned())
+            }
             _ => None,
+        }
+    }
+
+    /// Extract a pure dotted-identifier chain (`a.b.c` → `["a", "b", "c"]`),
+    /// returning `None` for call/subscript/expression receivers.
+    fn attr_chain(&self, node: TsNode<'_>) -> Option<Vec<&'src str>> {
+        match node.kind() {
+            "identifier" => Some(vec![self.text(node)]),
+            "attribute" => {
+                let mut parts = self.attr_chain(node.child_by_field_name("object")?)?;
+                parts.push(self.text(node.child_by_field_name("attribute")?));
+                Some(parts)
+            }
+            _ => None,
+        }
+    }
+
+    /// Every local name bound by a Python function (parameters, assignments,
+    /// `for` targets, `with`/`except` aliases, walrus bindings, nested defs),
+    /// at any depth. Function-wide on purpose: a block-scoped shadow also
+    /// suppresses qualification elsewhere in the function, leaving that call
+    /// inferred rather than linked to the wrong module.
+    fn declared_names(&self, fn_node: TsNode<'_>) -> HashSet<String> {
+        let mut names = HashSet::new();
+        if let Some(params) = fn_node.child_by_field_name("parameters") {
+            self.collect_pattern_identifiers(params, &mut names);
+        }
+        let Some(body) = fn_node.child_by_field_name("body") else {
+            return names;
+        };
+        let mut stack = vec![body];
+        while let Some(current) = stack.pop() {
+            match current.kind() {
+                "assignment" | "for_statement" | "for_in_clause" => {
+                    if let Some(left) = current.child_by_field_name("left") {
+                        self.collect_pattern_identifiers(left, &mut names);
+                    }
+                }
+                "named_expression" => {
+                    if let Some(name) = current.child_by_field_name("name") {
+                        self.collect_pattern_identifiers(name, &mut names);
+                    }
+                }
+                "as_pattern" => {
+                    if let Some(alias) = current.child_by_field_name("alias") {
+                        self.collect_pattern_identifiers(alias, &mut names);
+                    }
+                }
+                "function_definition" | "class_definition" => {
+                    if let Some(name) = current.child_by_field_name("name") {
+                        names.insert(self.text(name).to_owned());
+                    }
+                }
+                _ => {}
+            }
+            let mut cursor = current.walk();
+            stack.extend(current.named_children(&mut cursor));
+        }
+        names
+    }
+
+    fn collect_pattern_identifiers(&self, node: TsNode<'_>, out: &mut HashSet<String>) {
+        match node.kind() {
+            "identifier" => {
+                out.insert(self.text(node).to_owned());
+            }
+            "default_parameter" | "typed_default_parameter" => {
+                if let Some(name) = node.child_by_field_name("name") {
+                    self.collect_pattern_identifiers(name, out);
+                }
+            }
+            "typed_parameter" => {
+                if let Some(first) = node.named_child(0) {
+                    self.collect_pattern_identifiers(first, out);
+                }
+            }
+            "parameters"
+            | "pattern_list"
+            | "tuple_pattern"
+            | "list_pattern"
+            | "list_splat_pattern"
+            | "dictionary_splat_pattern"
+            | "as_pattern_target" => {
+                let mut c = node.walk();
+                for child in node.named_children(&mut c) {
+                    self.collect_pattern_identifiers(child, out);
+                }
+            }
+            // Do not descend into `attribute` (`self.auth = ...`) or `subscript` (`d[k] = ...`).
+            _ => {}
         }
     }
 
@@ -657,11 +930,9 @@ impl<'src> FileVisitor<'src> {
             // parse identically to function calls. Record class-like callees as
             // deferred `Uses` so class instantiations resolve to `Struct`/
             // `Interface` targets identically on full and incremental indexes.
-            if !is_self_or_cls_attr
-                && !is_builtin_type(&callee_name)
-                && looks_like_class_name(&callee_name)
-            {
-                self.deferred_uses.push((caller_id, callee_name));
+            let leaf = callee_name.rsplit('.').next().unwrap_or(&callee_name);
+            if !is_self_or_cls_attr && !is_builtin_type(leaf) && looks_like_class_name(leaf) {
+                self.deferred_uses.push((caller_id, leaf.to_owned()));
             }
         }
     }
@@ -1380,5 +1651,108 @@ def make_session():
                 .any(|(src_id, target)| src_id == &run_id && target == "Build"),
             "self.Build() method call must not emit deferred_uses: {uses:?}"
         );
+    }
+
+    fn call_targets_at(path: &str, src: &str) -> Vec<String> {
+        let r = PythonParser::new().parse(Path::new(path), src).unwrap();
+        r.deferred_calls
+            .into_iter()
+            .map(|(_, name, _)| name)
+            .collect()
+    }
+
+    #[test]
+    fn from_import_qualifies_direct_call() {
+        let src = "from app.auth import validate\n\ndef login():\n    return validate()\n";
+        assert_eq!(call_targets_at("app/login.py", src), ["app.auth.validate"]);
+    }
+
+    #[test]
+    fn from_import_alias_qualifies_direct_call() {
+        let src = "from app.auth import validate as check\n\ndef login():\n    return check()\n";
+        assert_eq!(call_targets_at("app/login.py", src), ["app.auth.validate"]);
+    }
+
+    #[test]
+    fn aliased_module_import_qualifies_attribute_call() {
+        let src = "import app.auth as a\n\ndef login():\n    return a.validate()\n";
+        assert_eq!(call_targets_at("app/login.py", src), ["app.auth.validate"]);
+    }
+
+    #[test]
+    fn from_package_import_module_qualifies_attribute_call() {
+        let src = "from app import auth\n\ndef login():\n    return auth.validate()\n";
+        assert_eq!(call_targets_at("app/login.py", src), ["app.auth.validate"]);
+    }
+
+    #[test]
+    fn dotted_module_import_qualifies_chained_attribute_call() {
+        let src = "import app.auth\n\ndef login():\n    return app.auth.validate()\n";
+        assert_eq!(call_targets_at("app/login.py", src), ["app.auth.validate"]);
+    }
+
+    #[test]
+    fn relative_imports_qualify_calls() {
+        let src = "from .auth import validate\nfrom . import billing\n\ndef run():\n    validate()\n    billing.validate()\n";
+        assert_eq!(
+            call_targets_at("app/handler.py", src),
+            ["app.auth.validate", "app.billing.validate"]
+        );
+    }
+
+    #[test]
+    fn value_receiver_and_shadowed_locals_stay_unqualified() {
+        let src = "\
+from app import auth
+from app.auth import validate
+
+def a(svc):
+    return svc.validate()
+
+def b(auth):
+    return auth.validate()
+
+def c():
+    auth = make_svc()
+    return auth.validate()
+
+def d(validate):
+    return validate()
+
+def e():
+    return auth.validate()
+";
+        assert_eq!(
+            call_targets_at("app/handler.py", src),
+            [
+                "validate",
+                "validate",
+                "make_svc",
+                "validate",
+                "validate",
+                "app.auth.validate",
+            ]
+        );
+    }
+
+    #[test]
+    fn module_call_does_not_bind_to_same_named_local_function() {
+        let src = "\
+from app import billing
+
+def validate():
+    return True
+
+def check():
+    billing.validate()
+    validate()
+";
+        let r = PythonParser::new()
+            .parse(Path::new("app/auth.py"), src)
+            .unwrap();
+        let local_calls = r.edges.iter().filter(|e| e.kind == EdgeKind::Calls).count();
+        assert_eq!(local_calls, 1);
+        let deferred: Vec<_> = r.deferred_calls.into_iter().map(|(_, n, _)| n).collect();
+        assert_eq!(deferred, ["app.billing.validate"]);
     }
 }
