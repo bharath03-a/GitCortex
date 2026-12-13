@@ -13,5 +13,6 @@ pub mod serve_start;
 pub mod status;
 pub mod storage;
 pub mod update;
+pub mod viz;
 
 pub mod index;
