@@ -8,6 +8,7 @@ pub mod guidance;
 pub(crate) mod helpers;
 pub mod ignore_rules;
 pub mod impact;
+pub(crate) mod maintenance;
 
 pub(crate) mod params;
 pub mod planner;
