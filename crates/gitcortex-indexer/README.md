@@ -179,7 +179,7 @@ by the current user (or `root` for non-writable/sticky system ancestors) with no
 unsafe group/world write permissions. Entries are framed with an unkeyed
 whole-entry BLAKE3 checksum that detects corruption or truncation, not forgery
 by any process with write access to the cache directory. Corrupt, truncated,
-oversized, or unparseable entries are discarded from disk and re-parsed, never
+oversized, or unparsable entries are discarded from disk and re-parsed, never
 trusted. Writes use unique temporary files with atomic rename, and oldest
 entries are evicted whenever the directory exceeds the configured byte cap.
 

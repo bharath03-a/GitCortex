@@ -1506,7 +1506,7 @@ mod tests {
         assert!(cache.get(path, SRC).is_none());
         assert!(
             !file.exists(),
-            "entry with unparseable payload must be discarded"
+            "entry with unparsable payload must be discarded"
         );
         assert_eq!(cache.stats().corrupt_discarded, 1);
     }
