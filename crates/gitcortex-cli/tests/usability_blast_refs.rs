@@ -168,3 +168,38 @@ fn unindexed_file_changes_are_reported_instead_of_no_changes() {
         assert!(!same.contains("indexed symbols"), "{same}");
     }
 }
+
+#[test]
+fn repository_controlled_names_are_inert_in_reports() {
+    let f = Fixture::new();
+    f.init();
+    f.git(&["switch", "-c", "feat"]);
+    let hostile = "n\n\n# pwn `` [l](x) <img src=x> @someone \u{1b}[31m|";
+    commit(&f, &format!("{hostile}.sql"), "select 1;\n");
+    f.init();
+    let report = |format: &str| {
+        let args = ["blast-radius", "--base", "main", "--head", "feat"];
+        let o = f.run(&[&args[..], &["--format", format]].concat());
+        assert!(o.status.success(), "{}", message(&o));
+        String::from_utf8(o.stdout).unwrap()
+    };
+    let shown = "n\\n\\n# pwn `` [l](x) <img src=x> @someone \\u{1b}[31m|.sql";
+    let comment = report("github-comment");
+    assert!(comment.contains(&format!("```{shown}```")), "{comment}");
+    let text = report("text");
+    assert!(text.contains(shown) && !text.contains('\u{1b}'), "{text}");
+
+    // The same names in the changed-symbol and caller tables.
+    commit(
+        &f,
+        &format!("{hostile}.rs"),
+        "pub fn added() {}\npub fn c() { added(); }\n",
+    );
+    f.init();
+    let comment = report("github-comment");
+    let cell = format!("```{}.rs:1```", shown.replace("|.sql", "\\u{7c}"));
+    assert!(comment.contains(&cell), "{comment}");
+    let text = report("text");
+    assert!(text.contains("\\u{1b}[31m|.rs:1"), "{text}");
+    assert!(!text.contains('\u{1b}'), "{text}");
+}
