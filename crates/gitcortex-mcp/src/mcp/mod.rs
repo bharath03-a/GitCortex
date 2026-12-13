@@ -25,8 +25,6 @@ pub mod wiki;
 pub mod tree_jobs;
 
 #[cfg(test)]
-mod cross_branch_tests;
-#[cfg(test)]
 pub(crate) mod test_support;
 #[cfg(test)]
 mod tree_gate_tests;

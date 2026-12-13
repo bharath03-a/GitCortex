@@ -6,25 +6,25 @@ use std::path::Path;
 use gitcortex_core::graph::Node;
 use gitcortex_store::kuzu::KuzuGraphStore;
 
-use super::cross_branch::{cross_branch_impact, CrossBranch, Evidence, Freshness, Label, Side};
-use super::test_support::{git, lock_stores, TempRepo};
-use super::tree_jobs::apply_tree_index;
+use super::{cross_branch_impact, Caps, Change, CrossBranch, Evidence, Label, Reason, Request};
+use crate::mcp::test_support::{git, lock_stores, TempRepo};
+use crate::mcp::tree_jobs::apply_tree_index;
 
-type Files<'a> = &'a [(&'a str, &'a str)];
+pub(super) type Files<'a> = &'a [(&'a str, &'a str)];
 
-struct Scenario<'a> {
-    base: Files<'a>,
-    a: Files<'a>,
-    b: Files<'a>,
-    language: &'a str,
-    declaration_file: &'a str,
-    caller_file: &'a str,
-    caller: &'a str,
-    control_caller: &'a str,
-    control_file: &'a str,
+pub(super) struct Scenario<'a> {
+    pub(super) base: Files<'a>,
+    pub(super) a: Files<'a>,
+    pub(super) b: Files<'a>,
+    pub(super) language: &'a str,
+    pub(super) declaration_file: &'a str,
+    pub(super) caller_file: &'a str,
+    pub(super) caller: &'a str,
+    pub(super) control_caller: &'a str,
+    pub(super) control_file: &'a str,
 }
 
-const GO: Scenario = Scenario {
+pub(super) const GO: Scenario = Scenario {
     base: &[
         ("go.mod", "module example.test/review\n\ngo 1.22\n"),
         (
@@ -198,13 +198,13 @@ const PYTHON_ATTR: Scenario = Scenario {
     control_file: "app/billing.py",
 };
 
-struct Revs {
-    base: String,
-    head_a: String,
-    head_b: String,
+pub(super) struct Revs {
+    pub(super) base: String,
+    pub(super) head_a: String,
+    pub(super) head_b: String,
 }
 
-fn commit_files(root: &Path, files: Files, msg: &str) -> String {
+pub(super) fn commit_files(root: &Path, files: Files, msg: &str) -> String {
     for (rel, contents) in files {
         let path = root.join(rel);
         if let Some(parent) = path.parent() {
@@ -217,7 +217,7 @@ fn commit_files(root: &Path, files: Files, msg: &str) -> String {
     git(root, &["rev-parse", "HEAD"])
 }
 
-fn branches(repo: &TempRepo, s: &Scenario) -> Revs {
+pub(super) fn branches(repo: &TempRepo, s: &Scenario) -> Revs {
     let root = repo.path();
     let base = commit_files(root, s.base, "base");
     git(root, &["switch", "-c", "agent-a"]);
@@ -232,7 +232,7 @@ fn branches(repo: &TempRepo, s: &Scenario) -> Revs {
     }
 }
 
-fn index(repo: &TempRepo, store: &mut KuzuGraphStore, shas: &[&String]) {
+pub(super) fn index(repo: &TempRepo, store: &mut KuzuGraphStore, shas: &[&String]) {
     for sha in shas {
         apply_tree_index(repo.path(), store, sha, sha).expect("index snapshot");
     }
@@ -242,29 +242,31 @@ fn names(nodes: impl IntoIterator<Item = Node>) -> Vec<String> {
     nodes.into_iter().map(|n| n.name).collect()
 }
 
-fn ready(outcome: CrossBranch) -> Evidence {
+pub(super) fn request(revs: &Revs) -> Request<'_> {
+    Request {
+        base: &revs.base,
+        head_a: &revs.head_a,
+        head_b: &revs.head_b,
+        worktrees: None,
+        caps: Caps::default(),
+    }
+}
+
+pub(super) fn ready(outcome: CrossBranch) -> Evidence {
     match outcome {
         CrossBranch::Ready(evidence) => *evidence,
         CrossBranch::NotReady { missing } => panic!("not ready: {missing:?}"),
     }
 }
 
-fn scenario_evidence(s: &Scenario) -> (Evidence, Revs) {
+pub(super) fn scenario_evidence(s: &Scenario) -> (Evidence, Revs) {
     let _stores = lock_stores();
     let repo = TempRepo::init();
     let revs = branches(&repo, s);
     let mut store = KuzuGraphStore::open(repo.path()).expect("store");
     index(&repo, &mut store, &[&revs.base, &revs.head_a, &revs.head_b]);
     let evidence = ready(
-        cross_branch_impact(
-            repo.path(),
-            &store,
-            &revs.base,
-            &revs.head_a,
-            &revs.head_b,
-            2,
-        )
-        .expect("cross-branch impact"),
+        cross_branch_impact(repo.path(), &store, &request(&revs)).expect("cross-branch impact"),
     );
     assert_eq!(
         (&evidence.base, &evidence.head_a, &evidence.head_b),
@@ -273,7 +275,7 @@ fn scenario_evidence(s: &Scenario) -> (Evidence, Revs) {
     (evidence, revs)
 }
 
-fn assert_exact_comparisons_miss_the_interaction(s: &Scenario, evidence: &Evidence) {
+pub(super) fn assert_exact_comparisons_miss_the_interaction(s: &Scenario, evidence: &Evidence) {
     // O → L: changed declaration, no billing references.
     let changed_a = &evidence.a.changed;
     assert!(
@@ -323,6 +325,10 @@ fn join_surfaces_new_caller_of_changed_declaration(s: &Scenario) {
     assert_eq!(hit.language, s.language);
     assert_eq!(hit.label, Label::Identified, "{hit:?}");
     assert!(hit.line.is_some_and(|l| l > 0), "{hit:?}");
+    assert_eq!(
+        (hit.change, hit.reason),
+        (Change::Signature, Reason::NewCall)
+    );
 
     // The same-named unrelated control is excluded.
     assert!(evidence
@@ -333,6 +339,13 @@ fn join_surfaces_new_caller_of_changed_declaration(s: &Scenario) {
 
     let json = evidence.to_json();
     assert_eq!(json["interactions"][0]["label"], "identified");
+    assert_eq!(json["interactions"][0]["change"], "signature");
+    assert_eq!(json["interactions"][0]["reason"], "new_call");
+    assert_eq!(json["freshness"]["state"], "unknown");
+    assert_eq!(json["truncated"], false);
+    assert!(json["label_meaning"]["identified"]
+        .as_str()
+        .is_some_and(|m| m.contains("not a verified break")));
     assert_eq!(json["interactions"][0]["caller"]["file"], s.caller_file);
     assert_eq!(json["head_b"], revs.head_b);
     assert!(json.get("safe").is_none());
@@ -406,15 +419,7 @@ fn missing_snapshot_is_not_ready_rather_than_empty() {
     let revs = branches(&repo, &GO);
     let mut store = KuzuGraphStore::open(repo.path()).expect("store");
     index(&repo, &mut store, &[&revs.base, &revs.head_a]);
-    let outcome = cross_branch_impact(
-        repo.path(),
-        &store,
-        &revs.base,
-        &revs.head_a,
-        &revs.head_b,
-        2,
-    )
-    .expect("outcome");
+    let outcome = cross_branch_impact(repo.path(), &store, &request(&revs)).expect("outcome");
     match outcome {
         CrossBranch::NotReady { missing } => assert_eq!(missing, vec![revs.head_b]),
         CrossBranch::Ready(e) => panic!("missing snapshot reported ready: {:?}", e.interactions),
@@ -428,69 +433,12 @@ fn base_must_be_the_pinned_merge_base() {
     let revs = branches(&repo, &GO);
     let mut store = KuzuGraphStore::open(repo.path()).expect("store");
     index(&repo, &mut store, &[&revs.base, &revs.head_a, &revs.head_b]);
-    let err = cross_branch_impact(
-        repo.path(),
-        &store,
-        &revs.head_a,
-        &revs.head_a,
-        &revs.head_b,
-        2,
-    )
-    .err()
-    .expect("non-merge-base rejected");
+    let wrong = Request {
+        base: &revs.head_a,
+        ..request(&revs)
+    };
+    let err = cross_branch_impact(repo.path(), &store, &wrong)
+        .err()
+        .expect("non-merge-base rejected");
     assert!(err.to_string().contains("merge base"), "{err}");
-}
-
-#[test]
-fn moving_either_worktree_head_expires_the_evidence() {
-    let _stores = lock_stores();
-    let repo = TempRepo::init();
-    let revs = branches(&repo, &GO);
-    let mut store = KuzuGraphStore::open(repo.path()).expect("store");
-    index(&repo, &mut store, &[&revs.base, &revs.head_a, &revs.head_b]);
-    let evidence = ready(
-        cross_branch_impact(
-            repo.path(),
-            &store,
-            &revs.base,
-            &revs.head_a,
-            &revs.head_b,
-            2,
-        )
-        .expect("impact"),
-    );
-
-    let parent = TempRepo::bare_tempdir();
-    let (wt_a, wt_b) = (parent.path().join("a"), parent.path().join("b"));
-    for (wt, branch) in [(&wt_a, "agent-a"), (&wt_b, "agent-b")] {
-        git(
-            repo.path(),
-            &["worktree", "add", wt.to_str().expect("utf8"), branch],
-        );
-    }
-    assert_eq!(evidence.freshness(&wt_a, &wt_b), Freshness::Current);
-
-    commit_files(&wt_a, &[("auth/extra.go", "package auth\n")], "A moves");
-    match evidence.freshness(&wt_a, &wt_b) {
-        Freshness::Expired { side, expected, .. } => {
-            assert_eq!((side, expected), (Side::A, revs.head_a.clone()));
-        }
-        other => panic!("A moved but evidence is {other:?}"),
-    }
-    git(&wt_a, &["reset", "--hard", &revs.head_a]);
-    assert_eq!(evidence.freshness(&wt_a, &wt_b), Freshness::Current);
-
-    commit_files(&wt_b, &[("api/extra.go", "package api\n")], "B moves");
-    match evidence.freshness(&wt_a, &wt_b) {
-        Freshness::Expired { side, expected, .. } => {
-            assert_eq!((side, expected), (Side::B, revs.head_b.clone()));
-        }
-        other => panic!("B moved but evidence is {other:?}"),
-    }
-    for wt in [&wt_a, &wt_b] {
-        git(
-            repo.path(),
-            &["worktree", "remove", "--force", wt.to_str().expect("utf8")],
-        );
-    }
 }
