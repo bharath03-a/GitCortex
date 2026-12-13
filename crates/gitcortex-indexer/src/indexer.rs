@@ -31,6 +31,12 @@ type FileIndexResult = Result<(
     Vec<(NodeId, String)>,      // deferred_doc_refs
 )>;
 
+pub(crate) const MAX_SOURCE_BYTES: usize = 512 * 1024;
+
+pub(crate) const SUPPORTED_EXTENSIONS: &[&str] = &[
+    "rs", "py", "ts", "tsx", "js", "jsx", "mjs", "cjs", "go", "java", "md", "markdown",
+];
+
 // ── IncrementalIndexer ────────────────────────────────────────────────────────
 
 /// Orchestrates the differ and parser to produce a `GraphDiff` from
@@ -92,17 +98,29 @@ impl IncrementalIndexer {
 
     /// Index a commit's blobs without reading the checkout or HEAD.
     pub fn run_tree(&self, rev: &str, from_sha: Option<&str>) -> Result<(GraphDiff, String)> {
-        let cache_root = std::env::var_os(crate::parse_cache::ENV_VAR).map(PathBuf::from);
-        self.run_tree_cached(rev, from_sha, cache_root.as_deref())
+        let settings = crate::parse_cache::settings_from_env();
+        self.run_tree_with_cache(rev, from_sha, settings.as_ref())
     }
 
+    #[cfg(test)]
     pub(crate) fn run_tree_cached(
         &self,
         rev: &str,
         from_sha: Option<&str>,
         cache_root: Option<&Path>,
     ) -> Result<(GraphDiff, String)> {
-        let source = TreeSource::new(&self.repo_root, rev, cache_root)?;
+        let settings =
+            cache_root.map(|root| crate::parse_cache::CacheSettings::new(root.to_owned()));
+        self.run_tree_with_cache(rev, from_sha, settings.as_ref())
+    }
+
+    pub(crate) fn run_tree_with_cache(
+        &self,
+        rev: &str,
+        from_sha: Option<&str>,
+        cache: Option<&crate::parse_cache::CacheSettings>,
+    ) -> Result<(GraphDiff, String)> {
+        let source = TreeSource::new(&self.repo_root, rev, cache)?;
         let changes = source.changes(from_sha, &self.supported_extensions())?;
         self.run_source(changes, source.sha.clone(), from_sha, &source)
     }
@@ -133,7 +151,17 @@ impl IncrementalIndexer {
             .par_iter()
             .map(|change| self.index_source(change.path(), source))
             .collect();
-        mark!("parse (parallel) done");
+        if timing {
+            if let Some(cache) = source.parse_cache() {
+                let s = cache.stats();
+                mark!(format!(
+                    "parse (parallel) done (cache: hits={} misses={} puts={} corrupt={} evictions={} skipped={})",
+                    s.hits, s.misses, s.puts, s.corrupt_discarded, s.evictions, s.skipped_oversized
+                ));
+            } else {
+                mark!("parse (parallel) done");
+            }
+        }
 
         // Merge diffs and collect all deferred (cross-file) references.
         let mut merged = GraphDiff::default();
@@ -509,9 +537,7 @@ impl IncrementalIndexer {
     }
 
     fn supported_extensions(&self) -> Vec<&'static str> {
-        vec![
-            "rs", "py", "ts", "tsx", "js", "jsx", "mjs", "cjs", "go", "java", "md", "markdown",
-        ]
+        SUPPORTED_EXTENSIONS.to_vec()
     }
 
     fn index_file(&self, repo_relative_path: &Path) -> FileIndexResult {
@@ -544,7 +570,7 @@ impl IncrementalIndexer {
             .map_err(|error| GitCortexError::Git(error.to_string()))?;
         let text = std::str::from_utf8(&bytes)
             .ok()
-            .filter(|text| text.len() <= 512 * 1024 && !text.contains('\0'));
+            .filter(|text| text.len() <= MAX_SOURCE_BYTES && !text.contains('\0'));
         let Some(source) = text else {
             // Oversized or binary source is excluded from AST extraction, but
             // it still existed: never certify it as a deleted file.

@@ -1,4 +1,9 @@
-use crate::{differ::FileChange, parse_cache::ParseCache, IncrementalIndexer};
+use crate::{
+    differ::FileChange,
+    indexer::{MAX_SOURCE_BYTES, SUPPORTED_EXTENSIONS},
+    parse_cache::{CacheConfig, CacheSettings, LanguageOptions, ParseCache},
+    IncrementalIndexer,
+};
 use git2::{FileMode, Repository};
 use gitcortex_core::error::{GitCortexError, Result};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
@@ -10,6 +15,7 @@ use std::{
 };
 
 const IGNORE_FILE: &str = ".gitcortex/ignore";
+const CONFIG_FILE: &str = ".gitcortex/config.toml";
 
 fn git(error: git2::Error) -> GitCortexError {
     GitCortexError::Git(error.to_string())
@@ -36,18 +42,42 @@ fn add_ignore_lines(builder: &mut GitignoreBuilder, content: &[u8]) {
     }
 }
 
-fn tree_ignore(repo: &Repository, tree: &git2::Tree<'_>, root: &Path) -> Result<Gitignore> {
+fn tree_ignore(
+    repo: &Repository,
+    tree: &git2::Tree<'_>,
+    root: &Path,
+) -> Result<(Gitignore, Option<Vec<u8>>)> {
     let mut builder = GitignoreBuilder::new(root);
-    match tree.get_path(Path::new(IGNORE_FILE)) {
+    let raw = match tree.get_path(Path::new(IGNORE_FILE)) {
         Ok(entry) if is_regular(entry.filemode()) => {
             let blob = repo.find_blob(entry.id()).map_err(git)?;
-            add_ignore_lines(&mut builder, blob.content());
+            let bytes = blob.content().to_vec();
+            add_ignore_lines(&mut builder, &bytes);
+            Some(bytes)
         }
-        Ok(_) => {}
-        Err(error) if error.code() == git2::ErrorCode::NotFound => {}
+        Ok(_) => None,
+        Err(error) if error.code() == git2::ErrorCode::NotFound => None,
         Err(error) => return Err(git(error)),
+    };
+    Ok((builder.build().unwrap_or_else(|_| Gitignore::empty()), raw))
+}
+
+enum TreeConfig {
+    Absent,
+    Present(Vec<u8>),
+    Unreadable,
+}
+
+fn tree_config_bytes(repo: &Repository, tree: &git2::Tree<'_>) -> TreeConfig {
+    match tree.get_path(Path::new(CONFIG_FILE)) {
+        Ok(entry) if is_regular(entry.filemode()) => match repo.find_blob(entry.id()) {
+            Ok(blob) => TreeConfig::Present(blob.content().to_vec()),
+            Err(_) => TreeConfig::Unreadable,
+        },
+        Ok(_) => TreeConfig::Absent,
+        Err(error) if error.code() == git2::ErrorCode::NotFound => TreeConfig::Absent,
+        Err(_) => TreeConfig::Unreadable,
     }
-    Ok(builder.build().unwrap_or_else(|_| Gitignore::empty()))
 }
 
 /// Bytes of a repository-relative source; `None` means intentionally skipped.
@@ -89,18 +119,44 @@ pub(crate) struct TreeSource {
     cache: Option<ParseCache>,
 }
 impl TreeSource {
-    pub fn new(root: &Path, rev: &str, cache_root: Option<&Path>) -> Result<Self> {
+    pub fn new(root: &Path, rev: &str, cache_settings: Option<&CacheSettings>) -> Result<Self> {
         let repo = Repository::open(root).map_err(git)?;
-        let cache = cache_root.and_then(|dir| ParseCache::open(dir, &repo));
-        let (tree, sha, ignore) = {
+        let (tree, sha, ignore, ignore_bytes, config_bytes) = {
             let commit = repo
                 .revparse_single(rev)
                 .and_then(|o| o.peel_to_commit())
                 .map_err(git)?;
             let tree = commit.tree().map_err(git)?;
-            let ignore = tree_ignore(&repo, &tree, root)?;
-            (tree.id(), commit.id().to_string(), ignore)
+            let (ignore, ignore_bytes) = tree_ignore(&repo, &tree, root)?;
+            let config_bytes = if cache_settings.is_some() {
+                tree_config_bytes(&repo, &tree)
+            } else {
+                TreeConfig::Absent
+            };
+            (
+                tree.id(),
+                commit.id().to_string(),
+                ignore,
+                ignore_bytes,
+                config_bytes,
+            )
         };
+        let cache = cache_settings.and_then(|settings| {
+            let repo_config = match config_bytes {
+                TreeConfig::Absent => None,
+                TreeConfig::Present(bytes) => Some(bytes),
+                TreeConfig::Unreadable => return None,
+            };
+            let config = CacheConfig {
+                ignore_rules: ignore_bytes,
+                language_options: LanguageOptions::for_indexer(
+                    SUPPORTED_EXTENSIONS,
+                    MAX_SOURCE_BYTES,
+                    repo_config,
+                ),
+            };
+            ParseCache::open(settings, &repo, config)
+        });
         Ok(Self {
             repo: Mutex::new(repo),
             tree,

@@ -158,25 +158,33 @@ MIT — free for commercial and open-source use.
 
 ### Experimental committed-tree cache
 
-On the experimental reuse branch only, set `GCX_PARSE_CACHE_DIR` to an absolute
-path in a trusted, private local directory. Leave it unset to disable. The cache
-contains extracted source data in plaintext. Keep it outside Git and outside
-store maintenance roots. Do not share it between users. It is disposable and
-separate from graph databases.
+Off by default. Set `GCX_PARSE_CACHE_DIR` to an absolute path in a trusted,
+private local directory to opt in; leave it unset (or empty) to disable. An
+optional `GCX_PARSE_CACHE_MAX_BYTES` bounds total cached bytes (default 64 MiB;
+set to `0` to disable). The cache contains extracted source data in plaintext.
+Keep it outside Git and outside store maintenance roots, and do not share it
+between users. The directory is disposable and separate from graph databases —
+deleting it is always safe.
 
-Only committed tree reads opt in. The common Git directory, relative file path,
-blob content, package version and extraction version determine the key. The
-path matters because symbol facts and IDs depend on it. Parser and grammar
-changes require an extraction version bump. Resolution still runs for each
-snapshot. Dirty files use the original parser.
+Only committed tree reads (`run_tree`) opt in; dirty working-tree files always
+use the direct parser. Every cache key hashes the canonical common Git
+directory, repo-relative path, source content hash, live grammar/parser version
+and `Cargo.lock` parser crate versions, a build-derived extractor source digest,
+`.gitcortex/ignore` rules, and active language options (including
+`.gitcortex/config.toml` if committed). Any change invalidates the entry.
 
-Across one configured root, 4096 direct-mapped slots hold up to 64 KiB of payload
-each, plus headers and filesystem overhead. A crash can leave one temporary
-file per slot, at most doubling the payload bound and preventing new writes
-in those slots. A checksum mismatch or collision causes a miss. This experiment
-does not reclaim graph storage or promise good hit rates on large trees.
+The trust boundary is the directory owner (the current Unix effective UID): the
+cache root, its private scope directory, and traversed ancestors must be owned
+by the current user (or `root` for non-writable/sticky system ancestors) with no
+unsafe group/world write permissions. Entries are framed with an unkeyed
+whole-entry BLAKE3 checksum that detects corruption or truncation, not forgery
+by any process with write access to the cache directory. Corrupt, truncated,
+oversized, or unparseable entries are discarded from disk and re-parsed, never
+trusted. Writes use unique temporary files with atomic rename, and oldest
+entries are evicted whenever the directory exceeds the configured byte cap.
 
-Compare an uncached run with a cold and warm run of
-`cargo run -p gitcortex-indexer --example replay_tree -- <repo>` at the same commit.
-Report extra allocated bytes alongside wall time. Record compiler profile and
-worker count. Node counts alone cannot prove graph equality.
+Compare an uncached run with cold and warm runs of
+`cargo run --release -p gitcortex-indexer --example replay_tree -- <repo>` at
+the same commit. Report extra allocated and apparent bytes alongside wall time,
+compiler profile, worker count, and `diff_digest` (node counts alone cannot
+prove graph equality).
