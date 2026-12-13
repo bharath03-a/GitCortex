@@ -215,9 +215,13 @@ fn run_prune(
             paint(name_style(), &format_bytes(plan.bytes)),
             plan.items.len(),
         );
-        if plan.items.iter().any(|(_, r)| *r == "pre-compact backup") {
+        if plan
+            .items
+            .iter()
+            .any(|(usage, _)| usage.status == RepoStatus::Backup)
+        {
             println!(
-                "Compaction backups are deleted only if the live graph verifies against them."
+                "A backup is deleted only if its live graph can be read and returns the same rows. Index pages are not checked."
             );
         }
         return Ok(());
@@ -237,6 +241,9 @@ fn run_prune(
     }
     for (path, reason) in &report.skipped_recovery {
         println!("Kept {}: {reason}.", path.display());
+    }
+    if !report.skipped_recovery.is_empty() {
+        println!("Kept backups are never removed automatically; delete them by hand once the live graph is known good.");
     }
 
     if !report.skipped_locked.is_empty() {

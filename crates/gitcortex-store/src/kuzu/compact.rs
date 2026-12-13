@@ -270,9 +270,11 @@ fn compute_db_fingerprints(
     Ok(digests)
 }
 
-/// Prove that the live graph in `dir` opens and holds exactly the content of
-/// `backup`. Both databases are opened read-only. Callers must hold the
-/// repository lock.
+/// Check that the live graph in `dir` opens and returns the same rows as
+/// `backup`. This scans tables, so damage confined to Kuzu's index pages is not
+/// detected. Kuzu can exhaust memory opening some damaged files, outside its
+/// buffer pool limit; the process then dies before anything is deleted.
+/// Both databases are opened read-only. Callers must hold the repository lock.
 pub(crate) fn verify_live_matches_backup(
     dir: &Path,
     backup: &Path,
@@ -288,7 +290,7 @@ pub(crate) fn verify_live_matches_backup(
     let live = contents(&live_db).map_err(|e| format!("the live graph cannot be read: {e}"))?;
     let saved = contents(backup).map_err(|e| format!("the backup cannot be read: {e}"))?;
     if live != saved {
-        return Err("the live graph's content differs from this backup".to_owned());
+        return Err("the live graph's rows differ from this backup".to_owned());
     }
     Ok(())
 }

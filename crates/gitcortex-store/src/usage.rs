@@ -506,7 +506,7 @@ fn regular_file(path: &Path) -> bool {
 }
 
 /// Why a compaction backup must be kept, or `None` once the live graph is
-/// proven to hold the same content. `removed` lists backups already proven
+/// read and returns the same rows. `removed` lists backups already found
 /// redundant in this run: a WAL means nothing without its database.
 fn backup_keep_reason(store_dir: &Path, backup: &Path, removed: &[PathBuf]) -> Option<String> {
     if !regular_file(&store_dir.join("graph.kuzu")) {
@@ -514,7 +514,7 @@ fn backup_keep_reason(store_dir: &Path, backup: &Path, removed: &[PathBuf]) -> O
     }
     if backup.extension().is_some_and(|ext| ext == "wal") {
         return (!removed.contains(&backup.with_extension("")))
-            .then(|| "its backup database was not verified in this run".to_owned());
+            .then(|| "its backup database was not compared in this run".to_owned());
     }
     graph_mismatch_reason(store_dir, backup)
 }
@@ -530,7 +530,7 @@ fn graph_mismatch_reason(store_dir: &Path, backup: &Path) -> Option<String> {
 }
 
 /// Why a `<id>.bak-*` directory must be kept, or `None` once the `<id>` store
-/// beside it is proven to hold the same graph. Callers hold both locks.
+/// beside it returns the same rows. Callers hold both locks.
 fn backup_dir_keep_reason(store_dir: &Path, backup_dir: &Path) -> Option<String> {
     let backup = backup_dir.join("graph.kuzu");
     if !regular_file(&backup) {
@@ -623,7 +623,7 @@ pub fn plan_prune(root: &Path, policy: &PrunePolicy) -> Result<PrunePlan> {
         }
 
         // Without a live graph these are crash-recovery copies. With one they are
-        // only candidates: `apply_prune` verifies the live graph before removal.
+        // only candidates: `apply_prune` compares the live graph before removal.
         if !regular_file(&repo.dir.join("graph.kuzu")) {
             continue;
         }

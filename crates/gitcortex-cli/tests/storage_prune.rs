@@ -89,10 +89,16 @@ fn prune_keeps_the_only_usable_graph_copy() {
     fs::write(&live, b"invalid replacement").unwrap();
     let saved = fs::read(&backup).unwrap();
 
+    let preview = message(&fixture.run(&["storage", "prune", "--backups"]));
+    assert!(preview.contains("same rows"), "{preview}");
+    assert!(preview.contains("Index pages are not checked"), "{preview}");
+    assert!(!preview.contains("verifies"), "{preview}");
+
     let output = fixture.run(&["storage", "prune", "--backups", "--apply"]);
     let text = message(&output);
     assert!(output.status.success(), "{text}");
     assert!(text.contains("the live graph cannot be read"), "{text}");
+    assert!(text.contains("delete them by hand"), "{text}");
     assert_eq!(fs::read(&backup).unwrap(), saved);
 
     fs::copy(&backup, &live).unwrap();
