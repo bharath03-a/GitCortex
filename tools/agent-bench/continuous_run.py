@@ -137,6 +137,16 @@ def _step_record(step: Step, raw: RawRun, metrics: TranscriptMetrics, log_rel: s
 def _aggregate(steps: list[dict[str, Any]], events: list[Any], offsets: list[int]) -> dict[str, Any]:
     """Session totals. `offsets[i]` is the count of tool calls before event i's step."""
     gcx = [(offset + event.position, event) for offset, event in zip(offsets, events) if event.is_gcx]
+    gcx_mcp_calls = sum(getattr(event, "transport", None) == "mcp" for _, event in gcx)
+    gcx_cli_calls = sum(getattr(event, "transport", None) == "cli" for _, event in gcx)
+    if gcx_mcp_calls and gcx_cli_calls:
+        gcx_transport = "mixed"
+    elif gcx_mcp_calls:
+        gcx_transport = "mcp"
+    elif gcx_cli_calls:
+        gcx_transport = "cli"
+    else:
+        gcx_transport = "none"
     repeat_reads, repeat_commands = repeat_counts(events)
     costs = [s["metrics"]["cost_usd"] for s in steps]
     return {
@@ -148,6 +158,9 @@ def _aggregate(steps: list[dict[str, Any]], events: list[Any], offsets: list[int
         "tool_calls": sum(s["metrics"]["tool_calls"] for s in steps),
         "wall_ms": sum(s["wall_ms"] for s in steps),
         "gcx_calls": len(gcx),
+        "gcx_mcp_calls": gcx_mcp_calls,
+        "gcx_cli_calls": gcx_cli_calls,
+        "gcx_transport": gcx_transport,
         "gcx_errors": sum(bool(event.is_error) for _, event in gcx),
         "adopted": bool(gcx),
         "first_gcx_position": gcx[0][0] if gcx else None,
@@ -310,6 +323,8 @@ def build_meta(
     return {
         "type": "meta",
         "lane": LANE_BY_CLIENT[args.client],
+        "trial_mode": "voluntary",
+        "configured_transport": "mcp",
         "label": args.label,
         "created_at": datetime.now(UTC).isoformat(),
         "client": args.client,

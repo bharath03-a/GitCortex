@@ -193,7 +193,10 @@ python3 scripts/eval_release_gate.py            # reads tools/agent-bench/eval-r
 `eval_report.py` turns retained traces (unforced and continuous) into
 `results/<id>.summary.json` and `<id>.report.md`: the section 4A outcome and
 paired tables and the 4B discoverability tables, each by overall, repo,
-language, workflow, client, model, and lane. Ratios are baseline/arm per paired
+language, workflow, client, model, lane, trial mode (`forced` vs `voluntary`),
+and observed transport (`cli` vs `mcp` vs `mixed`). Discoverability separates
+`mcp_adoption` from `cli_adoption`, and any CLI fallback inside an unforced or
+continuous lane is surfaced under "Negative and inconclusive results". Ratios are baseline/arm per paired
 (task, round) with a seeded 95% bootstrap interval and per-round spread;
 `variance_ok` needs 3+ rounds. Every failed, timed-out, or aborted run stays in
 the denominators, and every loss, regression, unused tool, and inconclusive
@@ -231,10 +234,15 @@ for section 4B).
 
 ## Lanes
 
-1. **Retrieval** (implemented): deterministic, free contract/evidence gate.
-2. **Codex graph CLI** (implemented): native autonomous baseline vs graph-first loop.
+Keep **deterministic CLI**, **forced CLI**, **forced MCP**, and **voluntary (unforced)** trials strictly separated in labels, reports, and release claims:
+
+1. **Retrieval** (`retrieval`, model-free CLI): deterministic, free contract/evidence gate.
+2. **Codex graph CLI** (`codex-graph-cli`, forced CLI, not MCP): native autonomous baseline vs forced graph-first CLI loop.
 3. **Controlled answer**: fixed baseline or GitCortex context, one provider call.
 4. **Provider tool loop**: equivalent single dispatch schema through OpenAI/Anthropic APIs.
-5. **Native MCP clients**: Claude Code MCP, Codex MCP, and Agy MCP when local MCP is actually exposed.
+5. **Native forced MCP clients** (`claude-code-mcp`, `agy-mcp`, forced MCP): real local MCP discovery and invocation without CLI fallback.
+6. **Voluntary (unforced) trials & continuous episodes** (`claude-code-unforced`, `codex-unforced`, `claude-code-continuous`, `codex-continuous`): neutral prompts with no mention of GitCortex; observed `gcx_mcp_calls` and `gcx_cli_calls` are tracked separately so CLI fallback is never reported as MCP adoption.
 
-Provider lanes must consume the same pinned manifest and emit provenance-rich JSONL. A missing client capability is `unsupported`, never a silent CLI fallback.
+For model-free host MCP interoperability checks without paid LLMs (OpenCode and opt-in Cline CLI with explicit CLI-fallback rejection), see `docs/benchmarks/local-replay.md`.
+
+Provider lanes must consume the same pinned manifest and emit provenance-rich JSONL (`trial_mode` + `transport` / `configured_transport`). A missing client capability is `unsupported`, never a silent CLI fallback.

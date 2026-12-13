@@ -213,9 +213,9 @@
     <p class="lede">
       We indexed five large real-world repositories (<code>tokio</code>, <code>django</code>,
       <code>next.js</code>, <code>moby</code>, <code>spring-boot</code>) with both GitCortex v0.8.0
-      and CodeGraph 1.5.0, then ran all 10 search &amp; caller tasks through Codex CLI
-      (<code>gpt-6.1-sol</code>, low reasoning). Dated historical 3-client v0.7.6 results are
-      preserved below.
+      and CodeGraph 1.5.0, then ran all 10 search &amp; caller tasks in forced CLI trials through
+      Codex CLI (<code>gpt-6.1-sol</code>, low reasoning; CLI transport, not MCP). Dated historical
+      3-client v0.7.6 results (separating CLI vs MCP clients) are preserved below.
     </p>
     <div class="tldr">
       <div class="tldr-label">In short</div>
@@ -348,9 +348,9 @@
           <tr><th>Client (historical v0.7.6)</th><th>GitCortex evidence</th><th>CodeGraph evidence</th><th class="num">GitCortex tokens</th><th class="num">CodeGraph tokens</th><th>Token winner</th></tr>
         </thead>
         <tbody>
-          <tr><td>Claude Code</td><td><span class="pill pill-good">10/10</span></td><td><span class="pill pill-warn">8/10</span></td><td class="num">1,867,650</td><td class="num">2,091,507</td><td>GitCortex (&minus;11%)</td></tr>
-          <tr><td>Codex</td><td><span class="pill pill-good">10/10</span></td><td><span class="pill pill-warn">8/10</span></td><td class="num">595,651</td><td class="num">507,114</td><td>CodeGraph (&minus;15%)</td></tr>
-          <tr><td>Antigravity</td><td><span class="pill pill-good">10/10</span></td><td><span class="pill pill-warn">8/10</span></td><td class="num">256,092</td><td class="num">248,211</td><td>CodeGraph (&minus;3%)</td></tr>
+          <tr><td>Claude Code (forced MCP vs CodeGraph CLI)</td><td><span class="pill pill-good">10/10</span></td><td><span class="pill pill-warn">8/10</span></td><td class="num">1,867,650</td><td class="num">2,091,507</td><td>GitCortex (&minus;11%)</td></tr>
+          <tr><td>Codex (forced CLI vs CodeGraph CLI)</td><td><span class="pill pill-good">10/10</span></td><td><span class="pill pill-warn">8/10</span></td><td class="num">595,651</td><td class="num">507,114</td><td>CodeGraph (&minus;15%)</td></tr>
+          <tr><td>Antigravity (forced MCP vs CodeGraph CLI)</td><td><span class="pill pill-good">10/10</span></td><td><span class="pill pill-warn">8/10</span></td><td class="num">256,092</td><td class="num">248,211</td><td>CodeGraph (&minus;3%)</td></tr>
         </tbody>
       </table>
     </div>

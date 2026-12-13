@@ -852,6 +852,12 @@ def main() -> int:
                 "claude": "claude-code-mcp",
                 "agy": "agy-mcp",
             }[args.client],
+            "trial_mode": "forced",
+            "transport": {
+                "codex": "cli",
+                "claude": "mcp",
+                "agy": "mcp",
+            }[args.client],
             "client": args.client,
             "client_version": version_result.stdout.strip(),
             "label": args.label,
