@@ -164,13 +164,14 @@ pub async fn serve_daemon(repo_root: PathBuf) -> Result<()> {
 
     // The base handler owns Kuzu and all branch/semantic state. Per-client
     // clones differ only in whether they expose compact or full tool schemas.
-    spawn_background_services(&repo_root, &handler);
+    let gate = cleanup_gate();
+    spawn_background_services(&repo_root, &handler, gate.clone());
 
     tracing::info!(
         "GitCortex repository daemon listening at {}",
         socket_path.display()
     );
-    accept_until_idle(listener, handler, TREE_JOB_DRAIN_CAP).await?;
+    accept_until_idle(listener, handler, TREE_JOB_DRAIN_CAP, gate).await?;
     tracing::info!("GitCortex repository daemon stopped after its last client disconnected");
     Ok(())
 }
@@ -179,8 +180,10 @@ async fn accept_until_idle(
     listener: tokio::net::UnixListener,
     handler: GitCortexServer,
     drain_cap: Duration,
+    gate: CleanupGate,
 ) -> Result<()> {
     let gc_handler = handler.clone();
+    let gc_gate = gate.clone();
     accept_until_idle_with(
         listener,
         handler,
@@ -189,11 +192,13 @@ async fn accept_until_idle(
             budget: GC_RUN_BUDGET,
             grace: SHUTDOWN_GC_GRACE,
         },
+        gate,
         move |deadline| {
             tokio::spawn(attempt_branch_maintenance(
                 gc_handler.repo_root().to_owned(),
                 gc_handler.store_context().store,
                 deadline,
+                gc_gate,
             ))
         },
     )
@@ -205,11 +210,26 @@ struct GcLimits {
     grace: Duration,
 }
 
+impl GcLimits {
+    fn give_up(&self) -> tokio::time::Instant {
+        tokio::time::Instant::now() + self.budget + self.grace
+    }
+}
+
+/// Held for the whole of any branch cleanup, periodic or shutdown. The daemon
+/// closes it on exit, so no cleanup can start that exiting would cut off.
+type CleanupGate = Arc<tokio::sync::Semaphore>;
+
+fn cleanup_gate() -> CleanupGate {
+    Arc::new(tokio::sync::Semaphore::new(1))
+}
+
 async fn accept_until_idle_with(
     listener: tokio::net::UnixListener,
     handler: GitCortexServer,
     drain_cap: Duration,
     limits: GcLimits,
+    gate: CleanupGate,
     start_gc: impl FnOnce(std::time::Instant) -> tokio::task::JoinHandle<maintenance::Outcome>,
 ) -> Result<()> {
     let clients = Arc::new(AtomicUsize::new(0));
@@ -218,6 +238,8 @@ async fn accept_until_idle_with(
     let mut draining_since = None;
     let mut start_gc = Some(start_gc);
     let mut shutdown_gc = ShutdownGc::NotStarted;
+    // One limit per idle period for every kind of cleanup still running.
+    let mut gc_give_up = None;
 
     loop {
         let idle_timeout = if ever_connected {
@@ -231,10 +253,13 @@ async fn accept_until_idle_with(
                     let (stream, _) = accepted.context("accept MCP client")?;
                     ever_connected = true;
                     draining_since = None;
+                    gc_give_up = None;
                     spawn_client(handler.clone(), stream, clients.clone(), changed.clone());
                 }
                 _ = changed.notified() => {}
-                outcome = shutdown_gc.finish() => {
+                outcome = shutdown_gc.finish(*gc_give_up.get_or_insert_with(|| limits.give_up())),
+                    if matches!(shutdown_gc, ShutdownGc::Running(_)) =>
+                {
                     log_shutdown_maintenance(&outcome);
                     shutdown_gc = ShutdownGc::Finished;
                 }
@@ -246,13 +271,12 @@ async fn accept_until_idle_with(
                             // daemon instead of racing a new one for the store.
                             match (&shutdown_gc, start_gc.take()) {
                                 (ShutdownGc::NotStarted, Some(start)) => {
-                                    let deadline = tokio::time::Instant::now() + limits.budget;
-                                    shutdown_gc = ShutdownGc::Running {
-                                        give_up: deadline + limits.grace,
-                                        task: start(deadline.into_std()),
-                                    };
+                                    gc_give_up = Some(limits.give_up());
+                                    shutdown_gc = ShutdownGc::Running(start(
+                                        std::time::Instant::now() + limits.budget,
+                                    ));
                                 }
-                                (ShutdownGc::Running { .. }, _) => {}
+                                (ShutdownGc::Running(_), _) => {}
                                 _ => break,
                             }
                             continue;
@@ -276,6 +300,15 @@ async fn accept_until_idle_with(
             }
         }
     }
+
+    // A periodic cleanup may have started since the shutdown one finished, or
+    // while a branch index was being drained.
+    let give_up = gc_give_up.unwrap_or_else(|| limits.give_up());
+    let idle = tokio::time::timeout_at(give_up, gate.acquire()).await;
+    gate.close();
+    if idle.is_err() {
+        tracing::warn!("exiting with branch cleanup still running past the drain limit");
+    }
     Ok(())
 }
 
@@ -283,10 +316,7 @@ async fn accept_until_idle_with(
 /// the periodic tick still get retention.
 enum ShutdownGc {
     NotStarted,
-    Running {
-        give_up: tokio::time::Instant,
-        task: tokio::task::JoinHandle<maintenance::Outcome>,
-    },
+    Running(tokio::task::JoinHandle<maintenance::Outcome>),
     Finished,
 }
 
@@ -295,11 +325,11 @@ impl ShutdownGc {
     /// stops starting drops at its own deadline, so this normally waits at most
     /// one drop past it. `give_up` only guards a wedged task (e.g. hung Git);
     /// interrupting a drop then is still crash-consistent in the store.
-    async fn finish(&mut self) -> maintenance::Outcome {
-        let Self::Running { give_up, task } = self else {
+    async fn finish(&mut self, give_up: tokio::time::Instant) -> maintenance::Outcome {
+        let Self::Running(task) = self else {
             return std::future::pending().await;
         };
-        match tokio::time::timeout_at(*give_up, task).await {
+        match tokio::time::timeout_at(give_up, task).await {
             Ok(Ok(outcome)) => outcome,
             Ok(Err(_)) => maintenance::Outcome::Failed("branch cleanup task failed".to_owned()),
             Err(_) => maintenance::Outcome::Failed("branch cleanup timed out".to_owned()),
@@ -365,7 +395,7 @@ fn spawn_client(
 }
 
 /// Run existing retention policy through the process that already owns Kuzu.
-fn spawn_branch_maintenance(repo_root: &Path, handler: &GitCortexServer) {
+fn spawn_branch_maintenance(repo_root: &Path, handler: &GitCortexServer, gate: CleanupGate) {
     let repo_root = repo_root.to_owned();
     let store = Arc::downgrade(&handler.store_context().store);
     tokio::spawn(async move {
@@ -377,7 +407,8 @@ fn spawn_branch_maintenance(repo_root: &Path, handler: &GitCortexServer) {
                 return;
             };
             let deadline = std::time::Instant::now() + GC_RUN_BUDGET;
-            let outcome = attempt_branch_maintenance(repo_root.clone(), store, deadline).await;
+            let outcome =
+                attempt_branch_maintenance(repo_root.clone(), store, deadline, gate.clone()).await;
             let (next, next_delay) = status.record(outcome, maintenance::now_unix());
             log_maintenance(&next, next_delay);
             status = next;
@@ -391,13 +422,29 @@ async fn attempt_branch_maintenance(
     repo_root: PathBuf,
     store: Arc<std::sync::Mutex<gitcortex_store::kuzu::KuzuGraphStore>>,
     deadline: std::time::Instant,
+    gate: CleanupGate,
 ) -> maintenance::Outcome {
-    tokio::task::spawn_blocking(move || {
+    run_cleanup(gate, move || {
         maintenance::attempt_with_store(
             &store,
             |store| gitcortex_store::meta::branch_gc_due_now(store.repo_id()),
             |store| maintain_branches(&repo_root, store, deadline),
         )
+    })
+    .await
+}
+
+async fn run_cleanup(
+    gate: CleanupGate,
+    work: impl FnOnce() -> maintenance::Outcome + Send + 'static,
+) -> maintenance::Outcome {
+    let Ok(permit) = gate.acquire_owned().await else {
+        // The daemon is exiting; cleanup stays due for the next one.
+        return maintenance::Outcome::SkippedBusy;
+    };
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
     })
     .await
     .unwrap_or_else(|error| {
@@ -464,8 +511,8 @@ fn maintain_branches_bounded(
     Ok(report.dropped.len())
 }
 
-fn spawn_background_services(repo_root: &Path, handler: &GitCortexServer) {
-    spawn_branch_maintenance(repo_root, handler);
+fn spawn_background_services(repo_root: &Path, handler: &GitCortexServer, gate: CleanupGate) {
+    spawn_branch_maintenance(repo_root, handler, gate);
     // The watcher and semantic indexer run once per repository daemon, not once
     // per editor connection.
     let watch = handler.store_context();
@@ -747,6 +794,7 @@ mod tests {
         daemon: tokio::task::JoinHandle<Result<()>>,
         permit: tokio::sync::OwnedSemaphorePermit,
         feature: String,
+        gate: CleanupGate,
         _socket: tempfile::TempDir,
     }
 
@@ -765,10 +813,16 @@ mod tests {
         )
         .expect("index main");
         let permit = handler.tree_jobs().hold_permit().await;
+        let gate = cleanup_gate();
         let socket = tempfile::tempdir_in("/tmp").expect("socket dir");
         let path = socket.path().join("mcp.sock");
         let listener = tokio::net::UnixListener::bind(&path).expect("bind");
-        let daemon = tokio::spawn(accept_until_idle(listener, handler.clone(), drain_cap));
+        let daemon = tokio::spawn(accept_until_idle(
+            listener,
+            handler.clone(),
+            drain_cap,
+            gate.clone(),
+        ));
         let mut stream = tokio::net::UnixStream::connect(&path)
             .await
             .expect("connect");
@@ -794,6 +848,7 @@ mod tests {
             daemon,
             permit,
             feature,
+            gate,
             _socket: socket,
         }
     }
@@ -872,6 +927,10 @@ mod tests {
     }
 
     fn listen(handler: &GitCortexServer) -> Listening {
+        listen_with(handler, cleanup_gate())
+    }
+
+    fn listen_with(handler: &GitCortexServer, gate: CleanupGate) -> Listening {
         let socket = tempfile::tempdir_in("/tmp").expect("socket dir");
         let path = socket.path().join("mcp.sock");
         let listener = tokio::net::UnixListener::bind(&path).expect("bind");
@@ -879,6 +938,7 @@ mod tests {
             listener,
             handler.clone(),
             TREE_JOB_DRAIN_CAP,
+            gate,
         ));
         Listening {
             daemon,
@@ -901,8 +961,9 @@ mod tests {
             let (handler, sha) = seed_stale_branch(repo.path());
             let repo_id = branch::storage_repo_id(repo.path());
             assert!(gitcortex_store::meta::branch_gc_due_now(&repo_id));
-            spawn_branch_maintenance(repo.path(), &handler);
-            let daemon = listen(&handler);
+            let gate = cleanup_gate();
+            spawn_branch_maintenance(repo.path(), &handler, gate.clone());
+            let daemon = listen_with(&handler, gate);
 
             let client = connect_compact_client(&daemon.path).await;
             tokio::time::sleep(CLIENT_IDLE_TIMEOUT * 2).await;
@@ -989,6 +1050,7 @@ mod tests {
                 repo.path().to_owned(),
                 handler.store_context().store,
                 std::time::Instant::now() + DEADLINE,
+                cleanup_gate(),
             )
             .await;
             assert_eq!(outcome, maintenance::Outcome::Completed { dropped: 1 });
@@ -1028,6 +1090,7 @@ mod tests {
                     budget: DEADLINE,
                     grace: DEADLINE,
                 },
+                cleanup_gate(),
                 move |_| {
                     tokio::spawn(async move {
                         let _ = started_tx.send(());
@@ -1068,6 +1131,7 @@ mod tests {
                     budget: Duration::from_millis(50),
                     grace: Duration::from_millis(50),
                 },
+                cleanup_gate(),
                 |_| tokio::spawn(std::future::pending::<maintenance::Outcome>()),
             ));
             let client = connect_compact_client(&path).await;
@@ -1093,6 +1157,7 @@ mod tests {
                     budget: Duration::from_millis(50),
                     grace: DEADLINE,
                 },
+                cleanup_gate(),
                 move |deadline| {
                     // Models one drop that started before the deadline.
                     tokio::spawn(async move {
@@ -1112,6 +1177,100 @@ mod tests {
                 finished.load(Ordering::Acquire),
                 "daemon exited while cleanup was still dropping tables"
             );
+        });
+    }
+
+    /// A periodic cleanup that holds the gate and the store, as a real drop
+    /// does, until `release` is sent.
+    struct InFlight {
+        release: std::sync::mpsc::Sender<()>,
+        finished: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    async fn periodic_cleanup_in_flight(handler: &GitCortexServer, gate: &CleanupGate) -> InFlight {
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = std::sync::mpsc::channel::<()>();
+        let flag = finished.clone();
+        let store = handler.store_context().store;
+        tokio::spawn(run_cleanup(gate.clone(), move || {
+            let _store = store.lock().expect("store");
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+            flag.store(true, Ordering::Release);
+            maintenance::Outcome::Completed { dropped: 1 }
+        }));
+        started_rx.await.expect("periodic cleanup started");
+        InFlight { release, finished }
+    }
+
+    #[test]
+    fn shutdown_waits_for_a_periodic_cleanup_already_in_flight() {
+        run_async(|repo| async move {
+            let (handler, _) = seed_stale_branch(repo.path());
+            let gate = cleanup_gate();
+            let daemon = listen_with(&handler, gate.clone());
+            let client = connect_compact_client(&daemon.path).await;
+            let periodic = periodic_cleanup_in_flight(&handler, &gate).await;
+
+            client.cancel().await.expect("cancel");
+            tokio::time::sleep(CLIENT_IDLE_TIMEOUT * 5).await;
+            assert!(
+                !daemon.daemon.is_finished(),
+                "daemon exited during a periodic drop"
+            );
+            periodic.release.send(()).expect("release");
+            exits(daemon.daemon).await;
+            assert!(periodic.finished.load(Ordering::Acquire));
+            // The shutdown run waited its turn, then found the work still due.
+            assert_eq!(indexed_sha(&handler, "to-delete"), None);
+        });
+    }
+
+    #[test]
+    fn abandoned_index_drain_still_waits_for_periodic_cleanup() {
+        run_async(|repo| async move {
+            let idling = client_leaves_during_job(repo, Duration::from_millis(1)).await;
+            let periodic = periodic_cleanup_in_flight(&idling.handler, &idling.gate).await;
+            tokio::time::sleep(CLIENT_IDLE_TIMEOUT * 5).await;
+            assert!(!idling.daemon.is_finished(), "daemon exited during a drop");
+            periodic.release.send(()).expect("release");
+            exits(idling.daemon).await;
+            assert!(periodic.finished.load(Ordering::Acquire));
+            assert!(idling.handler.has_active_tree_job());
+            drop(idling.permit);
+        });
+    }
+
+    #[test]
+    fn wedged_periodic_cleanup_cannot_hold_the_daemon_past_the_drain_limit() {
+        run_async(|repo| async move {
+            let handler = GitCortexServer::new_daemon(repo.path()).expect("server");
+            let gate = cleanup_gate();
+            let socket = tempfile::tempdir_in("/tmp").expect("socket dir");
+            let path = socket.path().join("mcp.sock");
+            let listener = tokio::net::UnixListener::bind(&path).expect("bind");
+            let periodic = periodic_cleanup_in_flight(&handler, &gate).await;
+            let gc_gate = gate.clone();
+            let daemon = tokio::spawn(accept_until_idle_with(
+                listener,
+                handler,
+                TREE_JOB_DRAIN_CAP,
+                GcLimits {
+                    budget: Duration::from_millis(50),
+                    grace: Duration::from_millis(50),
+                },
+                gate.clone(),
+                move |_| tokio::spawn(run_cleanup(gc_gate, || panic!("gate is held"))),
+            ));
+            let client = connect_compact_client(&path).await;
+            client.cancel().await.expect("cancel");
+            exits(daemon).await;
+            assert!(!periodic.finished.load(Ordering::Acquire));
+            periodic.release.send(()).expect("release");
+
+            let late = run_cleanup(gate, || panic!("cleanup started after exit")).await;
+            assert_eq!(late, maintenance::Outcome::SkippedBusy);
         });
     }
 
