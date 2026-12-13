@@ -6,6 +6,7 @@ use git2::{Delta, DiffOptions, Repository, Tree};
 use gitcortex_core::error::{GitCortexError, Result};
 
 const GO_MOD: &str = "go.mod";
+const GO_WORK: &str = "go.work";
 
 fn git(error: git2::Error) -> GitCortexError {
     GitCortexError::Git(error.message().to_owned())
@@ -16,14 +17,19 @@ struct GoModule {
     /// Repository-relative directory, empty for the root.
     dir: String,
     path: String,
-    /// `replace <path> => ./dir`, as `(path, repository-relative dir)`.
-    replaces: Vec<(String, String)>,
+    /// `replace <path> => <target>`, as `(path, repository-relative dir)`; no
+    /// directory when the target is another module or outside the repository.
+    replaces: Vec<(String, Option<String>)>,
 }
 
 /// Every module declared in one commit. Vendored copies are packages of the
 /// vendoring module, not modules of their own.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct GoModules(Vec<GoModule>);
+pub(crate) struct GoModules {
+    modules: Vec<GoModule>,
+    /// `(go.work directory, path)` of every `go.work` replacement.
+    workspace_replaces: Vec<(String, String)>,
+}
 
 impl GoModules {
     pub(crate) fn from_tree(repo: &Repository, tree: &Tree<'_>) -> Result<Self> {
@@ -61,12 +67,25 @@ impl GoModules {
     }
 
     fn parse(files: &[(String, String)]) -> Self {
-        Self(
-            files
-                .iter()
-                .filter_map(|(file, text)| parse_go_mod(parent(file), text))
-                .collect(),
-        )
+        let mut found = Self::default();
+        for (file, text) in files {
+            let dir = parent(file);
+            let (module, replaces) = directives(text);
+            if file.ends_with(GO_WORK) {
+                let paths = replaces.into_iter().map(|(path, _)| (dir.to_owned(), path));
+                found.workspace_replaces.extend(paths);
+            } else if let Some(path) = module {
+                found.modules.push(GoModule {
+                    dir: dir.to_owned(),
+                    path,
+                    replaces: replaces
+                        .into_iter()
+                        .map(|(path, target)| (path, local_dir(dir, &target)))
+                        .collect(),
+                });
+            }
+        }
+        found
     }
 
     /// Repository directory of the package `import` names in `caller_file`.
@@ -76,19 +95,50 @@ impl GoModules {
         if import.starts_with('.') || import.starts_with('/') {
             return None;
         }
-        let own = self.governing(parent(caller_file))?;
-        let replaced = longest_prefix(own.replaces.iter().map(|(p, d)| (p, d)), import);
-        let declared = longest_prefix(self.0.iter().map(|m| (&m.path, &m.dir)), import);
-        let len = |found: &[(&str, &str)]| found.first().map_or(0, |(path, _)| path.len());
+        let caller_dir = parent(caller_file);
+        let own = self.governing(caller_dir)?;
+        let replaced = longest_prefix(
+            own.replaces
+                .iter()
+                .map(|(path, dir)| (path.as_str(), dir.as_deref())),
+            import,
+        );
+        let declared = longest_prefix(
+            self.modules
+                .iter()
+                .map(|module| (module.path.as_str(), Some(module.dir.as_str()))),
+            import,
+        );
+        let overridden = longest_prefix(
+            self.workspace_replaces
+                .iter()
+                .filter(|(dir, _)| dir.is_empty() || has_path_prefix(caller_dir, dir))
+                .map(|(_, path)| (path.as_str(), None)),
+            import,
+        );
+        let len = |found: &[(&str, Option<&str>)]| found.first().map_or(0, |(path, _)| path.len());
+        // Whether a `go.work` applies depends on the build, so its replacement
+        // leaves the import unsettled.
+        if len(&overridden) > 0 && len(&overridden) >= len(&replaced).max(len(&declared)) {
+            return None;
+        }
         let found = if len(&replaced) >= len(&declared) {
             replaced
         } else {
             declared
         };
-        let target = match found.as_slice() {
-            [] => None,
-            [only] => Some(*only),
-            several => Some(*several.iter().find(|(_, dir)| *dir == own.dir)?),
+        let target: Option<(&str, &str)> = match found.as_slice() {
+            [] => self
+                .standard_library(own)
+                .filter(|_| !import.split('/').next().unwrap_or_default().contains('.'))
+                .map(|dir| ("", dir)),
+            [(path, dir)] => dir.map(|dir| (*path, dir)),
+            several => {
+                let (path, dir) = several
+                    .iter()
+                    .find(|(_, dir)| *dir == Some(own.dir.as_str()))?;
+                dir.map(|dir| (*path, dir))
+            }
         };
         if let Some((path, module_dir)) = target {
             let dir = join(module_dir, import[path.len()..].trim_start_matches('/'));
@@ -100,9 +150,28 @@ impl GoModules {
         Some(join(&join(&own.dir, "vendor"), import))
     }
 
+    /// Directory of the standard library when `own` is the `std` or `cmd` module
+    /// of a Go source tree: `module std` with `module cmd` in its `cmd`
+    /// directory. Elsewhere `errors` is the toolchain's, whatever exists here.
+    fn standard_library(&self, own: &GoModule) -> Option<&str> {
+        let is_cmd = |dir: &str| {
+            self.modules
+                .iter()
+                .any(|module| module.path == "cmd" && module.dir == dir)
+        };
+        self.modules
+            .iter()
+            .filter(|module| module.path == "std")
+            .find(|std| {
+                let cmd = join(&std.dir, "cmd");
+                (own.dir == std.dir || own.dir == cmd) && is_cmd(&cmd)
+            })
+            .map(|std| std.dir.as_str())
+    }
+
     /// The module whose `go.mod` is nearest above `dir`.
     fn governing(&self, dir: &str) -> Option<&GoModule> {
-        self.0
+        self.modules
             .iter()
             .filter(|module| module.dir.is_empty() || has_path_prefix(dir, &module.dir))
             .max_by_key(|module| module.dir.len())
@@ -111,12 +180,11 @@ impl GoModules {
 
 /// Entries whose path is the longest one covering `import`.
 fn longest_prefix<'a>(
-    entries: impl Iterator<Item = (&'a String, &'a String)>,
+    entries: impl Iterator<Item = (&'a str, Option<&'a str>)>,
     import: &str,
-) -> Vec<(&'a str, &'a str)> {
-    let mut found: Vec<(&str, &str)> = entries
+) -> Vec<(&'a str, Option<&'a str>)> {
+    let mut found: Vec<_> = entries
         .filter(|(path, _)| has_path_prefix(import, path))
-        .map(|(path, dir)| (path.as_str(), dir.as_str()))
         .collect();
     let longest = found.iter().map(|(path, _)| path.len()).max();
     found.retain(|(path, _)| Some(path.len()) == longest);
@@ -140,15 +208,15 @@ fn join(dir: &str, rest: &str) -> String {
     }
 }
 
-/// `go.mod` files that differ between two trees, with their blob in `to`
-/// (zero when deleted). Diffs because `Tree::walk` rejects non-UTF-8 names.
+/// `go.mod` and `go.work` files that differ between two trees, with their blob
+/// in `to` (zero when deleted). Diffs because `Tree::walk` rejects non-UTF-8 names.
 fn go_mod_changes(
     repo: &Repository,
     from: Option<&Tree<'_>>,
     to: &Tree<'_>,
 ) -> Result<Vec<(String, git2::Oid)>> {
     let mut options = DiffOptions::new();
-    options.pathspec("*go.mod");
+    options.pathspec("*go.mod").pathspec("*go.work");
     let diff = repo
         .diff_tree_to_tree(from, Some(to), Some(&mut options))
         .map_err(git)?;
@@ -166,7 +234,9 @@ fn go_mod_changes(
                 file.mode(),
                 git2::FileMode::Blob | git2::FileMode::BlobExecutable
             );
-            (path.file_name()? == GO_MOD && regular && !vendored).then(|| {
+            let name = path.file_name()?;
+            let known = name == GO_MOD || name == GO_WORK;
+            (known && regular && !vendored).then(|| {
                 let path = path.to_string_lossy().into_owned();
                 (path, delta.new_file().id())
             })
@@ -174,45 +244,65 @@ fn go_mod_changes(
         .collect())
 }
 
-fn parse_go_mod(dir: &str, text: &str) -> Option<GoModule> {
-    let mut path = None;
+/// The `module` path and the `replace` directives, as `(path, target)`, of a
+/// `go.mod` or `go.work`.
+fn directives(text: &str) -> (Option<String>, Vec<(String, String)>) {
+    let mut module = None;
     let mut replaces = Vec::new();
     let mut block = String::new();
     for line in text.lines() {
-        let line = line.split("//").next().unwrap_or_default().trim();
-        if line == ")" {
-            block.clear();
-            continue;
-        }
-        if let Some(verb) = line.strip_suffix('(') {
-            block = verb.trim().to_owned();
-            continue;
-        }
-        let (verb, rest) = if block.is_empty() {
-            line.split_once(char::is_whitespace).unwrap_or((line, ""))
-        } else {
-            (block.as_str(), line)
+        let words = words(line);
+        let (verb, args) = match words.as_slice() {
+            [] => continue,
+            [close] if close == ")" => {
+                block.clear();
+                continue;
+            }
+            [verb, open] if open == "(" => {
+                block = verb.clone();
+                continue;
+            }
+            [verb, args @ ..] if block.is_empty() => (verb.as_str(), args),
+            args => (block.as_str(), args),
         };
-        let unquote = |word: &str| word.trim_matches(['"', '`']).to_owned();
         match verb {
-            "module" => path = rest.split_whitespace().next().map(unquote),
+            "module" => module = args.first().filter(|path| !path.is_empty()).cloned(),
             "replace" => {
-                let Some((from, to)) = rest.split_once("=>") else {
-                    continue;
-                };
-                let from = from.split_whitespace().next().map(unquote);
-                let to = to.split_whitespace().next().map(unquote);
-                let local = to.and_then(|to| local_dir(dir, &to));
-                replaces.extend(from.zip(local));
+                let target = args
+                    .iter()
+                    .position(|word| word == "=>")
+                    .and_then(|arrow| args.get(arrow + 1));
+                replaces.extend(args.first().cloned().zip(target.cloned()));
             }
             _ => {}
         }
     }
-    Some(GoModule {
-        dir: dir.to_owned(),
-        path: path.filter(|path| !path.is_empty())?,
-        replaces,
-    })
+    (module, replaces)
+}
+
+/// Words of one line without its comment. Quoted words may contain spaces and
+/// `//`; escape sequences are kept as written.
+fn words(line: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut rest = line.trim_start();
+    while !rest.is_empty() && !rest.starts_with("//") {
+        let (word, after) = match rest.chars().next() {
+            Some(quote @ ('"' | '`')) => rest[1..].split_once(quote).unwrap_or((&rest[1..], "")),
+            Some('(' | ')') => rest.split_at(1),
+            _ => {
+                let delimiter = |c: char| c.is_whitespace() || matches!(c, '(' | ')');
+                let end = [rest.find(delimiter), rest.find("//")]
+                    .into_iter()
+                    .flatten()
+                    .min()
+                    .unwrap_or(rest.len());
+                rest.split_at(end)
+            }
+        };
+        words.push(word.to_owned());
+        rest = after.trim_start();
+    }
+    words
 }
 
 /// Repository-relative target of a `./` or `../` replacement; `None` for module
@@ -297,6 +387,101 @@ mod tests {
             ("app/m.go", "example.com/c", "app/vendor/example.com/c"),
         ] {
             assert_eq!(dir(file, import).as_deref(), Some(want));
+        }
+    }
+
+    #[test]
+    fn non_local_replacements_never_reach_a_local_namesake() {
+        for target in ["example.com/fork v1.2.3", "../../a", "/abs/a"] {
+            let app = format!("module example.com/app\nreplace example.com/a => {target}\n");
+            let m = modules(&[
+                ("app/go.mod", &app),
+                ("libs/a/go.mod", "module example.com/a\n"),
+            ]);
+            assert_eq!(
+                m.package_dir("app/m.go", "example.com/a/x").as_deref(),
+                Some("app/vendor/example.com/a/x"),
+                "{target}"
+            );
+            assert_eq!(
+                m.package_dir("libs/a/a.go", "example.com/a/x").as_deref(),
+                Some("libs/a/x")
+            );
+        }
+    }
+
+    #[test]
+    fn quoted_words_keep_spaces_and_slashes() {
+        let m = modules(&[(
+            "go.mod",
+            "module `example.com/app` // c\nreplace(\n\"example.com/a\" v1.0.0 => \"./my forks//a\" // c\n)\n",
+        )]);
+        let dir = |import: &str| m.package_dir("m.go", import);
+        assert_eq!(dir("example.com/a/x").as_deref(), Some("my forks/a/x"));
+        assert_eq!(dir("example.com/app/y").as_deref(), Some("y"));
+    }
+
+    #[test]
+    fn workspace_replacements_leave_imports_unsettled() {
+        let m = modules(&[
+            (
+                "ws/go.work",
+                "go 1.21\nuse (\n\t./app\n\t./a\n)\nreplace \"example.com/a/sub\" => ../fork\n",
+            ),
+            ("ws/app/go.mod", "module example.com/app\n"),
+            ("ws/a/go.mod", "module example.com/a\n"),
+            ("out/go.mod", "module example.com/out\n"),
+        ]);
+        let dir = |file: &str, import: &str| m.package_dir(file, import);
+        assert_eq!(dir("ws/app/m.go", "example.com/a/sub/x"), None);
+        assert_eq!(
+            dir("ws/app/m.go", "example.com/a/x").as_deref(),
+            Some("ws/a/x")
+        );
+        assert_eq!(
+            dir("out/m.go", "example.com/a/sub/x").as_deref(),
+            Some("ws/a/sub/x")
+        );
+    }
+
+    #[test]
+    fn standard_library_imports_need_a_go_source_tree() {
+        for prefix in ["", "src/"] {
+            let (std, cmd) = (format!("{prefix}go.mod"), format!("{prefix}cmd/go.mod"));
+            let m = modules(&[
+                (&std, "module std\n"),
+                (&cmd, "module cmd\n"),
+                ("tools/go.mod", "module example.com/tools\n"),
+            ]);
+            for (file, import, want) in [
+                ("fmt/p.go", "errors", "errors"),
+                ("cmd/go/m.go", "internal/abi", "internal/abi"),
+                ("cmd/go/m.go", "cmd/internal/obj", "cmd/internal/obj"),
+                ("net/n.go", "golang.org/x/net", "vendor/golang.org/x/net"),
+                (
+                    "cmd/go/m.go",
+                    "golang.org/x/mod",
+                    "cmd/vendor/golang.org/x/mod",
+                ),
+            ] {
+                let dir = m.package_dir(&format!("{prefix}{file}"), import);
+                assert_eq!(dir, Some(format!("{prefix}{want}")), "{file} {import}");
+            }
+            assert_eq!(
+                m.package_dir("tools/t.go", "errors").as_deref(),
+                Some("tools/vendor/errors")
+            );
+        }
+        let lookalikes = modules(&[
+            ("a/go.mod", "module std\n"),
+            ("b/cmd/go.mod", "module cmd\n"),
+        ]);
+        for (file, want) in [
+            ("a/fmt/p.go", "a/vendor/errors"),
+            ("b/cmd/m.go", "b/cmd/vendor/errors"),
+        ] {
+            let dir = lookalikes.package_dir(file, "errors");
+            assert_eq!(dir.as_deref(), Some(want));
         }
     }
 

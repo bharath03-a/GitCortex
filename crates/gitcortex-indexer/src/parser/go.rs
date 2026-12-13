@@ -13,6 +13,10 @@ use tree_sitter::{Node as TsNode, Parser};
 
 use super::{capture_definition, LanguageParser, ParseResult};
 
+/// Import path no `go.mod` can settle: the indexer reduces calls through it to a
+/// name-only match.
+const UNSETTLED_IMPORT: &str = ".";
+
 pub struct GoParser {
     language: tree_sitter::Language,
 }
@@ -94,6 +98,8 @@ struct FileVisitor<'src> {
     deferred_inherits: Vec<(NodeId, String)>,
     /// import name → import path
     import_paths: HashMap<String, String>,
+    /// `(name implied by the path, import path)` of imports without an alias
+    implicit_imports: Vec<(String, String)>,
     /// Names declared in the function being visited; they shadow imports.
     local_names: HashSet<String>,
 }
@@ -156,6 +162,7 @@ impl<'src> FileVisitor<'src> {
             deferred_imports: Vec::new(),
             deferred_inherits: Vec::new(),
             import_paths: HashMap::new(),
+            implicit_imports: Vec::new(),
             local_names: HashSet::new(),
         }
     }
@@ -491,6 +498,26 @@ impl<'src> FileVisitor<'src> {
                 }
             }
         }
+        self.settle_implicit_imports();
+    }
+
+    /// A path only suggests its package name. An explicit alias is certain, so
+    /// it wins; a name several imports may declare belongs to none of them.
+    fn settle_implicit_imports(&mut self) {
+        let implicit = std::mem::take(&mut self.implicit_imports);
+        for (name, path) in &implicit {
+            let contested = implicit
+                .iter()
+                .any(|(other, from)| from != path && may_declare(other, name));
+            let path = if contested {
+                UNSETTLED_IMPORT
+            } else {
+                path.as_str()
+            };
+            self.import_paths
+                .entry(name.clone())
+                .or_insert_with(|| path.to_owned());
+        }
     }
 
     fn record_import_spec(&mut self, spec: TsNode<'_>) {
@@ -507,11 +534,16 @@ impl<'src> FileVisitor<'src> {
         let path = spec
             .child_by_field_name("path")
             .map(|node| self.text(node).trim_matches(['"', '`']).to_owned());
+        let aliased = alias.is_some();
         let Some(pkg_name) = alias.or_else(|| path.as_deref().map(import_package_name)) else {
             return;
         };
         if let Some(path) = path.filter(|_| pkg_name != ".") {
-            self.import_paths.insert(pkg_name.clone(), path);
+            if aliased {
+                self.import_paths.insert(pkg_name.clone(), path);
+            } else {
+                self.implicit_imports.push((pkg_name.clone(), path));
+            }
         }
 
         self.deferred_imports
@@ -879,6 +911,14 @@ fn import_package_name(path: &str) -> String {
     }
 }
 
+/// Whether an import whose path implies `implied` may declare package `name`.
+/// `go-util` is no identifier, so that package is probably named `util`.
+fn may_declare(implied: &str, name: &str) -> bool {
+    implied
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .any(|part| part == name)
+}
+
 /// Returns true for Go built-in types that don't correspond to user-defined symbols.
 fn is_builtin_go_type(name: &str) -> bool {
     matches!(
@@ -992,6 +1032,33 @@ mod tests {
         let src =
             "package app\nimport \"example.com/x/go-billing\"\nfunc Bill() { billing.Validate() }";
         assert_eq!(call_targets(src), ["Validate"]);
+    }
+
+    #[test]
+    fn name_implied_by_several_imports_belongs_to_none() {
+        for (first, second) in [
+            ("x/a/util", "x/b/util"),
+            ("x/b/util", "x/a/util"),
+            ("x/a/util", "x/go-util"),
+            ("x/go-util", "x/a/util"),
+        ] {
+            // The local `Do` must not capture the call either.
+            let src = format!(
+                "package app\nimport (\n  \"{first}\"\n  \"{second}\"\n)\nfunc Do() {{}}\nfunc Run() {{ util.Do() }}"
+            );
+            assert_eq!(call_targets(&src), ["..Do"], "{first}, {second}");
+        }
+    }
+
+    #[test]
+    fn explicit_alias_wins_over_an_implied_name() {
+        for imports in [
+            "util \"x/b/util\"\n  \"x/a/util\"",
+            "\"x/a/util\"\n  util \"x/b/util\"",
+        ] {
+            let src = format!("package app\nimport (\n  {imports}\n)\nfunc Run() {{ util.Do() }}");
+            assert_eq!(call_targets(&src), ["x/b/util.Do"], "{imports}");
+        }
     }
 
     #[test]

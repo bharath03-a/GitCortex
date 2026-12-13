@@ -106,6 +106,68 @@ fn vendored_and_nested_module_imports_reach_their_own_copy() {
 }
 
 #[test]
+fn colliding_implicit_imports_are_never_resolved() {
+    let indexed = |imports: &str| {
+        let run = format!("package app\nimport (\n{imports}\n)\nfunc Run() {{ util.Do() }}\n");
+        indexed_calls(&[
+            ("go.mod", MODULE),
+            // Valid Go: `util` is only b/util, because a/util declares `autil`.
+            ("a/util/u.go", &function("autil", "Do")),
+            ("b/util/u.go", &function("util", "Do")),
+            ("app/a.go", &run),
+        ])
+    };
+    let (a, b) = ("\"example.com/fx/a/util\"", "\"example.com/fx/b/util\"");
+    for imports in [format!("{a}\n{b}"), format!("{b}\n{a}")] {
+        assert_eq!(
+            indexed(&imports),
+            [
+                "Run -> a/util/u.go (inferred)",
+                "Run -> b/util/u.go (inferred)"
+            ]
+        );
+    }
+    for imports in [format!("{a}\nutil {b}"), format!("util {b}\n{a}")] {
+        assert_eq!(indexed(&imports), ["Run -> b/util/u.go (resolved)"]);
+    }
+}
+
+#[test]
+fn standard_library_calls_resolve_only_inside_a_go_source_tree() {
+    let errors = function("errors", "New");
+    let run = caller("errors", "errors.New");
+    let indexed = |cmd: &str| {
+        let (module, file) = (format!("{cmd}/go.mod"), format!("{cmd}/x/m.go"));
+        indexed_calls(&[
+            ("src/go.mod", "module std\n"),
+            (&module, "module cmd\n"),
+            ("src/errors/errors.go", &errors),
+            ("src/fmt/p.go", &run),
+            (&file, &run),
+        ])
+    };
+    assert_eq!(
+        indexed("src/cmd"),
+        ["Run -> src/errors/errors.go (resolved)"; 2]
+    );
+    assert_eq!(indexed("tools/cmd"), [""; 0]);
+}
+
+#[test]
+fn remote_replacement_does_not_bind_to_a_local_namesake() {
+    let files = [
+        (
+            "go.mod",
+            "module example.com/fx\nreplace example.com/libs/auth => example.com/fork v1.0.0\n",
+        ),
+        ("libs/auth/go.mod", "module example.com/libs/auth\n"),
+        ("libs/auth/a.go", &function("auth", "Check")),
+        ("app/a.go", &caller("example.com/libs/auth", "auth.Check")),
+    ];
+    assert_eq!(indexed_calls(&files), [""; 0]);
+}
+
+#[test]
 fn package_calls_skip_methods_and_other_packages() {
     let method = "package auth\ntype S struct{}\nfunc (s S) Check() {}\nvar Check = func() {}\n";
     let files = [

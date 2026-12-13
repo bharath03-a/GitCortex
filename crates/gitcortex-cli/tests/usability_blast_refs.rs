@@ -170,6 +170,49 @@ fn unindexed_file_changes_are_reported_instead_of_no_changes() {
 }
 
 #[test]
+fn unassessed_files_are_never_an_all_clear_in_json() {
+    let f = Fixture::new();
+    f.init();
+    f.git(&["switch", "-c", "feat"]);
+    commit(&f, "schema.sql", "create table t (id int);\n");
+    f.init();
+    let blast = |head: &str, format: &str| {
+        let args = ["blast-radius", "--base", "main", "--head", head];
+        let o = f.run(&[&args[..], &["--format", format]].concat());
+        assert!(o.status.success(), "{}", message(&o));
+        String::from_utf8(o.stdout).unwrap()
+    };
+    let report =
+        |head: &str| -> serde_json::Value { serde_json::from_str(&blast(head, "json")).unwrap() };
+    let partial = serde_json::json!({
+        "state": "partial", "unassessed_file_count": 1,
+        "unassessed_files": ["schema.sql"], "truncated": false,
+    });
+
+    let unsupported_only = report("feat");
+    assert_eq!(unsupported_only["risk"], "UNKNOWN", "{unsupported_only}");
+    assert_eq!(unsupported_only["changed_count"], 0);
+    assert_eq!(unsupported_only["affected_callers"], serde_json::json!([]));
+    assert_eq!(unsupported_only["coverage"], partial);
+
+    let same = report("main");
+    assert_eq!(same["risk"], "NONE", "{same}");
+    assert_eq!(same["coverage"]["state"], "complete", "{same}");
+
+    commit(&f, "added.rs", "pub fn added() {}\n");
+    f.init();
+    let mixed = report("feat");
+    assert_ne!(mixed["changed_count"], 0, "{mixed}");
+    assert_eq!(mixed["risk"], "LOW", "{mixed}");
+    assert_eq!(mixed["coverage"], partial);
+    for format in ["text", "github-comment"] {
+        let shown = blast("feat", format);
+        assert!(shown.contains("Changed files not assessed"), "{shown}");
+        assert!(shown.contains("schema.sql"), "{shown}");
+    }
+}
+
+#[test]
 fn repository_controlled_names_are_inert_in_reports() {
     let f = Fixture::new();
     f.init();

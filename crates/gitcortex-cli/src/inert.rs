@@ -6,7 +6,7 @@
 pub fn plain(text: &str) -> String {
     text.chars().fold(String::new(), |mut out, ch| {
         let hidden = matches!(ch,
-            '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}');
+            '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}');
         if ch.is_control() || hidden {
             out.extend(ch.escape_default());
         } else {
@@ -43,8 +43,9 @@ mod tests {
 
     #[test]
     fn plain_text_has_no_control_or_reordering_characters() {
-        let out = plain(&format!("{HOSTILE}\u{202e}\u{9b}"));
-        assert!(!out.chars().any(|c| c.is_control() || c == '\u{202e}'));
+        let out = plain(&format!("{HOSTILE}\u{202e}\u{61c}\u{9b}"));
+        let reorders = |c| matches!(c, '\u{202e}' | '\u{61c}');
+        assert!(!out.chars().any(|c| c.is_control() || reorders(c)));
         assert!(out.starts_with("a\\n# x\\r\\u{1b}[31m"), "{out}");
         assert_eq!(plain("src/naïve file.rs"), "src/naïve file.rs");
     }
