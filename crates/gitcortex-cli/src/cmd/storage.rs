@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use clap::Subcommand;
-use gitcortex_mcp::mcp::branch_gc::GitKeepState;
+use gitcortex_mcp::mcp::branch_gc::{prune_stale_branches, GitKeepState};
 use gitcortex_store::{
     branch,
     kuzu::KuzuGraphStore,
@@ -266,7 +266,7 @@ fn run_gc(apply: bool) -> Result<()> {
     };
 
     let report = if apply {
-        store.prune_branches(&|entry| state.should_keep(entry))?
+        prune_stale_branches(&repo_root, &mut store, &state)?
     } else {
         store.plan_prune_branches(&|entry| state.should_keep(entry))?
     };

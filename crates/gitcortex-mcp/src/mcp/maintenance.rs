@@ -85,7 +85,7 @@ pub fn attempt_with_store<S>(
 }
 
 /// Error chains can carry repository paths in context; logs must not.
-fn failure_category(error: &anyhow::Error) -> String {
+pub fn failure_category(error: &anyhow::Error) -> String {
     match error.root_cause().downcast_ref::<std::io::Error>() {
         Some(io) => format!("branch cleanup failed: io {}", io.kind()),
         None => "branch cleanup failed".to_owned(),

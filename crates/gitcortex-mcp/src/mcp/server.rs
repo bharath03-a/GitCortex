@@ -12,6 +12,7 @@ use rmcp::ServiceExt;
 use tokio::io::AsyncReadExt;
 
 use crate::embeddings::{node_text, Embedder, SemanticIndex};
+use crate::mcp::branch_gc::{self, GitKeepState};
 use crate::mcp::maintenance;
 use crate::mcp::tools::{GitCortexServer, SemanticState};
 use gitcortex_core::store::GraphStore;
@@ -424,11 +425,33 @@ async fn attempt_branch_maintenance(
     deadline: std::time::Instant,
     gate: CleanupGate,
 ) -> maintenance::Outcome {
+    attempt_with_inventory(repo_root, store, deadline, gate, GitKeepState::load).await
+}
+
+/// `inventory` runs Git, which can stall, so it never runs under the store
+/// lock that client queries need.
+async fn attempt_with_inventory(
+    repo_root: PathBuf,
+    store: Arc<std::sync::Mutex<gitcortex_store::kuzu::KuzuGraphStore>>,
+    deadline: std::time::Instant,
+    gate: CleanupGate,
+    inventory: impl FnOnce(&Path) -> Result<GitKeepState> + Send + 'static,
+) -> maintenance::Outcome {
     run_cleanup(gate, move || {
+        let repo_id = branch::storage_repo_id(&repo_root);
+        if !gitcortex_store::meta::branch_gc_due_now(&repo_id) {
+            return maintenance::Outcome::SkippedNotDue;
+        }
+        let inventory = match inventory(&repo_root) {
+            Ok(inventory) => inventory,
+            Err(error) => {
+                return maintenance::Outcome::Failed(maintenance::failure_category(&error))
+            }
+        };
         maintenance::attempt_with_store(
             &store,
             |store| gitcortex_store::meta::branch_gc_due_now(store.repo_id()),
-            |store| maintain_branches(&repo_root, store, deadline),
+            |store| maintain_branches(&repo_root, store, &inventory, deadline),
         )
     })
     .await
@@ -491,19 +514,27 @@ fn log_maintenance(status: &maintenance::Status, next: Duration) {
 fn maintain_branches(
     repo_root: &Path,
     store: &mut gitcortex_store::kuzu::KuzuGraphStore,
+    inventory: &GitKeepState,
     deadline: std::time::Instant,
 ) -> Result<usize> {
-    maintain_branches_bounded(repo_root, store, MAX_BRANCH_DROPS_PER_RUN, deadline)
+    maintain_branches_bounded(
+        repo_root,
+        store,
+        inventory,
+        MAX_BRANCH_DROPS_PER_RUN,
+        deadline,
+    )
 }
 
 fn maintain_branches_bounded(
     repo_root: &Path,
     store: &mut gitcortex_store::kuzu::KuzuGraphStore,
+    inventory: &GitKeepState,
     max_drops: usize,
     deadline: std::time::Instant,
 ) -> Result<usize> {
     let (report, more) =
-        super::branch_gc::prune_stale_branches_bounded(repo_root, store, max_drops, deadline)?;
+        branch_gc::prune_stale_branches_bounded(repo_root, store, inventory, max_drops, deadline)?;
     // Stay due so the next run continues where this one stopped.
     if !more {
         gitcortex_store::meta::mark_branch_gc_now(store.repo_id())?;
@@ -735,6 +766,7 @@ mod tests {
             maintain_branches(
                 repo.path(),
                 &mut store,
+                &inventory(repo.path()),
                 std::time::Instant::now() + DEADLINE,
             )
             .expect("maintenance");
@@ -779,12 +811,148 @@ mod tests {
             let outcome = maintenance::attempt_with_store(
                 &context.store,
                 |_| panic!("due-ness is checked under the lock"),
-                |store| maintain_branches(repo.path(), store, std::time::Instant::now() + DEADLINE),
+                |store| {
+                    maintain_branches(
+                        repo.path(),
+                        store,
+                        &inventory(repo.path()),
+                        std::time::Instant::now() + DEADLINE,
+                    )
+                },
             );
             assert_eq!(outcome, maintenance::Outcome::SkippedBusy);
             assert!(held.last_indexed_sha("to-delete").unwrap().is_some());
             let repo_id = held.repo_id().to_owned();
             drop(held);
+            assert!(gitcortex_store::meta::branch_gc_due_now(&repo_id));
+        });
+    }
+
+    fn inventory(root: &Path) -> GitKeepState {
+        GitKeepState::load(root).expect("git inventory")
+    }
+
+    /// Run due cleanup on a repo whose `to-delete` is gone, calling `meanwhile`
+    /// after the inventory is taken and before the store is locked.
+    async fn cleanup_racing(
+        repo: &Arc<TempRepo>,
+        handler: &GitCortexServer,
+        meanwhile: impl FnOnce(&Path) + Send + 'static,
+    ) -> maintenance::Outcome {
+        attempt_with_inventory(
+            repo.path().to_owned(),
+            handler.store_context().store,
+            std::time::Instant::now() + DEADLINE,
+            cleanup_gate(),
+            |root| {
+                let state = GitKeepState::load(root)?;
+                meanwhile(root);
+                Ok(state)
+            },
+        )
+        .await
+    }
+
+    #[test]
+    fn branch_recreated_after_the_inventory_is_kept() {
+        run_async(|repo| async move {
+            let (handler, sha) = seed_stale_branch(repo.path());
+            let outcome = cleanup_racing(&repo, &handler, |root| {
+                git(root, &["branch", "to-delete"]);
+            })
+            .await;
+            assert_eq!(outcome, maintenance::Outcome::Completed { dropped: 0 });
+            assert_eq!(indexed_sha(&handler, "to-delete"), Some(sha));
+        });
+    }
+
+    #[test]
+    fn branch_checked_out_after_the_inventory_is_kept() {
+        run_async(|repo| async move {
+            let (handler, sha) = seed_stale_branch(repo.path());
+            let elsewhere = tempfile::tempdir().expect("tempdir");
+            let path = elsewhere.path().join("wt");
+            // An unborn branch exists only as a worktree's HEAD.
+            let outcome = cleanup_racing(&repo, &handler, move |root| {
+                let path = path.to_str().expect("utf-8 path");
+                git(root, &["worktree", "add", "--detach", path]);
+                let worktree = Path::new(path);
+                git(worktree, &["symbolic-ref", "HEAD", "refs/heads/to-delete"]);
+            })
+            .await;
+            assert_eq!(outcome, maintenance::Outcome::Completed { dropped: 0 });
+            assert_eq!(indexed_sha(&handler, "to-delete"), Some(sha));
+        });
+    }
+
+    #[test]
+    fn commit_detached_after_the_inventory_is_kept() {
+        run_async(|repo| async move {
+            let (handler, sha) = seed_stale_branch(repo.path());
+            let key = format!(
+                "detached_{}_{}",
+                branch::worktree_id(repo.path()),
+                &sha[..8]
+            );
+            {
+                let store = handler.store_context().store;
+                let mut store = store.lock().expect("store");
+                super::super::tree_jobs::apply_tree_index(repo.path(), &mut *store, &key, &sha)
+                    .expect("index snapshot");
+            }
+            let outcome = cleanup_racing(&repo, &handler, |root| {
+                git(root, &["switch", "--detach"]);
+            })
+            .await;
+            assert_eq!(outcome, maintenance::Outcome::Completed { dropped: 1 });
+            assert_eq!(indexed_sha(&handler, &key), Some(sha));
+        });
+    }
+
+    #[test]
+    fn unreadable_refs_after_the_inventory_drop_nothing() {
+        run_async(|repo| async move {
+            let (handler, sha) = seed_stale_branch(repo.path());
+            let outcome = cleanup_racing(&repo, &handler, |root| {
+                std::fs::remove_file(root.join(".git/HEAD")).expect("remove HEAD");
+            })
+            .await;
+            assert!(
+                matches!(outcome, maintenance::Outcome::Failed(_)),
+                "{outcome:?}"
+            );
+            assert_eq!(indexed_sha(&handler, "to-delete"), Some(sha));
+        });
+    }
+
+    #[test]
+    fn store_stays_free_while_git_stalls_and_a_timeout_drops_nothing() {
+        run_async(|repo| async move {
+            let (handler, sha) = seed_stale_branch(repo.path());
+            let (stalled_tx, stalled_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let cleanup = tokio::spawn(attempt_with_inventory(
+                repo.path().to_owned(),
+                handler.store_context().store,
+                std::time::Instant::now() + DEADLINE,
+                cleanup_gate(),
+                move |_| {
+                    let _ = stalled_tx.send(());
+                    let _ = release_rx.recv();
+                    Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into())
+                },
+            ));
+            stalled_rx.await.expect("git started");
+            let free = handler.store_context().store.try_lock().is_ok();
+            release_tx.send(()).expect("release");
+            let outcome = cleanup.await.expect("cleanup");
+            assert!(free, "store was locked while Git ran");
+            assert_eq!(
+                outcome,
+                maintenance::Outcome::Failed("branch cleanup failed: io timed out".to_owned())
+            );
+            assert_eq!(indexed_sha(&handler, "to-delete"), Some(sha));
+            let repo_id = branch::storage_repo_id(repo.path());
             assert!(gitcortex_store::meta::branch_gc_due_now(&repo_id));
         });
     }
@@ -1312,6 +1480,7 @@ mod tests {
             let dropped = maintain_branches_bounded(
                 repo.path(),
                 &mut store,
+                &inventory(repo.path()),
                 MAX_BRANCH_DROPS_PER_RUN,
                 std::time::Instant::now(),
             )
@@ -1343,6 +1512,7 @@ mod tests {
             let first = maintain_branches_bounded(
                 repo.path(),
                 &mut store,
+                &inventory(repo.path()),
                 2,
                 std::time::Instant::now() + DEADLINE,
             )
@@ -1352,6 +1522,7 @@ mod tests {
             let second = maintain_branches_bounded(
                 repo.path(),
                 &mut store,
+                &inventory(repo.path()),
                 2,
                 std::time::Instant::now() + DEADLINE,
             )

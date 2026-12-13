@@ -1,5 +1,15 @@
 //! Shared Git retention rules for daemon, hook, and manual branch GC.
-use std::{cell::Cell, collections::HashSet, path::Path, time::Instant};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashSet,
+    ffi::OsStr,
+    fs,
+    io::{self, Read},
+    path::Path,
+    process::{Command, Stdio},
+    sync::mpsc,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result};
 use gitcortex_store::{
@@ -14,14 +24,72 @@ struct GitOutput {
     stderr: Vec<u8>,
 }
 
-impl From<std::process::Output> for GitOutput {
-    fn from(out: std::process::Output) -> Self {
-        Self {
-            code: out.status.code(),
-            stdout: out.stdout,
-            stderr: out.stderr,
+/// Limit on collecting the whole Git inventory; past it nothing is deleted.
+const GIT_INVENTORY_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn git_timed_out() -> anyhow::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "git inventory timed out").into()
+}
+
+type PipeBytes = mpsc::Receiver<io::Result<Vec<u8>>>;
+
+fn read_pipe(mut pipe: impl Read + Send + 'static) -> PipeBytes {
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let result = pipe.read_to_end(&mut bytes).map(|_| bytes);
+        let _ = sender.send(result);
+    });
+    receiver
+}
+
+fn wait_for_git(
+    child: &mut std::process::Child,
+    stdout: &PipeBytes,
+    stderr: &PipeBytes,
+    deadline: Instant,
+) -> Result<GitOutput> {
+    let receive = |pipe: &PipeBytes| -> Result<Vec<u8>> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        Ok(pipe.recv_timeout(left).map_err(|_| git_timed_out())??)
+    };
+    let (stdout, stderr) = (receive(stdout)?, receive(stderr)?);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(GitOutput {
+                code: status.code(),
+                stdout,
+                stderr,
+            });
         }
+        if Instant::now() >= deadline {
+            return Err(git_timed_out());
+        }
+        std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// Run Git, never blocking past `deadline` even if a helper keeps its pipes open.
+fn run_git(program: &OsStr, root: &Path, args: &[&str], deadline: Instant) -> Result<GitOutput> {
+    let mut child = Command::new(program)
+        .args(args)
+        .env("LC_ALL", "C")
+        .env("LANGUAGE", "C")
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("start git")?;
+    let stdout = read_pipe(child.stdout.take().context("git stdout")?);
+    let stderr = read_pipe(child.stderr.take().context("git stderr")?);
+    let result = wait_for_git(&mut child, &stdout, &stderr, deadline);
+    if result.is_err() {
+        let _ = child.kill();
+        // Reap off-thread: a process stuck in the kernel may not die promptly.
+        std::thread::spawn(move || child.wait());
+    }
+    result
 }
 
 const BRANCH_REF: &str = "branch refs/heads/";
@@ -45,35 +113,29 @@ pub struct GitKeepState {
 }
 
 impl GitKeepState {
+    /// Collect the inventory by running Git. Call this without the store lock.
     pub fn load(repo_root: &Path) -> Result<Self> {
-        let refs_out = std::process::Command::new("git")
-            .args(["for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads"])
-            .current_dir(repo_root)
-            .output()
+        Self::load_with(OsStr::new("git"), repo_root, GIT_INVENTORY_TIMEOUT)
+    }
+
+    pub(crate) fn load_with(program: &OsStr, repo_root: &Path, timeout: Duration) -> Result<Self> {
+        let deadline = Instant::now() + timeout;
+        let git = |args: &[&str]| run_git(program, repo_root, args, deadline);
+        let refs = git(&["for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads"])
             .context("git for-each-ref failed")?;
-        if !refs_out.status.success() {
+        if refs.code != Some(0) {
             anyhow::bail!("git for-each-ref refs/heads failed");
         }
-        let local_branches: HashSet<String> = String::from_utf8(refs_out.stdout)?
+        let local_branches: HashSet<String> = String::from_utf8(refs.stdout)?
             .lines()
             .filter(|l| !l.is_empty())
             .map(ToOwned::to_owned)
             .collect();
 
-        let wt_out = std::process::Command::new("git")
-            .args(["worktree", "list", "--porcelain", "-z"])
-            .env("LC_ALL", "C")
-            .env("LANGUAGE", "C")
-            .current_dir(repo_root)
-            .output()
-            .context("git worktree list failed")?;
-        Self::from_inventory(local_branches, &wt_out.into(), || {
-            std::process::Command::new("git")
-                .args(["worktree", "list", "--porcelain"])
-                .current_dir(repo_root)
-                .output()
-                .map(Into::into)
-                .context("legacy git worktree list failed")
+        let worktrees =
+            git(&["worktree", "list", "--porcelain", "-z"]).context("git worktree list failed")?;
+        Self::from_inventory(local_branches, &worktrees, || {
+            git(&["worktree", "list", "--porcelain"]).context("legacy git worktree list failed")
         })
     }
 
@@ -187,12 +249,75 @@ impl GitKeepState {
     }
 }
 
+/// Branches and checkouts as they are now, read without starting Git so it is
+/// safe under the store lock.
+struct CurrentRefs {
+    branches: GitKeepState,
+    detached: Vec<String>,
+}
+
+impl CurrentRefs {
+    fn read(repo_root: &Path) -> Result<Self> {
+        let repo = git2::Repository::open(repo_root)?;
+        let mut local_branches = HashSet::new();
+        for branch in repo.branches(Some(git2::BranchType::Local))? {
+            let (branch, _) = branch?;
+            local_branches.insert(String::from_utf8(branch.name_bytes()?.to_vec())?);
+        }
+
+        // HEAD can name a branch with no commit yet, or spell one differently.
+        let mut heads = vec![repo.commondir().join("HEAD")];
+        match fs::read_dir(repo.commondir().join("worktrees")) {
+            Ok(entries) => {
+                for entry in entries {
+                    heads.push(entry?.path().join("HEAD"));
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let mut detached = Vec::new();
+        for head in heads {
+            let head = fs::read_to_string(head)?;
+            match head.trim().strip_prefix("ref:") {
+                Some(target) => {
+                    local_branches.extend(
+                        target
+                            .trim()
+                            .strip_prefix("refs/heads/")
+                            .map(ToOwned::to_owned),
+                    );
+                }
+                None => detached.push(head.trim().to_owned()),
+            }
+        }
+        Ok(Self {
+            branches: GitKeepState {
+                local_branches,
+                preserve_detached: false,
+                detached_heads: Vec::new(),
+            },
+            detached,
+        })
+    }
+
+    /// A detached snapshot is kept for any worktree at its commit.
+    fn should_keep(&self, entry: &BranchEntry) -> bool {
+        let short_sha = entry.name.rsplit('_').next().unwrap_or(&entry.name);
+        self.branches.should_keep(entry)
+            || (entry.kind == BranchKind::Detached
+                && self.detached.iter().any(|sha| sha.starts_with(short_sha)))
+    }
+}
+
+/// Drop the branches that are stale both in `inventory`, collected before the
+/// store was locked, and in the repository immediately before each drop.
 pub fn prune_stale_branches(
     repo_root: &Path,
     store: &mut KuzuGraphStore,
+    inventory: &GitKeepState,
 ) -> Result<BranchGcReport> {
-    let state = GitKeepState::load(repo_root)?;
-    Ok(store.prune_branches(&|entry| state.should_keep(entry))?)
+    prune_confirmed(repo_root, store, inventory, || true)
 }
 
 /// Prune at most `max_drops` stale branches, starting no drop after
@@ -200,24 +325,46 @@ pub fn prune_stale_branches(
 pub fn prune_stale_branches_bounded(
     repo_root: &Path,
     store: &mut KuzuGraphStore,
+    inventory: &GitKeepState,
     max_drops: usize,
     deadline: Instant,
 ) -> Result<(BranchGcReport, bool)> {
-    let state = GitKeepState::load(repo_root)?;
     let dropping = Cell::new(0usize);
     let deferred = Cell::new(false);
-    let report = store.prune_branches(&|entry| {
-        if state.should_keep(entry) {
-            return true;
-        }
+    let report = prune_confirmed(repo_root, store, inventory, || {
         if dropping.get() >= max_drops || Instant::now() >= deadline {
             deferred.set(true);
-            return true;
+            return false;
         }
         dropping.set(dropping.get() + 1);
-        false
+        true
     })?;
     Ok((report, deferred.get()))
+}
+
+fn prune_confirmed(
+    repo_root: &Path,
+    store: &mut KuzuGraphStore,
+    inventory: &GitKeepState,
+    may_drop: impl Fn() -> bool,
+) -> Result<BranchGcReport> {
+    let unreadable = RefCell::new(None);
+    let report = store.prune_branches(&|entry| {
+        if inventory.should_keep(entry) || unreadable.borrow().is_some() {
+            return true;
+        }
+        match CurrentRefs::read(repo_root) {
+            Ok(now) => now.should_keep(entry) || !may_drop(),
+            Err(error) => {
+                unreadable.replace(Some(error));
+                true
+            }
+        }
+    })?;
+    match unreadable.into_inner() {
+        Some(error) => Err(error.context("could not recheck Git before dropping a branch")),
+        None => Ok(report),
+    }
 }
 
 #[cfg(test)]
@@ -254,6 +401,24 @@ mod tests {
 
     fn no_legacy() -> Result<GitOutput> {
         panic!("legacy listing must not run")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stalled_git_times_out_even_if_a_helper_holds_its_pipes() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let git = dir.path().join("git");
+        fs::write(&git, "#!/bin/sh\nsleep 20\n").expect("script");
+        fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).expect("mode");
+        let start = Instant::now();
+        let error =
+            GitKeepState::load_with(git.as_os_str(), dir.path(), Duration::from_millis(200))
+                .err()
+                .expect("must time out");
+        assert!(start.elapsed() < Duration::from_secs(10));
+        let io = error.root_cause().downcast_ref::<io::Error>();
+        assert_eq!(io.map(io::Error::kind), Some(io::ErrorKind::TimedOut));
     }
 
     #[test]
