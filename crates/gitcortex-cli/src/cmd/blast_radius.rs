@@ -42,6 +42,12 @@ pub fn run(base: String, head: String, depth: u8, format: BlastFormat) -> Result
                 index.indexed_revision.as_deref().unwrap_or("nothing"),
             )));
         }
+        // `ready` also covers edits `gcx serve` verified; those are not `oid`.
+        if store.working_tree_dirty(branch)? {
+            return Err(anyhow::Error::new(CliExit::NotReady).context(format!(
+                "index on branch '{branch}' includes uncommitted edits, so it does not describe {oid}; commit or revert them, run `gcx init`, and retry"
+            )));
+        }
     }
 
     let Impact {

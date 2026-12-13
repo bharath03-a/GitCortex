@@ -486,6 +486,63 @@ fn generated_hooks_run_successfully() {
 }
 
 #[test]
+fn blast_radius_refuses_a_graph_holding_uncommitted_edits() {
+    let fixture = Fixture::indexed();
+    let repo = fixture.repo.path();
+    let init = || {
+        let output = fixture
+            .gcx()
+            .args(["init", "--editor", "none"])
+            .output()
+            .expect("gcx init");
+        assert!(output.status.success(), "{output:?}");
+    };
+    git(repo, &["add", "-A"]);
+    git(repo, &["commit", "-qm", "generated files"]);
+    git(repo, &["switch", "-q", "-c", "base"]);
+    init();
+    git(repo, &["switch", "-q", "-c", "feat"]);
+    std::fs::write(repo.join("main.rs"), "fn main() { run() }\n").expect("edit");
+    git(repo, &["commit", "-qam", "feature"]);
+    init();
+    let blast = || {
+        fixture
+            .gcx()
+            .args(["blast-radius", "--base", "base", "--head", "HEAD"])
+            .output()
+            .expect("blast radius")
+    };
+    let committed = blast();
+    assert!(committed.status.success(), "{committed:?}");
+    assert!(String::from_utf8_lossy(&committed.stdout).contains("Changed: 1"));
+
+    // Undo the committed change without committing, and let the watcher index it.
+    std::fs::write(repo.join("main.rs"), "fn main() {}\n").expect("undo");
+    let mut client = fixture.client();
+    client.initialize_and_list_tools();
+    let overlay = fixture.repo_data_dir().join("feat.overlay");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !overlay.exists() {
+        assert!(Instant::now() < deadline, "watcher never indexed the edit");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    client.close();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let output = loop {
+        let output = blast();
+        let busy = String::from_utf8_lossy(&output.stderr).contains("graph is busy");
+        if !busy || Instant::now() > deadline {
+            break output;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let text = String::from_utf8_lossy(&output.stderr);
+    assert!(text.contains("uncommitted edits"), "{text}");
+}
+
+#[test]
 fn exact_blast_radius_matches_cli_in_both_mcp_modes() {
     let repo = tempfile::tempdir().expect("repo tempdir");
     let data = tempfile::tempdir().expect("data tempdir");
