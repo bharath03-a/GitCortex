@@ -30,12 +30,13 @@ let requests: string[];
 
 const respond = (value: unknown) => Promise.resolve(new Response(JSON.stringify(value)));
 const manifestWith =
-  (readiness: unknown, snapshot = "abc"): Manifest =>
+  (readiness: unknown, snapshot = "abc", epoch = 1): Manifest =>
   () =>
     respond({
       branch: "main",
       repo_name: "repo",
       snapshot,
+      epoch,
       readiness,
       total_nodes: 1,
       total_edges: 0,
@@ -87,6 +88,7 @@ beforeEach(() => {
         return respond({
           branch: "main",
           snapshot: "abc",
+          epoch: 1,
           offset: 0,
           count: 1,
           next_offset: null,
@@ -149,6 +151,14 @@ describe("open viewer readiness", () => {
   it("flags a graph replaced behind the open page even if the new one is ready", async () => {
     await openCleanViewer();
     manifest = manifestWith(READY, "def");
+    fireEvent.focus(window);
+    await advance(0);
+    expect(notice()).toBe("Graph not current (stale)");
+  });
+
+  it("flags a graph re-indexed at the same commit", async () => {
+    await openCleanViewer();
+    manifest = manifestWith(READY, "abc", 2);
     fireEvent.focus(window);
     await advance(0);
     expect(notice()).toBe("Graph not current (stale)");

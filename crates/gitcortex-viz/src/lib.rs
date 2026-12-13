@@ -492,12 +492,13 @@ async fn graph_manifest_handler(
             let stats = store.graph_stats(&branch_for_query)?;
             let snapshot = store.last_indexed_sha(&branch_for_query)?;
             let readiness = (s.check_readiness)(&s.repo_root, store, &branch_for_query);
-            Ok((stats, snapshot, readiness))
+            let epoch = store.mutation_epoch(&branch_for_query)?;
+            Ok((stats, snapshot, epoch, readiness))
         })
     })
     .await;
 
-    let (stats, snapshot, readiness) = match result {
+    let (stats, snapshot, epoch, readiness) = match result {
         Ok(value) => value,
         Err(error) => return error,
     };
@@ -511,6 +512,7 @@ async fn graph_manifest_handler(
         "branch": branch,
         "repo_name": repo_name,
         "snapshot": snapshot,
+        "epoch": epoch,
         "readiness": readiness,
         "total_nodes": stats.total_nodes,
         "total_edges": stats.total_edges,
@@ -535,12 +537,13 @@ async fn graph_nodes_handler(
         with_locked_store(&s, |store| {
             let nodes = store.list_nodes_page(&branch_for_query, offset, limit)?;
             let snapshot = store.last_indexed_sha(&branch_for_query)?;
-            Ok((nodes, snapshot))
+            let epoch = store.mutation_epoch(&branch_for_query)?;
+            Ok((nodes, snapshot, epoch))
         })
     })
     .await;
 
-    let (nodes, snapshot) = match result {
+    let (nodes, snapshot, epoch) = match result {
         Ok(value) => value,
         Err(error) => return error,
     };
@@ -548,6 +551,7 @@ async fn graph_nodes_handler(
     Json(json!({
         "branch": branch,
         "snapshot": snapshot,
+        "epoch": epoch,
         "offset": offset,
         "count": count,
         "next_offset": (count == limit).then_some(offset.saturating_add(count)),
@@ -569,12 +573,13 @@ async fn graph_edges_handler(
         with_locked_store(&s, |store| {
             let edges = store.list_edges_page(&branch_for_query, offset, limit)?;
             let snapshot = store.last_indexed_sha(&branch_for_query)?;
-            Ok((edges, snapshot))
+            let epoch = store.mutation_epoch(&branch_for_query)?;
+            Ok((edges, snapshot, epoch))
         })
     })
     .await;
 
-    let (edges, snapshot) = match result {
+    let (edges, snapshot, epoch) = match result {
         Ok(value) => value,
         Err(error) => return error,
     };
@@ -594,6 +599,7 @@ async fn graph_edges_handler(
     Json(json!({
         "branch": branch,
         "snapshot": snapshot,
+        "epoch": epoch,
         "offset": offset,
         "count": count,
         "next_offset": (count == limit).then_some(offset.saturating_add(count)),

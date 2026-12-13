@@ -41,6 +41,8 @@ export interface GraphManifest {
   branch: string;
   repo_name: string;
   snapshot: string | null;
+  /** Changes whenever the graph does, even at the same commit. */
+  epoch?: number;
   readiness?: GraphReadiness;
   total_nodes: number;
   total_edges: number;
@@ -54,6 +56,8 @@ export interface GraphLoadProgress {
   stage: "nodes" | "edges" | "complete";
   repoName: string;
   snapshot: string | null;
+  /** Changes whenever the graph does, even at the same commit. */
+  epoch?: number;
   readiness?: GraphReadiness;
   loadedNodes: number;
   loadedEdges: number;
@@ -64,6 +68,8 @@ export interface GraphLoadProgress {
 interface NodePage {
   branch: string;
   snapshot: string | null;
+  /** Changes whenever the graph does, even at the same commit. */
+  epoch?: number;
   offset: number;
   count: number;
   next_offset: number | null;
@@ -73,6 +79,8 @@ interface NodePage {
 interface EdgePage {
   branch: string;
   snapshot: string | null;
+  /** Changes whenever the graph does, even at the same commit. */
+  epoch?: number;
   offset: number;
   count: number;
   next_offset: number | null;
@@ -87,8 +95,14 @@ async function fetchJson<T>(url: string, signal?: AbortSignal): Promise<T> {
   return value;
 }
 
-function assertSnapshot(expected: string | null, actual: string | null) {
-  if (expected !== actual) {
+type GraphVersion = Pick<GraphManifest, "snapshot" | "epoch">;
+
+export function isSameGraph(a: GraphVersion, b: GraphVersion) {
+  return a.snapshot === b.snapshot && a.epoch === b.epoch;
+}
+
+function assertSameGraph(expected: GraphVersion, actual: GraphVersion) {
+  if (!isSameGraph(expected, actual)) {
     throw new Error(
       "The graph changed while it was loading. Refreshing it from a new snapshot is required.",
     );
@@ -118,7 +132,7 @@ export async function loadGraphData(
       `/api/graph/nodes?${new URLSearchParams({ branch, offset: String(offset), limit: String(chunk) })}`,
       signal,
     );
-    assertSnapshot(manifest.snapshot, page.snapshot);
+    assertSameGraph(manifest, page);
     nodes.push(...page.nodes);
     onProgress(
       { nodes: nodes.slice(), edges },
@@ -126,6 +140,7 @@ export async function loadGraphData(
         stage: "nodes",
         repoName: manifest.repo_name,
         snapshot: manifest.snapshot,
+        epoch: manifest.epoch,
         readiness: manifest.readiness,
         loadedNodes: nodes.length,
         loadedEdges: 0,
@@ -140,7 +155,7 @@ export async function loadGraphData(
       `/api/graph/edges?${new URLSearchParams({ branch, offset: String(offset), limit: String(chunk) })}`,
       signal,
     );
-    assertSnapshot(manifest.snapshot, page.snapshot);
+    assertSameGraph(manifest, page);
     edges.push(...page.edges);
     onProgress(
       { nodes, edges: edges.slice() },
@@ -148,6 +163,7 @@ export async function loadGraphData(
         stage: "edges",
         repoName: manifest.repo_name,
         snapshot: manifest.snapshot,
+        epoch: manifest.epoch,
         readiness: manifest.readiness,
         loadedNodes: nodes.length,
         loadedEdges: edges.length,
@@ -162,6 +178,7 @@ export async function loadGraphData(
     stage: "complete",
     repoName: manifest.repo_name,
     snapshot: manifest.snapshot,
+    epoch: manifest.epoch,
     readiness: manifest.readiness,
     loadedNodes: nodes.length,
     loadedEdges: edges.length,

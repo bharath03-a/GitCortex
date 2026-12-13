@@ -1,5 +1,10 @@
 import { useEffect, useState } from "react";
-import { fetchGraphManifest, type GraphLoadProgress, type GraphReadiness } from "../api";
+import {
+  fetchGraphManifest,
+  isSameGraph,
+  type GraphLoadProgress,
+  type GraphReadiness,
+} from "../api";
 
 export const READINESS_INTERVAL_MS = 30_000;
 export const READINESS_TIMEOUT_MS = 10_000;
@@ -24,6 +29,7 @@ export function useReadiness(
   const [checked, setChecked] = useState<{ readiness?: GraphReadiness } | null>(null);
   const loaded = progress !== null;
   const snapshot = progress?.snapshot ?? null;
+  const epoch = progress?.epoch;
 
   useEffect(() => {
     if (!branch || !loaded) return;
@@ -38,7 +44,7 @@ export function useReadiness(
       let readiness: GraphReadiness | undefined = CHECK_FAILED;
       try {
         const manifest = await fetchGraphManifest(branch, controller.signal);
-        readiness = manifest.snapshot === snapshot ? manifest.readiness : REPLACED;
+        readiness = isSameGraph(manifest, { snapshot, epoch }) ? manifest.readiness : REPLACED;
       } catch {
         // Reported to the user through CHECK_FAILED.
       } finally {
@@ -59,7 +65,7 @@ export function useReadiness(
       window.removeEventListener("focus", check);
       document.removeEventListener("visibilitychange", check);
     };
-  }, [branch, loaded, snapshot]);
+  }, [branch, loaded, snapshot, epoch]);
 
   return checked ? checked.readiness : progress?.readiness;
 }

@@ -268,3 +268,20 @@ fn tag_named_like_the_branch_does_not_hide_a_stale_graph() {
     commit_without_hooks(&f);
     server.assert_state("stale");
 }
+
+#[test]
+fn reindexing_the_same_commit_changes_the_graph_epoch() {
+    let f = Fixture::new();
+    f.init();
+    let before = Server::start(&f, &[]).get("/api/graph/manifest");
+    make_dirty(&f);
+    f.init();
+    let server = Server::start(&f, &[]);
+    let after = server.get("/api/graph/manifest");
+    assert_eq!(after["snapshot"], before["snapshot"]);
+    assert!(after["epoch"].is_u64(), "{after}");
+    assert_ne!(after["epoch"], before["epoch"]);
+    for path in ["/api/graph/nodes", "/api/graph/edges"] {
+        assert_eq!(server.get(path)["epoch"], after["epoch"], "{path}");
+    }
+}
