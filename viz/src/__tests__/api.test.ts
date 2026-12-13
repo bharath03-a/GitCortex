@@ -30,6 +30,7 @@ describe("loadGraphData", () => {
       {
         branch: "main",
         snapshot: "abc",
+        readiness: { state: "stale", next_action: "run gcx hook" },
         total_nodes: 2,
         total_edges: 1,
         nodes_by_kind: [["function", 2]],
@@ -51,14 +52,17 @@ describe("loadGraphData", () => {
     const fetchMock = vi.fn(() => Promise.resolve(jsonResponse(responses.shift())));
     vi.stubGlobal("fetch", fetchMock);
     const progress: string[] = [];
+    const states = new Set<string | undefined>();
 
     const graph = await loadGraphData("main", (_partial, update) => {
       progress.push(`${update.stage}:${update.loadedNodes}:${update.loadedEdges}`);
+      states.add(update.readiness?.state);
     });
 
     expect(graph.nodes.map((item) => item.id)).toEqual(["a", "b"]);
     expect(graph.edges).toHaveLength(1);
     expect(progress).toEqual(["nodes:1:0", "nodes:2:0", "edges:2:1", "complete:2:1"]);
+    expect([...states]).toEqual(["stale"]);
     expect(fetchMock).toHaveBeenCalledTimes(4);
   });
 

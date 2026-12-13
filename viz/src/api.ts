@@ -31,10 +31,16 @@ export async function fetchGraphData(): Promise<GraphData> {
   return r.json();
 }
 
+export interface GraphReadiness {
+  state: string;
+  next_action: string;
+}
+
 export interface GraphManifest {
   branch: string;
   repo_name: string;
   snapshot: string | null;
+  readiness?: GraphReadiness;
   total_nodes: number;
   total_edges: number;
   nodes_by_kind: [string, number][];
@@ -47,6 +53,7 @@ export interface GraphLoadProgress {
   stage: "nodes" | "edges" | "complete";
   repoName: string;
   snapshot: string | null;
+  readiness?: GraphReadiness;
   loadedNodes: number;
   loadedEdges: number;
   totalNodes: number;
@@ -118,6 +125,7 @@ export async function loadGraphData(
         stage: "nodes",
         repoName: manifest.repo_name,
         snapshot: manifest.snapshot,
+        readiness: manifest.readiness,
         loadedNodes: nodes.length,
         loadedEdges: 0,
         totalNodes: manifest.total_nodes,
@@ -139,6 +147,7 @@ export async function loadGraphData(
         stage: "edges",
         repoName: manifest.repo_name,
         snapshot: manifest.snapshot,
+        readiness: manifest.readiness,
         loadedNodes: nodes.length,
         loadedEdges: edges.length,
         totalNodes: manifest.total_nodes,
@@ -152,6 +161,7 @@ export async function loadGraphData(
     stage: "complete",
     repoName: manifest.repo_name,
     snapshot: manifest.snapshot,
+    readiness: manifest.readiness,
     loadedNodes: nodes.length,
     loadedEdges: edges.length,
     totalNodes: manifest.total_nodes,

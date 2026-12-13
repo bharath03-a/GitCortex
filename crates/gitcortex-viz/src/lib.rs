@@ -17,7 +17,7 @@ use gitcortex_core::{
     store::GraphStore,
 };
 use gitcortex_store::kuzu::KuzuGraphStore;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 static VIZ_INDEX: &[u8] = include_bytes!("../dist-viz/index.html");
@@ -71,12 +71,28 @@ struct AppState {
     store: std::sync::Mutex<KuzuGraphStore>,
     branch: String,
     repo_root: PathBuf,
+    check_readiness: ReadinessCheck,
 }
 
-pub fn run(branch: String, port: u16, format: VizFormat) -> Result<()> {
-    let repo_root = repo_root()?;
-    let store = KuzuGraphStore::open_for_viz(&repo_root).context("failed to open graph store")?;
+/// Whether the served graph matches the repository, as judged by the caller.
+#[derive(Debug, Serialize)]
+pub struct GraphReadiness {
+    pub state: &'static str,
+    pub next_action: String,
+}
 
+/// Supplied by the caller because the readiness logic lives in `gitcortex-mcp`,
+/// which this crate does not depend on.
+pub type ReadinessCheck = fn(&std::path::Path, &dyn GraphStore, &str) -> GraphReadiness;
+
+pub fn run(
+    repo_root: PathBuf,
+    store: KuzuGraphStore,
+    branch: String,
+    port: u16,
+    format: VizFormat,
+    check_readiness: ReadinessCheck,
+) -> Result<()> {
     match format {
         VizFormat::Dot => {
             let dot = export::to_dot(&export::resolve_scope(
@@ -123,6 +139,7 @@ pub fn run(branch: String, port: u16, format: VizFormat) -> Result<()> {
                 store: std::sync::Mutex::new(store),
                 branch,
                 repo_root,
+                check_readiness,
             });
 
             // Multi-thread runtime so spawn_blocking has a real worker pool to fall back to.
@@ -404,12 +421,13 @@ async fn data_handler(State(state): State<Arc<AppState>>) -> Json<Value> {
         with_locked_store(&s, |store| {
             let nodes = store.list_all_nodes(&s.branch)?;
             let edges = store.list_all_edges(&s.branch)?;
-            Ok((nodes, edges))
+            let readiness = (s.check_readiness)(&s.repo_root, store, &s.branch);
+            Ok((nodes, edges, readiness))
         })
     })
     .await;
 
-    let (nodes, edges) = match result {
+    let (nodes, edges, readiness) = match result {
         Ok(v) => v,
         Err(j) => return j,
     };
@@ -427,7 +445,7 @@ async fn data_handler(State(state): State<Arc<AppState>>) -> Json<Value> {
         })
         .collect();
 
-    Json(json!({ "nodes": nodes_json, "edges": edges_json }))
+    Json(json!({ "nodes": nodes_json, "edges": edges_json, "readiness": readiness }))
 }
 
 // ─── /api/* ───────────────────────────────────────────────────────────────────
@@ -471,12 +489,13 @@ async fn graph_manifest_handler(
         with_locked_store(&s, |store| {
             let stats = store.graph_stats(&branch_for_query)?;
             let snapshot = store.last_indexed_sha(&branch_for_query)?;
-            Ok((stats, snapshot))
+            let readiness = (s.check_readiness)(&s.repo_root, store, &branch_for_query);
+            Ok((stats, snapshot, readiness))
         })
     })
     .await;
 
-    let (stats, snapshot) = match result {
+    let (stats, snapshot, readiness) = match result {
         Ok(value) => value,
         Err(error) => return error,
     };
@@ -490,6 +509,7 @@ async fn graph_manifest_handler(
         "branch": branch,
         "repo_name": repo_name,
         "snapshot": snapshot,
+        "readiness": readiness,
         "total_nodes": stats.total_nodes,
         "total_edges": stats.total_edges,
         "nodes_by_kind": stats.nodes_by_kind,
@@ -1136,42 +1156,10 @@ async fn list_local_branches_async() -> Result<Vec<String>> {
 
 // ─── DOT export (sync — called from `run` before tokio runtime exists) ────────
 
-fn repo_root_in(dir: Option<&std::path::Path>) -> Result<PathBuf> {
-    let mut cmd = std::process::Command::new("git");
-    cmd.args(["rev-parse", "--show-toplevel"]);
-    if let Some(d) = dir {
-        cmd.current_dir(d);
-    }
-    let out = cmd.output().context("git rev-parse failed")?;
-    let root = String::from_utf8(out.stdout)?.trim().to_owned();
-    if !out.status.success() || root.is_empty() {
-        anyhow::bail!("not inside a git repository; cd <repository> and retry");
-    }
-    Ok(PathBuf::from(root))
-}
-
-fn repo_root() -> Result<PathBuf> {
-    repo_root_in(None)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::export::formats::{cypher_id, cypher_str, escape_script_payload, svg_escape};
-
-    #[test]
-    fn repo_root_rejects_outside_git_repository() {
-        let dir =
-            std::env::temp_dir().join(format!("gitcortex-viz-outside-repo-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let err = repo_root_in(Some(&dir)).expect_err("non-git dir must fail");
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(
-            err.to_string().contains("cd <repository>"),
-            "unexpected error: {err}"
-        );
-    }
 
     #[test]
     fn html_help_discloses_cdn_dependency() {

@@ -1,0 +1,39 @@
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use gitcortex_core::store::GraphStore;
+use gitcortex_mcp::mcp::readiness;
+use gitcortex_store::kuzu::KuzuGraphStore;
+use gitcortex_viz::{GraphReadiness, VizFormat};
+
+use crate::{cmd::init::helpers::repo_root, exit::CliExit};
+
+pub fn run(branch: String, port: u16, format: VizFormat, allow_stale: bool) -> Result<()> {
+    let repo_root = repo_root()?;
+    let store = KuzuGraphStore::open_for_viz(&repo_root).context("failed to open graph store")?;
+    let GraphReadiness { state, next_action } = inspect(&repo_root, &store, &branch);
+    if state != "ready" {
+        if !allow_stale {
+            return Err(anyhow::Error::new(CliExit::NotReady).context(format!(
+                "index is {state} on branch '{branch}': {next_action} (pass --allow-stale to visualise anyway)"
+            )));
+        }
+        eprintln!(
+            "warning: visualising with index state '{state}' on branch '{branch}' ({next_action})"
+        );
+    }
+    gitcortex_viz::run(repo_root, store, branch, port, format, inspect)
+}
+
+fn inspect(repo_root: &Path, store: &dyn GraphStore, branch: &str) -> GraphReadiness {
+    let index = readiness::inspect(repo_root, store, branch);
+    let next_action = match index.state {
+        // The shared text assumes working-tree edits; a failed apply leaves a clean tree.
+        "unverified" => "Commit or revert source edits; if the working tree is already clean, run gcx init to repair the graph.".to_owned(),
+        _ => index.next_action,
+    };
+    GraphReadiness {
+        state: index.state,
+        next_action,
+    }
+}

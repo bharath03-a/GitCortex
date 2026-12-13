@@ -1,5 +1,5 @@
 import { GitBranch, Network, Waypoints } from "lucide-react";
-import type { GraphData, RawNode } from "../api";
+import type { GraphData, GraphReadiness, RawNode } from "../api";
 import type { DiffOverlay } from "../hooks/useBranchDiff";
 
 interface Props {
@@ -7,10 +7,18 @@ interface Props {
   selected: RawNode | null;
   activeBranch: string | null;
   lastSha: string | null;
+  readiness?: GraphReadiness;
   diffOverlay: DiffOverlay | null;
 }
 
-export function StatusBar({ data, selected, activeBranch, lastSha, diffOverlay }: Props) {
+export function StatusBar({
+  data,
+  selected,
+  activeBranch,
+  lastSha,
+  readiness,
+  diffOverlay,
+}: Props) {
   return (
     <footer className="flex min-h-9 flex-wrap gap-2 py-2 shrink-0 items-center justify-between border-t border-(--color-border-subtle) bg-(--color-void-deep) px-4 text-ui-xs text-(--color-text-muted)">
       <div className="flex min-w-0 items-center gap-3">
@@ -38,6 +46,11 @@ export function StatusBar({ data, selected, activeBranch, lastSha, diffOverlay }
               {activeBranch}
               {lastSha ? ` @ ${lastSha.slice(0, 7)}` : ""}
             </span>
+          </span>
+        )}
+        {readiness && readiness.state !== "ready" && (
+          <span role="status" title={readiness.next_action} className="text-(--color-warn)">
+            Graph not current ({readiness.state})
           </span>
         )}
         {diffOverlay && (

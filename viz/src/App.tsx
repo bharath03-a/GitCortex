@@ -643,6 +643,7 @@ export default function App() {
         selected={selected}
         activeBranch={activeBranch}
         lastSha={lastSha}
+        readiness={loadProgress?.readiness}
         diffOverlay={diffOverlay}
       />
       {searchOpen && (
