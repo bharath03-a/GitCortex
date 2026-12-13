@@ -57,11 +57,15 @@ pub fn run(base: String, head: String, depth: u8, format: BlastFormat) -> Result
     } = analyze(&store, &base_key, &head_key, depth)?;
 
     if changed_nodes.is_empty() {
+        let unindexed = changed_files(&repo_root, &base_oid, &head_oid)?;
         match format {
-            BlastFormat::Text => println!("No changes between {base} and {head}."),
-            BlastFormat::GithubComment => {
-                println!("## Blast Radius\n\nNo changes detected between `{base}` and `{head}`.")
+            BlastFormat::Text => {
+                println!("{}", no_symbol_changes(&base, &head, &unindexed));
             }
+            BlastFormat::GithubComment => println!(
+                "## Blast Radius\n\n{}",
+                no_symbol_changes(&format!("`{base}`"), &format!("`{head}`"), &unindexed)
+            ),
             BlastFormat::Json => {
                 let out = json!({
                     "base": base_oid, "head": head_oid,
@@ -92,6 +96,37 @@ pub fn run(base: String, head: String, depth: u8, format: BlastFormat) -> Result
     }
 
     Ok(())
+}
+
+/// Files that differ between two commits, whether or not gcx indexes them.
+fn changed_files(root: &Path, base: &str, head: &str) -> Result<Vec<String>> {
+    let out = git_output(root, &["diff", "--name-only", "-z", base, head, "--"])?;
+    if !out.status.success() {
+        anyhow::bail!("git diff failed: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .split_terminator('\0')
+        .map(str::to_owned)
+        .collect())
+}
+
+fn no_symbol_changes(base: &str, head: &str, files: &[String]) -> String {
+    const SHOWN: usize = 5;
+    if files.is_empty() {
+        return format!("No changes between {base} and {head}.");
+    }
+    let mut listed = files
+        .iter()
+        .take(SHOWN)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if files.len() > SHOWN {
+        listed.push_str(&format!(" and {} more", files.len() - SHOWN));
+    }
+    format!(
+        "No changes to indexed symbols between {base} and {head}. Changed files not assessed: {listed}."
+    )
 }
 
 fn print_text(changed: &[Node], affected: &[AffectedCaller], base: &str, head: &str, risk: &str) {

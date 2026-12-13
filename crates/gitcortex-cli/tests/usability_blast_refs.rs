@@ -146,3 +146,25 @@ fn json_echoes_resolved_full_ids_and_labels_potential_callers() {
     assert_eq!(caller["confidence"], "inferred", "{report}");
     assert_eq!(caller["potential"], true, "{report}");
 }
+
+#[test]
+fn unindexed_file_changes_are_reported_instead_of_no_changes() {
+    let f = Fixture::new();
+    f.init();
+    f.git(&["switch", "-c", "feat"]);
+    commit(&f, "schema.sql", "create table t (id int);\n");
+    f.init();
+    for format in ["text", "github-comment"] {
+        let blast = |head: &str| {
+            let args = ["blast-radius", "--base", "main", "--head", head];
+            let o = f.run(&[&args[..], &["--format", format]].concat());
+            assert!(o.status.success(), "{}", message(&o));
+            message(&o)
+        };
+        let text = blast("feat");
+        assert!(text.contains("No changes to indexed symbols"), "{text}");
+        assert!(text.contains("schema.sql"), "{text}");
+        let same = blast("main");
+        assert!(!same.contains("indexed symbols"), "{same}");
+    }
+}
