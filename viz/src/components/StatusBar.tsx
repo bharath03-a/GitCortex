@@ -50,7 +50,9 @@ export function StatusBar({
         )}
         {readiness && readiness.state !== "ready" && (
           <span role="status" title={readiness.next_action} className="text-(--color-warn)">
-            Graph not current ({readiness.state})
+            {readiness.only_uncommitted_edits
+              ? "Uncommitted edits are not included"
+              : `Graph not current (${readiness.state})`}
           </span>
         )}
         {diffOverlay && (

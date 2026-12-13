@@ -536,11 +536,15 @@ gcx viz [OPTIONS]
 | `--branch <BRANCH>` | current branch (fallback `main`) | Branch to visualise |
 | `--format <FORMAT>` | `web` | `web` (embedded interactive UI), `html` (legacy HTML + CDN), `dot` (Graphviz DOT), `svg`, `graphml`, `cypher` |
 | `--port <PORT>` | `5678` | HTTP port for `web` mode (if occupied, `gcx viz` reports the port and suggests `gcx viz --port <free-port>`) |
-| `--allow-stale` | false | Visualise even when index readiness is not `ready` (warns on stderr; `web` also records the state in its API) |
+| `--allow-stale` | false | Visualise a graph that would otherwise be refused (warns on stderr; `web` also records the state in its API) |
 
-**Readiness:** `gcx viz` refuses a graph that is `missing`, `stale`, `unverified` (uncommitted source edits or a failed apply), or `unavailable`, and names the recovery command. With `--allow-stale`, static formats print the same bytes as before, with the warning only on stderr. In `web` mode, `/api/graph/manifest` and `/data` include `readiness: { state, next_action }`, and the status bar shows a notice when the state is not `ready`. The state is recomputed on each of those requests, so a server that started on a `ready` graph keeps serving but reports `stale` or `unverified` later; reload the page to refresh the notice. Other `/api/*` responses do not carry the state. Because `gcx viz` holds the graph lock, stop it before running `gcx hook` or `gcx init`.
+**Readiness:** `gcx viz` refuses a graph that is `missing`, `stale`, `unverified`, or `unavailable`, and names the recovery command. There is one exception: when the graph matches `HEAD` and uncommitted source edits are the only problem, `web` mode opens with a warning that those edits are not included. If anything else is also wrong, or a check cannot be completed, the refusal stands. Static formats are always refused unless the graph is `ready`, because the files outlive the session.
 
-**Exit codes:** `0` success, `1` operational/store error, `2` argument error, `3` index not ready unless `--allow-stale` is set.
+`gcx serve` and `gcx init` index uncommitted edits into the graph and leave its dirty marker set. That graph does not match `HEAD`, so the exception does not apply and `gcx viz` refuses it. Commit or revert the edits and run `gcx init`, or pass `--allow-stale`.
+
+With `--allow-stale`, static formats print the same bytes as before, with the warning only on stderr. In `web` mode, `/api/graph/manifest` and `/data` include `readiness: { state, next_action, only_uncommitted_edits }`, and the status bar shows a notice when the state is not `ready`. The state is recomputed on each of those requests, so a server that started on a `ready` graph keeps serving but reports `stale` or `unverified` later; reload the page to refresh the notice. Other `/api/*` responses do not carry the state. Because `gcx viz` holds the graph lock, stop it before running `gcx hook` or `gcx init`.
+
+**Exit codes:** `0` success, `1` operational/store error, `2` argument error, `3` index refused as not ready (see above) unless `--allow-stale` is set.
 
 **Embedded `web` UI vs legacy `html` vs `gcx export`:**
 - `gcx viz` (`--format web`) serves the local React/Cosmograph explorer with all JS, CSS, and fonts embedded inside the `gcx` binary and readable typography (body ≥14px, UI text ≥12px, AA contrast). It holds an exclusive lock on the repository graph store while running (press `Ctrl-C` to stop; standalone CLI readers report the active owner PID and retry guidance while it runs).

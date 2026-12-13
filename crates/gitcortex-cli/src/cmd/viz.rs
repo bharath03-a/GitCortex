@@ -11,9 +11,15 @@ use crate::{cmd::init::helpers::repo_root, exit::CliExit};
 pub fn run(branch: String, port: u16, format: VizFormat, allow_stale: bool) -> Result<()> {
     let repo_root = repo_root()?;
     let store = KuzuGraphStore::open_for_viz(&repo_root).context("failed to open graph store")?;
-    let GraphReadiness { state, next_action } = inspect(&repo_root, &store, &branch);
+    let GraphReadiness {
+        state,
+        next_action,
+        only_uncommitted_edits,
+    } = inspect(&repo_root, &store, &branch);
     if state != "ready" {
-        if !allow_stale {
+        // Static files outlive the session, so they get no exception.
+        let viewable = matches!(format, VizFormat::Web) && only_uncommitted_edits;
+        if !allow_stale && !viewable {
             return Err(anyhow::Error::new(CliExit::NotReady).context(format!(
                 "index is {state} on branch '{branch}': {next_action} (pass --allow-stale to visualise anyway)"
             )));
@@ -28,6 +34,7 @@ pub fn run(branch: String, port: u16, format: VizFormat, allow_stale: bool) -> R
 fn inspect(repo_root: &Path, store: &dyn GraphStore, branch: &str) -> GraphReadiness {
     let index = readiness::inspect(repo_root, store, branch);
     let next_action = match index.state {
+        _ if index.only_uncommitted_edits => "Uncommitted edits are not included; the graph matches HEAD. Commit or revert them to clear this.".to_owned(),
         // The shared text assumes working-tree edits; a failed apply leaves a clean tree.
         "unverified" => "Commit or revert source edits; if the working tree is already clean, run gcx init to repair the graph.".to_owned(),
         _ => index.next_action,
@@ -35,5 +42,6 @@ fn inspect(repo_root: &Path, store: &dyn GraphStore, branch: &str) -> GraphReadi
     GraphReadiness {
         state: index.state,
         next_action,
+        only_uncommitted_edits: index.only_uncommitted_edits,
     }
 }

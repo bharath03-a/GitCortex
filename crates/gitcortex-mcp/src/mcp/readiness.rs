@@ -48,6 +48,10 @@ pub struct IndexReadiness {
     pub indexed_revision: Option<String>,
     pub working_tree_verified: bool,
     pub next_action: String,
+    /// The graph matches HEAD and uncommitted edits are the sole problem.
+    /// Any other problem, or any check that could not be completed, gives `false`.
+    #[serde(skip)]
+    pub only_uncommitted_edits: bool,
 }
 
 /// Path to the persisted overlay checkpoint next to `<sanitize(branch)>.dirty`
@@ -319,6 +323,12 @@ pub fn inspect_with_pending(
         _ if checkout_scope && events_pending => "unverified",
         _ => "ready",
     };
+    let only_uncommitted_edits = state == "unverified"
+        && checkout_scope
+        && clean == Some(false)
+        && matches!(persisted_dirty, Ok(false))
+        && !rules_mismatch
+        && !events_pending;
     let working_tree_verified = state == "ready"
         && ((!checkout_scope && matches!(persisted_dirty, Ok(false)))
             || (checkout_scope
@@ -340,6 +350,7 @@ pub fn inspect_with_pending(
             "stale" => "Synchronize the requested checkout with gcx hook or gcx init, then retry.",
             _ => "Verify the repository, requested branch, and store health; fall back to source inspection.",
         }.to_owned(),
+        only_uncommitted_edits,
     }
 }
 
@@ -379,6 +390,7 @@ pub(crate) fn without_evidence(
         indexed_revision: None,
         working_tree_verified: false,
         next_action,
+        only_uncommitted_edits: false,
     }
 }
 
@@ -430,6 +442,7 @@ pub fn inspect_commit(store: &dyn GraphStore, key: &str, sha: &str) -> IndexRead
             _ => "Index the requested commit and retry; fall back to source inspection.",
         }
         .to_owned(),
+        only_uncommitted_edits: false,
     }
 }
 
@@ -537,6 +550,95 @@ mod tests {
         assert_eq!(inspect(repo.path(), &store, "main").state, "unverified");
         commit_file(repo.path(), "a.rs", "pub fn updated() {}\n", "updated");
         assert_eq!(inspect(repo.path(), &store, "main").state, "stale");
+    }
+
+    struct EditedRepo {
+        repo: TempRepo,
+        store: KuzuGraphStore,
+        sha: String,
+    }
+
+    impl EditedRepo {
+        fn new() -> Self {
+            let repo = init_repo();
+            let sha = commit_file(repo.path(), "a.rs", "pub fn original() {}\n", "fixture");
+            let mut store = KuzuGraphStore::open(repo.path()).expect("store");
+            apply_tree_index(repo.path(), &mut store, "main", &sha).expect("index");
+            std::fs::write(repo.path().join("a.rs"), "pub fn updated() {}\n").expect("edit");
+            Self { repo, store, sha }
+        }
+
+        fn inspect(&self) -> IndexReadiness {
+            inspect(self.repo.path(), &self.store, "main")
+        }
+    }
+
+    #[test]
+    fn edits_alone_are_classified_without_changing_serialized_output() {
+        let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let f = EditedRepo::new();
+        let state = f.inspect();
+        let sha = &f.sha;
+        assert_eq!(
+            serde_json::to_string(&state).expect("serialize"),
+            format!(
+                r#"{{"state":"unverified","branch":"main","checkout_branch":"main","checkout_revision":"{sha}","target_revision":"{sha}","indexed_revision":"{sha}","working_tree_verified":false,"next_action":"Working tree has edits; verify source and tests. Graph evidence cannot establish safety."}}"#
+            )
+        );
+        assert!(state.only_uncommitted_edits);
+        assert!(
+            !inspect_with_pending(f.repo.path(), &f.store, "main", true).only_uncommitted_edits
+        );
+
+        std::fs::write(f.repo.path().join("a.rs"), "pub fn original() {}\n").expect("revert");
+        let clean = f.inspect();
+        assert_eq!(clean.state, "ready");
+        assert!(!clean.only_uncommitted_edits);
+    }
+
+    #[test]
+    fn edits_with_any_other_problem_are_not_edits_only() {
+        let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        let mut marked = EditedRepo::new();
+        marked
+            .store
+            .set_working_tree_dirty("main", true)
+            .expect("set dirty");
+
+        let unreadable = EditedRepo::new();
+        let marker =
+            last_sha_path(&storage_repo_id(unreadable.repo.path()), "main").with_extension("dirty");
+        std::fs::create_dir(&marker).expect("marker that cannot be read as a file");
+        assert!(unreadable.store.working_tree_dirty("main").is_err());
+
+        let rules_changed = EditedRepo::new();
+        std::fs::create_dir_all(rules_changed.repo.path().join(".gitcortex")).expect("mkdir");
+        std::fs::write(
+            rules_changed.repo.path().join(".gitcortex/ignore"),
+            "other.rs\n",
+        )
+        .expect("rules");
+
+        let rules_unreadable = EditedRepo::new();
+        std::fs::create_dir_all(rules_unreadable.repo.path().join(".gitcortex/ignore"))
+            .expect("rules path that is not a file");
+
+        let behind = EditedRepo::new();
+        commit_file(behind.repo.path(), "b.rs", "pub fn later() {}\n", "later");
+        std::fs::write(behind.repo.path().join("a.rs"), "pub fn again() {}\n").expect("edit");
+
+        for (case, fixture, state) in [
+            ("marker", marked, "unverified"),
+            ("unreadable marker", unreadable, "unverified"),
+            ("ignore rules", rules_changed, "unverified"),
+            ("unreadable ignore rules", rules_unreadable, "unverified"),
+            ("behind HEAD", behind, "stale"),
+        ] {
+            let actual = fixture.inspect();
+            assert_eq!(actual.state, state, "{case}");
+            assert!(!actual.only_uncommitted_edits, "{case}");
+        }
     }
 
     #[test]

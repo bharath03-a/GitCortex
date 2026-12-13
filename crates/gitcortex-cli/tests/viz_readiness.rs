@@ -111,6 +111,10 @@ impl Server {
             assert!(body["readiness"]["next_action"].is_string(), "{path}");
         }
     }
+
+    fn edits_only(&self) -> Value {
+        self.get("/api/graph/manifest")["readiness"]["only_uncommitted_edits"].clone()
+    }
 }
 
 impl Drop for Server {
@@ -195,6 +199,59 @@ fn running_server_reports_graph_that_stops_being_current() {
     server.assert_state("ready");
     edit_source(&f);
     server.assert_state("unverified");
+    assert_eq!(server.edits_only(), true);
     commit_without_hooks(&f);
     server.assert_state("stale");
+    assert_eq!(server.edits_only(), false);
+}
+
+#[test]
+fn uncommitted_edits_alone_open_the_viewer_with_a_warning() {
+    let f = Fixture::new();
+    f.init();
+    edit_source(&f);
+
+    let server = Server::start(&f, &[]);
+    for needle in ["warning", "Uncommitted edits are not included"] {
+        assert!(server.startup.contains(needle), "{}", server.startup);
+    }
+    server.assert_state("unverified");
+    assert_eq!(server.edits_only(), true);
+}
+
+#[test]
+fn static_formats_refuse_uncommitted_edits() {
+    let f = Fixture::new();
+    f.init();
+    edit_source(&f);
+    for format in ["html", "dot", "svg", "graphml", "cypher"] {
+        let refused = f.run(&["viz", "--format", format]);
+        assert_refused(&refused, "unverified", "Commit or revert");
+    }
+    let allowed = f.run(&["viz", "--format", "dot", "--allow-stale"]);
+    assert!(allowed.status.success(), "{}", message(&allowed));
+}
+
+#[test]
+fn viewer_refuses_uncommitted_edits_combined_with_another_problem() {
+    let dirty = Fixture::new();
+    dirty.init();
+    make_dirty(&dirty);
+    edit_source(&dirty);
+    assert_refused(&run_web_on_busy_port(&dirty), "unverified", "gcx init");
+    {
+        let server = Server::start(&dirty, &["--allow-stale"]);
+        server.assert_state("unverified");
+        assert_eq!(server.edits_only(), false);
+    }
+
+    let behind = Fixture::new();
+    behind.init();
+    make_stale(&behind);
+    std::fs::write(behind.repo.path().join("sample.rs"), "pub fn third() {}\n").unwrap();
+    assert_refused(&run_web_on_busy_port(&behind), "stale", "gcx hook");
+
+    let missing = Fixture::new();
+    edit_source(&missing);
+    assert_refused(&run_web_on_busy_port(&missing), "missing", "gcx init");
 }

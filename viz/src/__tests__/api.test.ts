@@ -30,7 +30,11 @@ describe("loadGraphData", () => {
       {
         branch: "main",
         snapshot: "abc",
-        readiness: { state: "stale", next_action: "run gcx hook" },
+        readiness: {
+          state: "stale",
+          next_action: "run gcx hook",
+          only_uncommitted_edits: false,
+        },
         total_nodes: 2,
         total_edges: 1,
         nodes_by_kind: [["function", 2]],

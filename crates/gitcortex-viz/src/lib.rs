@@ -79,6 +79,8 @@ struct AppState {
 pub struct GraphReadiness {
     pub state: &'static str,
     pub next_action: String,
+    /// The graph matches HEAD; only uncommitted edits are missing from it.
+    pub only_uncommitted_edits: bool,
 }
 
 /// Supplied by the caller because the readiness logic lives in `gitcortex-mcp`,
