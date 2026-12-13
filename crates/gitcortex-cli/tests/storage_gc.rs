@@ -35,3 +35,29 @@ fn gc_keeps_checked_out_branch_that_shares_a_tag_name() {
     let query = fixture.run(&["query", "lookup-symbol", "greet"]);
     assert!(message(&query).contains("greet"), "{}", message(&query));
 }
+
+#[test]
+fn gc_keeps_index_after_case_only_branch_rename() {
+    let fixture = Fixture::new();
+    fixture.git(&["switch", "-c", "Foo"]);
+    fixture.init();
+    fixture.git(&["branch", "-M", "Foo", "foo"]);
+    fixture.init();
+    assert!(indexed_branches(&fixture).contains(&"foo".to_owned()));
+
+    let output = fixture.run(&["storage", "gc", "--apply"]);
+    assert!(output.status.success(), "{}", message(&output));
+    let status = fixture.run(&["status"]);
+    assert!(status.status.success(), "{}", message(&status));
+    let query = fixture.run(&["query", "lookup-symbol", "greet"]);
+    assert!(query.status.success(), "{}", message(&query));
+    assert!(message(&query).contains("sample.rs"), "{}", message(&query));
+
+    // Once the branch itself is gone, both spellings are dropped.
+    fixture.git(&["switch", "main"]);
+    fixture.git(&["branch", "-D", "foo"]);
+    fixture.init();
+    let output = fixture.run(&["storage", "gc", "--apply"]);
+    assert!(output.status.success(), "{}", message(&output));
+    assert_eq!(indexed_branches(&fixture), ["main"]);
+}

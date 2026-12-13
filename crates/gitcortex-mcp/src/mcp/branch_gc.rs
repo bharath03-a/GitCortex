@@ -26,6 +26,16 @@ impl From<std::process::Output> for GitOutput {
 
 const BRANCH_REF: &str = "branch refs/heads/";
 
+/// Kuzu ignores case in table names, and some filesystems do in sidecar names,
+/// so keys that fold together can name the same storage. Per-character folding also matches
+/// pairs such as the Greek sigmas that lowercasing alone keeps apart.
+fn storage_identity(key: &str) -> String {
+    key.chars()
+        .flat_map(char::to_uppercase)
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
 pub struct GitKeepState {
     /// Full names under `refs/heads/`, plus every checked-out spelling.
     local_branches: HashSet<String>,
@@ -145,9 +155,18 @@ impl GitKeepState {
         {
             return true;
         }
+        let storage = storage_identity(&entry.key);
+        if self
+            .local_branches
+            .iter()
+            .any(|live| storage_identity(&branch::sanitize(live)) == storage)
+        {
+            return true;
+        }
         match entry.kind {
             BranchKind::Commit => true,
-            BranchKind::Branch => false,
+            // Uppercase hex shares storage with a possibly live snapshot key.
+            BranchKind::Branch => branch::key_kind(&storage) != BranchKind::Branch,
             BranchKind::Detached if self.preserve_detached => true,
             BranchKind::Detached => {
                 if let Some(wt_id) = entry.worktree_id.as_deref() {
@@ -270,6 +289,32 @@ mod tests {
             let state = state.expect("inventory");
             assert!(state.should_keep(&entry("Main", BranchKind::Branch, None)));
             assert!(state.should_keep(&entry("heads/Main", BranchKind::Branch, None)));
+        }
+    }
+
+    #[test]
+    fn entry_sharing_storage_with_a_live_branch_is_kept() {
+        let state = GitKeepState::from_inventory(
+            HashSet::from(["foo".to_owned(), "feat/x".to_owned(), "\u{3c3}a".to_owned()]),
+            &out(0, b"worktree /r\0branch refs/heads/foo\0\0", ""),
+            no_legacy,
+        )
+        .expect("inventory");
+        let keeps = |name: &str, kind| {
+            state.should_keep(&BranchEntry {
+                key: branch::sanitize(name),
+                ..entry(name, kind, None)
+            })
+        };
+        // Final, medial and capital sigma all fold together.
+        for name in ["Foo", "FOO", "\u{3a3}A", "\u{3c2}a"] {
+            assert!(keeps(name, BranchKind::Branch), "{name}");
+        }
+        // Snapshot keys are lowercase hex, so this shares one's storage.
+        assert!(keeps("DEADBEEF", BranchKind::Branch));
+        // A digest of the exact name separates these keys.
+        for name in ["Feat/x", "fool", "gone"] {
+            assert!(!keeps(name, BranchKind::Branch), "{name}");
         }
     }
 
