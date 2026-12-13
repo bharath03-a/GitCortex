@@ -215,8 +215,24 @@ fn gcx(repo: &Path, data: &Path, cache: &Path) -> Command {
     command
 }
 
+/// `gcx init` installs hooks that run whichever `gcx` is on `PATH`, which may
+/// be an old release writing to the user's real store.
+const NO_HOOKS: [&str; 2] = ["-c", "core.hooksPath=/dev/null"];
+
+#[test]
+fn test_git_commits_never_run_installed_hooks() {
+    let fixture = Fixture::indexed();
+    let repo = fixture.repo.path();
+    let hook = repo.join(".git/hooks/post-commit");
+    assert!(hook.exists(), "gcx init installs the hook");
+    std::fs::write(&hook, "#!/bin/sh\ntouch hook-ran\n").expect("replace hook");
+    git(repo, &["commit", "-q", "--allow-empty", "-m", "next"]);
+    assert!(!repo.join("hook-ran").exists());
+}
+
 fn git(repo: &Path, args: &[&str]) {
     let status = Command::new("git")
+        .args(NO_HOOKS)
         .args(args)
         .current_dir(repo)
         .status()
