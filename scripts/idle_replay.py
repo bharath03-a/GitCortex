@@ -22,6 +22,7 @@ from replay_provenance import provenance
 
 VERIFY_PHASES = ("First", "Second")
 VERIFY_TIMEOUT = 25
+VERIFY_SETTLE = 3
 POLL_INTERVAL = 0.25
 
 
@@ -171,6 +172,9 @@ def replay(binary, count, seconds, files, verify=False):
             if len(owners) != count:
                 raise RuntimeError(f"expected {count} daemon owners, got {len(owners)}")
             freshness = verify_edits(clients, paths, ids) if verify else None
+            if verify:
+                # Keep verify-triggered watcher work out of the idle CPU window.
+                time.sleep(VERIFY_SETTLE)
             processes = owners | {client.pid for client in clients}
             before = cpu_seconds(processes)
             offset = trace.stat().st_size

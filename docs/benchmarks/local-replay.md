@@ -27,9 +27,11 @@ Each script prints one JSON object. The idle, GC and review scripts include a `p
 
 ## Freshness verification
 
-`idle_replay.py --verify` runs before the idle window. It edits `f0.rs` in every checkout, twice. Each MCP session must return its own edit through `search_code` and must not return another checkout's. While an edit is pending, the readiness report must not claim `state: ready` with `working_tree_verified: true`. A verified-ready reply without the edit fails the run. An edit must reach a verified-ready reply within 25 seconds. The `freshness` block reports the slowest view and counts the pending and visible-but-unverified polls. Release 0.8.x runs one daemon per checkout, so the replay requires one serve-lock owner per worktree and reports `daemon_owners`. `git_starts_per_worktree_minute` normalizes Trace2 process starts across window lengths and worktree counts.
+`idle_replay.py --verify` runs before the idle window. It edits `f0.rs` in every checkout, twice. Each MCP session must return its own edit through `search_code` and must not return another checkout's. While an edit is pending, the readiness report must not claim `state: ready` with `working_tree_verified: true`. A verified-ready reply without the edit fails the run. An edit must reach a verified-ready reply within 25 seconds. The `freshness` block reports the slowest view and counts the pending and visible-but-unverified polls. Release 0.8.x runs one daemon per checkout, so the replay requires one serve-lock owner per worktree and reports `daemon_owners`. `git_starts_per_worktree_minute` normalizes Trace2 process starts across window lengths and worktree counts. After verification the replay waits a few seconds before the idle window, so watcher work triggered by the edits is not counted as idle cost.
 
-`daemon_gc_replay.py` waits up to `--timeout` seconds (default 60) for the daemon's first automatic branch GC. Builds that delay the first GC pass beyond that window fail with the remaining inventory and the GC-marker state.
+The check trusts the server's `working_tree_verified` flag. It detects a server that claims verification without serving the edit. It cannot prove the server compared every working-tree file, and a server that never sets the flag fails as not fresh.
+
+`daemon_gc_replay.py` connects one MCP client, disconnects it, and then waits up to `--timeout` seconds (default 60) for the branch GC that runs when the daemon shuts down gracefully. Periodic cleanup during a session waits minutes, so the replay does not depend on it. A build without shutdown GC fails and reports the remaining inventory and the GC-marker state.
 
 ## Self-tests
 

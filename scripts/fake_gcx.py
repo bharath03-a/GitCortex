@@ -2,8 +2,9 @@
 """Minimal stand-in for gcx used by the replay self-tests. Not a product binary.
 
 FAKE_GCX_MODE selects search behavior: ok (default), stale (claims a verified
-working tree without the edit), leak (returns sibling checkouts' symbols) or nogc
-(never runs branch GC).
+working tree without the edit) or leak (returns sibling checkouts' symbols).
+FAKE_GCX_GC selects when due branch GC runs: shutdown (default, on stdin EOF),
+delayed (FAKE_GCX_GC_DELAY seconds after start, only while still connected) or none.
 """
 import json
 import os
@@ -11,6 +12,8 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import threading
+import time
 
 STORE = Path(os.environ.get("GCX_STORE_PATH", ".")) / "fake"
 REGISTRY = STORE / "branches.json"
@@ -54,16 +57,27 @@ class Search:
         return {"structuredContent": {"evidence": evidence, "index": index}}
 
 
+def branch_gc():
+    if REGISTRY.exists():
+        save(registered() & git_branches())
+        (STORE / "last_branch_gc").write_text("done\n")
+
+
+def delayed_gc(seconds):
+    time.sleep(seconds)
+    branch_gc()
+
+
 def serve():
     lock = STORE / Path.cwd().name / "serve.lock"
     lock.parent.mkdir(parents=True, exist_ok=True)
     lock.write_text(f"pid {os.getpid()}\n")
     subprocess.run(["git", "status", "--short"], capture_output=True, check=False)
-    mode = os.environ.get("FAKE_GCX_MODE", "ok")
-    if REGISTRY.exists() and mode != "nogc":
-        save(registered() & git_branches())
-        (STORE / "last_branch_gc").write_text("done\n")
-    search = Search(mode)
+    gc = os.environ.get("FAKE_GCX_GC", "shutdown")
+    if gc == "delayed":
+        delay = float(os.environ.get("FAKE_GCX_GC_DELAY", "2"))
+        threading.Thread(target=delayed_gc, args=(delay,), daemon=True).start()
+    search = Search(os.environ.get("FAKE_GCX_MODE", "ok"))
     for line in sys.stdin:
         message = json.loads(line)
         if "id" not in message:
@@ -72,6 +86,8 @@ def serve():
         result = ({"tools": [{"name": "gcx"}]} if method == "tools/list"
                   else search() if method == "tools/call" else {})
         print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}), flush=True)
+    if gc == "shutdown":
+        branch_gc()
 
 
 def main(args):
