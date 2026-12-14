@@ -108,6 +108,23 @@ fn review(
     ])
 }
 
+fn review_v1(f: &Fixture, r: &Revs) -> std::process::Output {
+    f.run(&[
+        "review",
+        "cross-branch",
+        "--base",
+        &r.base,
+        "--head-a",
+        &r.head_a,
+        "--head-b",
+        &r.head_b,
+        "--schema",
+        "gcx.evidence.v1",
+        "--format",
+        "json",
+    ])
+}
+
 fn stdout_json(o: &std::process::Output) -> Value {
     serde_json::from_slice(&o.stdout).unwrap_or_else(|e| panic!("{e}: {}", message(o)))
 }
@@ -127,6 +144,18 @@ fn cli_reports_not_ready_rejects_ambiguity_and_matches_mcp() {
     let missing = stdout_json(&o);
     assert_eq!(missing["state"], "not_ready", "{missing}");
     assert_eq!(missing["missing"].as_array().unwrap().len(), 3, "{missing}");
+    assert_eq!(missing["stability"], "experimental", "{missing}");
+    let o = review_v1(&f, &r);
+    assert_eq!(o.status.code(), Some(3), "{}", message(&o));
+    let missing = stdout_json(&o);
+    assert_eq!(missing["state"], "not_ready", "{missing}");
+    assert_eq!(missing["stability"], "experimental", "{missing}");
+    let o = review(&f, &r.base, "agent-a", "agent-b", "text");
+    assert_eq!(o.status.code(), Some(3), "{}", message(&o));
+    let text = String::from_utf8_lossy(&o.stdout);
+    for needle in ["experimental", "Stop active GitCortex sessions"] {
+        assert!(text.contains(needle), "{needle}: {text}");
+    }
 
     index_commit(&f, &r.base);
     index_commit(&f, "agent-a");
@@ -148,6 +177,7 @@ fn cli_reports_not_ready_rejects_ambiguity_and_matches_mcp() {
     assert!(o.status.success(), "{}", message(&o));
     let cli = stdout_json(&o);
     assert_eq!(cli["state"], "ready", "{cli}");
+    assert_eq!(cli["stability"], "experimental", "{cli}");
     assert_eq!(cli["head_b"], json!(r.head_b), "{cli}");
     let interactions = cli["interactions"].as_array().unwrap();
     assert_eq!(interactions.len(), 1, "{cli}");
@@ -163,19 +193,48 @@ fn cli_reports_not_ready_rejects_ambiguity_and_matches_mcp() {
         "Signup",
         "auth/auth.go",
         "not a safety verdict",
+        "Cross-branch review (experimental)",
+        "not an index-completeness measure",
     ] {
         assert!(text.contains(needle), "{needle}: {text}");
     }
 
-    let mcp = mcp_call(
+    let o = review_v1(&f, &r);
+    assert!(o.status.success(), "{}", message(&o));
+    let cli_v1 = stdout_json(&o);
+    assert_eq!(cli_v1["state"], "ready", "{cli_v1}");
+    assert_eq!(cli_v1["stability"], "experimental", "{cli_v1}");
+
+    let mcp = mcp_calls(
         &f,
-        json!({"base": r.base, "head_a": "agent-a", "head_b": "agent-b"}),
+        &[
+            json!({"base": r.base, "head_a": "agent-a", "head_b": "agent-b"}),
+            json!({
+                "base": r.base, "head_a": r.head_a, "head_b": r.head_b,
+                "schema": "gcx.evidence.v1",
+            }),
+        ],
     );
-    assert_eq!(mcp, cli, "MCP and CLI evidence differ");
+    assert_eq!(mcp, [cli, cli_v1], "MCP and CLI evidence differ");
+}
+
+#[test]
+fn help_labels_the_review_experimental() {
+    let f = Fixture::new();
+    for args in [
+        &["--help"][..],
+        &["review", "--help"],
+        &["review", "cross-branch", "--help"],
+    ] {
+        let o = f.run(args);
+        assert!(o.status.success(), "{}", message(&o));
+        let text = message(&o);
+        assert!(text.contains("Experimental"), "{args:?}: {text}");
+    }
 }
 
 /// `tools/list` must list the tool and `tools/call` must answer from it.
-fn mcp_call(f: &Fixture, arguments: Value) -> Value {
+fn mcp_calls(f: &Fixture, calls: &[Value]) -> Vec<Value> {
     let cache = tempfile::tempdir().unwrap();
     let mut child = Command::new(GCX)
         .args(["serve", "--full"])
@@ -228,14 +287,18 @@ fn mcp_call(f: &Fixture, arguments: Value) -> Value {
             .any(|t| t["name"] == "review_cross_branch"),
         "{tools}"
     );
-    send(
-        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
-            "name": "review_cross_branch", "arguments": arguments
-        }}),
-    );
-    let reply = receive(3);
+    let mut replies = Vec::new();
+    for (id, arguments) in (3..).zip(calls) {
+        send(
+            json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {
+                "name": "review_cross_branch", "arguments": arguments
+            }}),
+        );
+        let reply = receive(id);
+        assert_ne!(reply["result"]["isError"], true, "{reply}");
+        replies.push(reply["result"]["structuredContent"].clone());
+    }
     drop(stdin);
     let _ = child.wait();
-    assert_ne!(reply["result"]["isError"], true, "{reply}");
-    reply["result"]["structuredContent"].clone()
+    replies
 }

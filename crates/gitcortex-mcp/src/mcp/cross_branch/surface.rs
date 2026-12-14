@@ -9,12 +9,17 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::{cross_branch_impact, ensure_unique_merge_base, Caps, CrossBranch, Request};
-use crate::mcp::readiness::inspect_commit;
+use crate::mcp::readiness::{inspect_commit, IndexReadiness};
 use crate::mcp::revision::{resolve_exact_revision, RevisionError};
 
 pub const SCHEMA_V1: &str = "gcx.evidence.v1";
+/// Carried by every reply, raw or enveloped, ready or not.
+pub const STABILITY: &str = "experimental";
 pub const MAX_DEPTH: u8 = 5;
 pub const MAX_INTERACTIONS: usize = 200;
+/// Printed by the CLI and returned over MCP, so it must serve both callers.
+const RECOVERY: &str = "Stop active GitCortex sessions first (editor MCP sessions, `gcx viz`) and wait for any busy owner, such as a hook, to exit: CLI indexing and CLI review each need exclusive ownership of the graph store. Then run `gcx index --commit <sha>` for each missing commit. From the CLI, rerun `gcx review cross-branch` before reconnecting any session; from MCP, reconnect and retry `review_cross_branch`. No evidence is inferred from an absent snapshot; this is not an empty result.";
+const NESTED_RECOVERY: &str = "Follow the recovery steps in this review's next_action.";
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -104,11 +109,11 @@ pub fn review_cross_branch(
                 "base": base, "head_a": head_a, "head_b": head_b,
                 "missing": missing,
                 "index": {
-                    "base": inspect_commit(store, &base, &base),
-                    "head_a": inspect_commit(store, &head_a, &head_a),
-                    "head_b": inspect_commit(store, &head_b, &head_b),
+                    "base": snapshot_readiness(store, &base),
+                    "head_a": snapshot_readiness(store, &head_a),
+                    "head_b": snapshot_readiness(store, &head_b),
                 },
-                "next_action": "Index each missing commit with `gcx index --commit <sha>` and retry. No evidence is inferred from an absent snapshot; this is not an empty result.",
+                "next_action": RECOVERY,
             }),
         ),
     };
@@ -117,8 +122,22 @@ pub fn review_cross_branch(
     } else {
         let mut body = body;
         body["state"] = json!(state);
+        body["stability"] = json!(STABILITY);
         body
     })
+}
+
+/// The generic readiness hint omits that indexing fails while a session owns
+/// the store, so snapshots that are not ready defer to `RECOVERY`.
+fn snapshot_readiness(store: &dyn GraphStore, sha: &str) -> IndexReadiness {
+    let readiness = inspect_commit(store, sha, sha);
+    if readiness.state == "ready" {
+        return readiness;
+    }
+    IndexReadiness {
+        next_action: NESTED_RECOVERY.to_owned(),
+        ..readiness
+    }
 }
 
 fn caps(p: &ReviewCrossBranchParams) -> Result<Caps, ReviewError> {
@@ -186,8 +205,12 @@ fn worktree_roots(root: &Path) -> Result<Vec<PathBuf>, git2::Error> {
 }
 
 const LIMITATIONS: &[&str] = &[
-    "calls the indexer cannot resolve produce no edge",
-    "identified means same target, not a verified break: no arity or type check",
+    "only indexed call edges are joined; calls the indexer cannot resolve produce no edge",
+    "indexing is partial: ignored, oversized and unsupported files contribute no definitions or calls",
+    "unresolved_references does not count calls that never became edges; zero does not mean complete indexing",
+    "potential matches are weak: name-only, ambiguous, moved or edit-hidden",
+    "identified means an indexed candidate that still needs source verification, not a verified break: some same-file or import matches are name-only, with no arity or type check and no compiler proof",
+    "accuracy on production repositories has not been established",
     "changes to Folder, File, Module and Section nodes are not tracked",
 ];
 
@@ -196,6 +219,7 @@ fn wrap_v1(state: &str, base: &str, head_a: &str, head_b: &str, body: Value) -> 
     json!({
         "schema": SCHEMA_V1,
         "kind": "cross_branch_review",
+        "stability": STABILITY,
         "state": state,
         "base_oid": base,
         "head_a_oid": head_a,

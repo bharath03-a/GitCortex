@@ -146,7 +146,7 @@ enum Commands {
         #[arg(long, default_value = "text", value_enum)]
         format: BlastFormat,
     },
-    /// Review evidence across revisions (`gcx review cross-branch`).
+    /// Experimental: review evidence across revisions (`gcx review cross-branch`).
     #[command(subcommand)]
     Review(cmd::review::ReviewCmd),
     /// Export the knowledge graph as a Markdown map, versioned graph JSON, DOT/SVG/GraphML/Cypher/HTML, or a CLAUDE.md symbol block.

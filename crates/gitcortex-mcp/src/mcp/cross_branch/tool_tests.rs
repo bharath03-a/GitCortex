@@ -110,9 +110,18 @@ fn tool_is_listed_on_full_and_compact_surfaces() {
             assert_eq!(tools.len(), 1);
             let description = tools[0].description.as_deref().unwrap_or_default();
             assert!(description.contains(TOOL), "{description}");
-            assert!(description.contains("head_a"), "{description}");
+            assert!(
+                description.contains("head_a, head_b, worktree_a, worktree_b"),
+                "{description}"
+            );
+            assert!(
+                description.contains("review_cross_branch (experimental)"),
+                "{description}"
+            );
         } else {
             let tool = tools.iter().find(|t| t.name == TOOL).expect("listed");
+            let description = tool.description.as_deref().unwrap_or_default();
+            assert!(description.contains("Experimental"), "{description}");
             let schema = serde_json::to_value(&tool.input_schema).expect("schema");
             for field in ["base", "head_a", "head_b", "worktree_a", "worktree_b"] {
                 assert!(
@@ -135,6 +144,26 @@ fn unindexed_head_is_not_ready_and_never_empty() {
         assert_eq!(data["missing"], json!([live.revs.head_b]), "{data}");
         assert_eq!(data["index"]["head_b"]["state"], "missing", "{data}");
         assert!(data.get("interactions").is_none(), "{data}");
+        assert_eq!(data["stability"], "experimental", "{data}");
+        let next = data["next_action"].as_str().expect("next_action");
+        let stop = next.find("Stop active GitCortex sessions");
+        let index = next.find("gcx index --commit");
+        assert!(stop.is_some() && stop < index, "{next}");
+        let rerun = next.find("rerun `gcx review cross-branch` before reconnecting");
+        let retry = next.find("reconnect and retry `review_cross_branch`");
+        assert!(index < rerun && index < retry, "{next}");
+        assert_eq!(
+            data["index"]["head_b"]["next_action"],
+            "Follow the recovery steps in this review's next_action.",
+            "{data}"
+        );
+
+        let mut params = live.params();
+        params["schema"] = json!("gcx.evidence.v1");
+        let v1 = live.structured(params).await;
+        assert_eq!(v1["state"], "not_ready", "{v1}");
+        assert_eq!(v1["stability"], "experimental", "{v1}");
+        assert_eq!(v1["evidence"]["missing"], data["missing"], "{v1}");
         live.stop().await;
     });
 }
@@ -150,6 +179,7 @@ fn go_scenario_identifies_b_new_caller_and_excludes_control() {
             .structured(json!({"base": revs.base, "head_a": "agent-a", "head_b": "agent-b"}))
             .await;
         assert_eq!(data["state"], "ready", "{data}");
+        assert_eq!(data["stability"], "experimental", "{data}");
         assert_eq!(
             (&data["base"], &data["head_a"], &data["head_b"]),
             (&json!(revs.base), &json!(revs.head_a), &json!(revs.head_b))
@@ -179,6 +209,7 @@ fn go_scenario_identifies_b_new_caller_and_excludes_control() {
             .await;
         assert_eq!(v1["schema"], "gcx.evidence.v1", "{v1}");
         assert_eq!(v1["state"], "ready", "{v1}");
+        assert_eq!(v1["stability"], "experimental", "{v1}");
         assert_eq!(v1["head_b_oid"], json!(revs.head_b), "{v1}");
         assert_eq!(v1["verification"], "not_run", "{v1}");
         assert_eq!(v1["evidence"]["interactions"], data["interactions"], "{v1}");

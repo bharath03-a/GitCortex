@@ -873,7 +873,7 @@ impl GitCortexServer {
     }
 
     #[tool(
-        description = "Use when two branches share a merge base and you need to know whether B adds calls to declarations A changed. Joins exact base→head_a changes with base→head_b new call sites. Requires all three commits indexed by full SHA; an empty result is not a safety verdict."
+        description = "Use when two branches share a merge base and you need to know whether B adds calls to declarations A changed. Experimental: joins base→head_a changes with base→head_b call edges from a partial index (unresolved calls and ignored, oversized or unsupported files are missing), can include weak name-only matches, and compiles nothing. Requires all three commits indexed by full SHA; stop active MCP sessions before indexing them with the CLI. An empty result or zero unresolved_references is not a safety verdict."
     )]
     async fn review_cross_branch(
         &self,
