@@ -71,6 +71,19 @@ async fn tick_or_wakeup(tick: &mut Interval, wakeup: Option<Instant>) {
     }
 }
 
+/// Preserve the branch cache across ordinary source-event ticks (where
+/// `HeadProbe` and namespace stamps detect ref/HEAD changes), while
+/// invalidating on explicit rescan, unhealthy/unestablished checkout state, or
+/// ignore-rule changes/read failures.
+fn invalidate_branch_cache(
+    rescan: bool,
+    unhealthy: bool,
+    scope_unknown: bool,
+    rules_uncertain: bool,
+) -> bool {
+    rescan || unhealthy || scope_unknown || rules_uncertain
+}
+
 /// Rules file hash; `None` when it could not be read safely.
 type RulesHash = Option<Option<String>>;
 
@@ -296,21 +309,20 @@ async fn run_watcher(
         tokio::select! {
             path = rx.recv() => {
                 let Some(path) = path else { break; };
-                branch_cache.invalidate();
                 probe_period = MIN_IDLE_PROBE;
                 last_event = Instant::now();
                 first_event.get_or_insert(last_event);
                 wakeup = Some(quiet_deadline(last_event));
                 events_pending.store(true, Ordering::Release);
                 queue_pending(&mut pending, path, &rescan);
-                if rescan.load(Ordering::Acquire) { unhealthy.store(true, Ordering::Release); }
+                if rescan.load(Ordering::Acquire) {
+                    branch_cache.invalidate();
+                    unhealthy.store(true, Ordering::Release);
+                }
             }
             _ = tick_or_wakeup(&mut tick, wakeup) => {
                 // One shot, so an elapsed deadline cannot spin the loop.
                 if wakeup.is_some_and(|at| at <= Instant::now()) { wakeup = None; }
-                if rescan.load(Ordering::Acquire) || events_pending.load(Ordering::Acquire) {
-                    branch_cache.invalidate();
-                }
                 let healthy_idle = previous_scope.is_some() && pending.is_empty()
                     && first_event.is_none() && !unhealthy.load(Ordering::Acquire)
                     && !events_pending.load(Ordering::Acquire) && !rescan.load(Ordering::Acquire);
@@ -320,9 +332,18 @@ async fn run_watcher(
                 last_head_probe = Instant::now();
                 let rules = super::ignore_rules::rules_hash(&repo_root).ok();
                 let rules_changed = applied_rules.as_ref().is_some_and(|applied| applied != &rules);
+                if invalidate_branch_cache(
+                    rescan.load(Ordering::Acquire),
+                    unhealthy.load(Ordering::Acquire),
+                    previous_scope.is_none(),
+                    rules_changed || rules.is_none(),
+                ) {
+                    branch_cache.invalidate();
+                }
                 let Some((CheckoutState { branch: current, head: Some(head) }, cached)) =
                     branch_cache.resolve(&repo_root, Instant::now())
                 else {
+                    branch_cache.invalidate();
                     unhealthy.store(true, Ordering::Release);
                     continue;
                 };
@@ -366,11 +387,10 @@ async fn run_watcher(
                 let due = due || burst_expired(first_event, Instant::now());
                 let recover = rescan.swap(false, Ordering::AcqRel) || branch_changed || rules_changed;
                 if !recover && !due && !head_changed { continue; }
-                // Cache only gates idle ticks; any write re-verifies via CLI.
+                // Cache only gates non-write ticks; any write re-verifies via CLI.
                 if cached {
-                    branch_cache.invalidate();
                     let expected = CheckoutState { branch: current.clone(), head: Some(head.clone()) };
-                    if checkout_state(&repo_root).as_ref() != Some(&expected) {
+                    if !branch_cache.revalidate(&repo_root, &expected, Instant::now()) {
                         events_pending.store(true, Ordering::Release);
                         unhealthy.store(true, Ordering::Release);
                         if recover { rescan.store(true, Ordering::Release); }
@@ -411,6 +431,7 @@ async fn run_watcher(
                         unhealthy.store(needs_rescan, Ordering::Release);
                     }
                     Err(error) => {
+                        branch_cache.invalidate();
                         rescan.store(true, Ordering::Release);
                         events_pending.store(true, Ordering::Release);
                         unhealthy.store(true, Ordering::Release);
@@ -580,7 +601,7 @@ fn checkout_state(root: &Path) -> Option<CheckoutState> {
     resolve_checkout(root).map(|(_, state)| state)
 }
 
-/// Idle-tick only cache of the CLI branch key. Ref-namespace changes that do
+/// Non-write tick cache of the CLI branch key. Ref-namespace changes that do
 /// not move HEAD (e.g. a colliding tag) change the key's namespace stamp.
 #[derive(Debug, Default)]
 struct BranchCache {
@@ -592,6 +613,21 @@ impl BranchCache {
     fn invalidate(&mut self) {
         self.entry = None;
         self.probe = HeadProbe::default();
+    }
+
+    /// Uncached CLI revalidation before any graph write. Clears the cache first
+    /// so errors or mismatches fail closed, and re-seeds only when the verified
+    /// checkout matches `expected`.
+    fn revalidate(&mut self, root: &Path, expected: &CheckoutState, now: Instant) -> bool {
+        self.invalidate();
+        let Some((key, state)) = resolve_checkout(root) else {
+            return false;
+        };
+        if state != *expected {
+            return false;
+        }
+        self.entry = Some((key, state.branch, now));
+        true
     }
 
     fn get(&self, key: &HeadKey, now: Instant) -> Option<&str> {
@@ -1446,6 +1482,44 @@ mod tests {
         .expect("head");
         assert!(cache.resolve(tmp.path(), Instant::now()).is_none());
         assert!(cache.entry.is_none());
+    }
+
+    #[test]
+    fn branch_cache_invalidation_skips_ordinary_pending_events_and_preserves_safety_triggers() {
+        assert!(!invalidate_branch_cache(false, false, false, false));
+        assert!(invalidate_branch_cache(true, false, false, false));
+        assert!(invalidate_branch_cache(false, true, false, false));
+        assert!(invalidate_branch_cache(false, false, true, false));
+        assert!(invalidate_branch_cache(false, false, false, true));
+    }
+
+    #[test]
+    fn branch_cache_revalidate_reseeds_on_match_and_fails_closed_on_mismatch() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let repo = init_repo(tmp.path(), "main");
+        let first = commit(&repo);
+        let expected = CheckoutState {
+            branch: "main".into(),
+            head: Some(first.to_string()),
+        };
+        let mut cache = BranchCache::default();
+        let now = Instant::now();
+        let (state, from_cache) = cache.resolve(tmp.path(), now).expect("seed");
+        assert_eq!(state, expected);
+        assert!(!from_cache);
+
+        assert!(cache.revalidate(tmp.path(), &expected, now));
+        let (state, from_cache) = cache.resolve(tmp.path(), now).expect("reseeded");
+        assert_eq!(state, expected);
+        assert!(from_cache);
+
+        let second = commit(&repo);
+        assert!(!cache.revalidate(tmp.path(), &expected, now));
+        assert!(cache.entry.is_none());
+        let (state, from_cache) = cache.resolve(tmp.path(), now).expect("fresh");
+        assert!(!from_cache);
+        assert_eq!(state.branch, "main");
+        assert_eq!(state.head, Some(second.to_string()));
     }
 
     #[test]
