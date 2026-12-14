@@ -4,8 +4,10 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-pub const INITIAL_DELAY: Duration = Duration::from_secs(30);
 pub const BASE_PERIOD: Duration = Duration::from_secs(5 * 60);
+/// Retention is daily; keep its Git and store work out of startup, when
+/// attached worktree daemons would otherwise all run it at once.
+pub const INITIAL_DELAY: Duration = BASE_PERIOD;
 pub const MAX_BACKOFF: Duration = Duration::from_secs(6 * 60 * 60);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,20 +62,22 @@ pub fn now_unix() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// Run `work` only if the store is free; never waits on an active owner.
+/// Run `work` only if the store is free and cleanup is due; never waits on an
+/// active owner. Due-ness is checked under the lock so concurrent periodic and
+/// shutdown attempts cannot both run.
 pub fn attempt_with_store<S>(
     store: &Mutex<S>,
-    due: bool,
+    due: impl FnOnce(&S) -> bool,
     work: impl FnOnce(&mut S) -> anyhow::Result<usize>,
 ) -> Outcome {
-    if !due {
-        return Outcome::SkippedNotDue;
-    }
     let mut guard = match store.try_lock() {
         Ok(guard) => guard,
         Err(TryLockError::WouldBlock) => return Outcome::SkippedBusy,
         Err(TryLockError::Poisoned(_)) => return Outcome::Failed("store lock poisoned".to_owned()),
     };
+    if !due(&guard) {
+        return Outcome::SkippedNotDue;
+    }
     match work(&mut guard) {
         Ok(dropped) => Outcome::Completed { dropped },
         Err(error) => Outcome::Failed(failure_category(&error)),
@@ -81,7 +85,7 @@ pub fn attempt_with_store<S>(
 }
 
 /// Error chains can carry repository paths in context; logs must not.
-fn failure_category(error: &anyhow::Error) -> String {
+pub fn failure_category(error: &anyhow::Error) -> String {
     match error.root_cause().downcast_ref::<std::io::Error>() {
         Some(io) => format!("branch cleanup failed: io {}", io.kind()),
         None => "branch cleanup failed".to_owned(),
@@ -96,27 +100,35 @@ mod tests {
     fn busy_owner_is_explicit_skip_without_running_work() {
         let store = Mutex::new(0u32);
         let _held = store.lock().expect("hold");
-        let outcome = attempt_with_store(&store, true, |_| panic!("must not run"));
+        let outcome = attempt_with_store(
+            &store,
+            |_| panic!("due checked under lock"),
+            |_| panic!("must not run"),
+        );
         assert_eq!(outcome, Outcome::SkippedBusy);
     }
 
     #[test]
-    fn not_due_skips_without_locking() {
-        let store = Mutex::new(0u32);
-        let _held = store.lock().expect("hold");
-        let outcome = attempt_with_store(&store, false, |_| panic!("must not run"));
+    fn not_due_is_checked_under_the_lock_and_skips_work() {
+        let store = Mutex::new(7u32);
+        let outcome = attempt_with_store(&store, |n| *n == 0, |_| panic!("must not run"));
         assert_eq!(outcome, Outcome::SkippedNotDue);
     }
 
     #[test]
     fn free_store_runs_work_and_reports_failures() {
         let store = Mutex::new(0u32);
-        let ok = attempt_with_store(&store, true, |n| {
-            *n += 1;
-            Ok(3)
-        });
+        let ok = attempt_with_store(
+            &store,
+            |_| true,
+            |n| {
+                *n += 1;
+                Ok(3)
+            },
+        );
         assert_eq!(ok, Outcome::Completed { dropped: 3 });
-        let failed = attempt_with_store(&store, true, |_| anyhow::bail!("inventory unavailable"));
+        let failed =
+            attempt_with_store(&store, |_| true, |_| anyhow::bail!("inventory unavailable"));
         assert_eq!(failed, Outcome::Failed("branch cleanup failed".to_owned()));
     }
 
@@ -124,10 +136,14 @@ mod tests {
     fn failure_outcome_omits_context_paths() {
         let store = Mutex::new(0u32);
         let path = "/home/alice/secret-repo/.git";
-        let failed = attempt_with_store(&store, true, |_| {
-            let io = std::io::Error::new(std::io::ErrorKind::NotFound, "missing");
-            Err(anyhow::Error::new(io).context(format!("reading {path}")))
-        });
+        let failed = attempt_with_store(
+            &store,
+            |_| true,
+            |_| {
+                let io = std::io::Error::new(std::io::ErrorKind::NotFound, "missing");
+                Err(anyhow::Error::new(io).context(format!("reading {path}")))
+            },
+        );
         let Outcome::Failed(message) = failed else {
             panic!("expected failure, got {failed:?}");
         };

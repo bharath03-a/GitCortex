@@ -51,16 +51,17 @@ def check(binary, root):
         request(client, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
                 "clientInfo": {"name": "gc-replay", "version": "1"}}, 1)
         request(client, "notifications/initialized", {})
-        while not marker.exists() and time.monotonic() - started < 60:
-            time.sleep(0.5)
-        after = names()
-        if not marker.exists() or after != ["deadbeef", "main"]:
-            raise RuntimeError(f"unexpected final inventory: {after}")
         request(client, "tools/list", {}, 2)
-        print(json.dumps(dict(before=before, after=after, elapsed=time.monotonic() - started)))
     finally:
         client.stdin.close()
         client.wait(timeout=15)
+    # Periodic cleanup waits minutes; a short session gets it on daemon shutdown.
+    while not marker.exists() and time.monotonic() - started < 60:
+        time.sleep(0.5)
+    after = names()
+    if not marker.exists() or after != ["deadbeef", "main"]:
+        raise RuntimeError(f"unexpected final inventory: {after}")
+    print(json.dumps(dict(before=before, after=after, elapsed=time.monotonic() - started)))
 
 
 if __name__ == "__main__":

@@ -320,6 +320,66 @@ fn client_connect_survives_daemon_restart() {
 }
 
 #[test]
+fn last_disconnect_keeps_checked_out_branch_that_shares_a_tag_name() {
+    let fixture = Fixture::indexed();
+    let repo = fixture.repo.path();
+    let reindex = || {
+        let init = fixture
+            .gcx()
+            .args(["init", "--editor", "none"])
+            .output()
+            .expect("gcx init");
+        assert!(init.status.success(), "{init:?}");
+    };
+    let indexed = || -> Vec<String> {
+        let registry =
+            std::fs::read(fixture.repo_data_dir().join("branches.json")).expect("branch registry");
+        let registry: Value = serde_json::from_slice(&registry).expect("registry JSON");
+        registry
+            .as_array()
+            .expect("registry entries")
+            .iter()
+            .map(|entry| entry["name"].as_str().expect("name").to_owned())
+            .collect()
+    };
+    git(repo, &["checkout", "-q", "-b", "gone"]);
+    reindex();
+    git(repo, &["checkout", "-q", "-b", "release"]);
+    git(repo, &["tag", "release"]);
+    reindex();
+    git(repo, &["branch", "-D", "gone"]);
+    assert!(indexed().contains(&"heads/release".to_owned()));
+    // The watcher can rebuild a dropped index before the daemon exits. Semantic
+    // search is off here, so only a drop would touch this branch's sidecar.
+    let sidecar = fixture.repo_data_dir().join(format!(
+        "embeddings_{}.bin",
+        gitcortex_store::branch::sanitize("heads/release")
+    ));
+    std::fs::write(&sidecar, b"sentinel").expect("sidecar");
+
+    let mut client = fixture.client();
+    assert_eq!(client.initialize_and_list_tools(), ["gcx"]);
+    client.close();
+
+    // The dropped control branch proves that shutdown cleanup ran.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while indexed().contains(&"gone".to_owned()) {
+        assert!(
+            Instant::now() < deadline,
+            "cleanup never ran: {:?}",
+            indexed()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        indexed().contains(&"heads/release".to_owned()),
+        "{:?}",
+        indexed()
+    );
+    assert!(sidecar.exists(), "index was dropped and rebuilt");
+}
+
+#[test]
 fn client_connect_waits_for_a_hook_holding_the_graph() {
     let fixture = Fixture::indexed();
     let _env = STORE_ENV
