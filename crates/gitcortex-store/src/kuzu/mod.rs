@@ -7,8 +7,8 @@ use gitcortex_core::{
     error::{GitCortexError, Result},
     graph::{Edge, GraphDiff, Node, NodeId},
     resolution::{
-        database_candidate_count_is_resolvable, file_in_package_dir, package_call_target,
-        split_call_target, target_kind_labels,
+        database_candidate_count_is_resolvable, file_in_package_dir, is_package_call_target,
+        package_call_target, split_call_target, target_kind_labels,
     },
     schema::{EdgeConfidence, EdgeKind, NodeKind, SCHEMA_VERSION},
     store::{
@@ -29,7 +29,7 @@ mod values;
 
 pub use compact::{CompactPhase, CompactReport};
 
-use conv::{edge_kind_from_str, lang_scope_clause, vis_str};
+use conv::{edge_kind_from_str, kind_from_str, lang_scope_clause, vis_str};
 use escape::{esc, esc_multiline};
 use queries::{row_to_node, rows_to_nodes, NODE_COLS, NODE_COL_COUNT, SYMBOL_RANK};
 use values::{i64_val, str_val};
@@ -378,20 +378,23 @@ fn resolvable_target_ids(
     let mut by_name: HashMap<String, Vec<String>> =
         target_candidates(conn, nt, names, edge_kind, scope_clause)?
             .into_iter()
-            .map(|(name, found)| (name, found.into_iter().map(|(id, _)| id).collect()))
+            .map(|(name, found)| (name, found.into_iter().map(|(id, _, _)| id).collect()))
             .collect();
     by_name.retain(|_, ids| database_candidate_count_is_resolvable(ids.len() as i64));
     Ok(by_name)
 }
 
-/// Every `(id, file)` definition named in `names`, before fan-out limits.
+/// `(id, file, kind)` of a possible target.
+type Candidate = (String, String, NodeKind);
+
+/// Every definition named in `names`, before fan-out limits.
 fn target_candidates(
     conn: &Connection,
     nt: &str,
     names: &HashSet<String>,
     edge_kind: &EdgeKind,
     scope_clause: &str,
-) -> Result<HashMap<String, Vec<(String, String)>>> {
+) -> Result<HashMap<String, Vec<Candidate>>> {
     if names.is_empty() {
         return Ok(HashMap::new());
     }
@@ -406,7 +409,7 @@ fn target_candidates(
         })
         .unwrap_or_default();
     let all_names: Vec<&String> = names.iter().collect();
-    let mut by_name: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    let mut by_name: HashMap<String, Vec<Candidate>> = HashMap::new();
     for chunk in all_names.chunks(DEFERRED_CHUNK) {
         let name_list = chunk
             .iter()
@@ -417,14 +420,15 @@ fn target_candidates(
             .query(&format!(
                 "MATCH (tgt:{nt}) \
                  WHERE tgt.name IN [{name_list}]{kind_and}{scope_clause} \
-                 RETURN tgt.name, tgt.id, tgt.file"
+                 RETURN tgt.name, tgt.id, tgt.file, tgt.kind"
             ))
             .map_err(|e| GitCortexError::Store(format!("resolve deferred candidates: {e}")))?;
         for row in rows.by_ref() {
-            by_name
-                .entry(str_val(&row[0])?)
-                .or_default()
-                .push((str_val(&row[1])?, str_val(&row[2])?));
+            by_name.entry(str_val(&row[0])?).or_default().push((
+                str_val(&row[1])?,
+                str_val(&row[2])?,
+                kind_from_str(&str_val(&row[3])?),
+            ));
         }
     }
     Ok(by_name)
@@ -584,12 +588,12 @@ fn resolve_calls_batch(
             };
             let tgt_ids: Vec<&String> = found
                 .iter()
-                .filter(|(_, file)| {
+                .filter(|(_, file, kind)| {
                     package
                         .as_deref()
-                        .map_or(true, |dir| file_in_package_dir(file, dir))
+                        .map_or(true, |package| is_package_call_target(file, kind, package))
                 })
-                .map(|(id, _)| id)
+                .map(|(id, _, _)| id)
                 .collect();
             if tgt_ids.is_empty() || !database_candidate_count_is_resolvable(tgt_ids.len() as i64) {
                 continue;
@@ -632,7 +636,7 @@ pub(super) struct RawReference {
 }
 
 impl RawReference {
-    /// `(package dir, name)` this reference resolves against.
+    /// `(package, name)` this reference resolves against.
     pub(super) fn target(&self) -> (Option<&str>, &str) {
         if self.kind == EdgeKind::Calls {
             split_call_target(&self.src_file, &self.target_name)

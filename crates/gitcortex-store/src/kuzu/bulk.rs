@@ -18,7 +18,8 @@ use gitcortex_core::{
     error::{GitCortexError, Result},
     graph::{Edge, Node, NodeId},
     resolution::{
-        database_candidate_count_is_resolvable, file_in_package_dir, target_kind_is_valid,
+        database_candidate_count_is_resolvable, file_in_package_dir, is_package_call_target,
+        target_kind_is_valid,
     },
     schema::{EdgeConfidence, EdgeKind},
 };
@@ -187,7 +188,9 @@ pub(super) fn reconcile_full_index_edges(
             .filter(|&idx| {
                 let node = &dedup_nodes[idx];
                 if !target_kind_is_valid(edge_kind, &node.kind)
-                    || package.is_some_and(|dir| !file_in_package_dir(&node.file, dir))
+                    || package.is_some_and(|package| {
+                        !is_package_call_target(&node.file, &node.kind, package)
+                    })
                 {
                     return false;
                 }

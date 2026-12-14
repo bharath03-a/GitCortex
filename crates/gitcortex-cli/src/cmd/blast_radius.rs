@@ -2,12 +2,15 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use gitcortex_core::{graph::Node, store::GraphStore};
-use gitcortex_mcp::mcp::impact::{analyze, report_json, AffectedCaller, Impact};
+use gitcortex_mcp::mcp::coverage::Coverage;
+use gitcortex_mcp::mcp::impact::{analyze, report_json, AffectedCaller};
 use gitcortex_mcp::mcp::revision::{resolve_exact_revision, RevisionError};
 use gitcortex_store::kuzu::KuzuGraphStore;
-use serde_json::json;
 
-use crate::exit::CliExit;
+use crate::{
+    exit::CliExit,
+    inert::{code_cell, code_span, plain},
+};
 
 #[derive(clap::ValueEnum, Clone, Debug)]
 pub enum BlastFormat {
@@ -42,57 +45,87 @@ pub fn run(base: String, head: String, depth: u8, format: BlastFormat) -> Result
                 index.indexed_revision.as_deref().unwrap_or("nothing"),
             )));
         }
-    }
-
-    let Impact {
-        changed: changed_nodes,
-        affected,
-        risk,
-    } = analyze(&store, &base_key, &head_key, depth)?;
-
-    if changed_nodes.is_empty() {
-        match format {
-            BlastFormat::Text => println!("No changes between {base} and {head}."),
-            BlastFormat::GithubComment => {
-                println!("## Blast Radius\n\nNo changes detected between `{base}` and `{head}`.")
-            }
-            BlastFormat::Json => {
-                let out = json!({
-                    "base": base_oid, "head": head_oid,
-                    "risk": "NONE", "changed_count": 0, "affected_count": 0,
-                    "changed_nodes": [], "affected_callers": []
-                });
-                println!("{}", serde_json::to_string_pretty(&out)?);
-            }
+        // `ready` also covers edits `gcx serve` verified; those are not `oid`.
+        if store.working_tree_dirty(branch)? {
+            return Err(anyhow::Error::new(CliExit::NotReady).context(format!(
+                "index on branch '{branch}' includes uncommitted edits, so it does not describe {oid}; commit or revert them, run `gcx init`, and retry"
+            )));
         }
-        return Ok(());
     }
+
+    let impact = analyze(&store, &base_key, &head_key, depth)?;
+    let coverage = Coverage::between(&repo_root, &base_oid, &head_oid, &impact.changed)
+        .context("comparing changed files failed")?;
+    let risk = coverage.risk(&impact);
+    let (changed, affected) = (&impact.changed, &impact.affected);
+    let files = &coverage.unassessed;
 
     match format {
-        BlastFormat::Text => print_text(&changed_nodes, &affected, &base, &head, risk),
-        BlastFormat::GithubComment => {
-            print_github_comment(&changed_nodes, &affected, &base, &head, risk)
+        BlastFormat::Json => {
+            let mut report = report_json(changed, affected, &base_oid, &head_oid, risk);
+            report["coverage"] = coverage.to_json();
+            println!("{}", serde_json::to_string_pretty(&report)?);
         }
-        BlastFormat::Json => println!(
-            "{}",
-            serde_json::to_string_pretty(&report_json(
-                &changed_nodes,
-                &affected,
-                &base_oid,
-                &head_oid,
-                risk
-            ))?
+        BlastFormat::Text if changed.is_empty() => {
+            println!("{}", no_symbol_changes(&base, &head, files, plain));
+        }
+        BlastFormat::GithubComment if changed.is_empty() => println!(
+            "## Blast Radius\n\n{}",
+            no_symbol_changes(&base, &head, files, code_span)
         ),
+        BlastFormat::Text => {
+            print_text(changed, affected, &base, &head, risk);
+            if let Some(note) = not_assessed(files, plain) {
+                println!("\n{note}");
+            }
+        }
+        BlastFormat::GithubComment => {
+            let note = not_assessed(files, code_span);
+            print_github_comment(changed, affected, &base, &head, risk, note.as_deref());
+        }
     }
 
     Ok(())
+}
+
+fn no_symbol_changes(
+    base: &str,
+    head: &str,
+    files: &[String],
+    render: fn(&str) -> String,
+) -> String {
+    let (base, head) = (render(base), render(head));
+    match not_assessed(files, render) {
+        None => format!("No changes between {base} and {head}."),
+        Some(note) => {
+            format!("No changes to indexed symbols between {base} and {head}. {note}")
+        }
+    }
+}
+
+/// Sentence naming the changed files a report says nothing about.
+fn not_assessed(files: &[String], render: fn(&str) -> String) -> Option<String> {
+    const SHOWN: usize = 5;
+    if files.is_empty() {
+        return None;
+    }
+    let mut listed = files
+        .iter()
+        .take(SHOWN)
+        .map(|file| render(file))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if files.len() > SHOWN {
+        listed.push_str(&format!(" and {} more", files.len() - SHOWN));
+    }
+    Some(format!("Changed files not assessed: {listed}."))
 }
 
 fn print_text(changed: &[Node], affected: &[AffectedCaller], base: &str, head: &str, risk: &str) {
     let sep = "─".repeat(52);
     println!("Blast Radius Report");
     println!("{sep}");
-    println!("  {head} → {base}");
+    println!("  {} → {}", plain(head), plain(base));
     println!(
         "  Changed: {}  |  Affected: {}  |  Risk: {risk}",
         changed.len(),
@@ -106,8 +139,8 @@ fn print_text(changed: &[Node], affected: &[AffectedCaller], base: &str, head: &
             println!(
                 "  {:10}  {:<30}  {}:{}",
                 n.kind,
-                n.name,
-                n.file.display(),
+                plain(&n.name),
+                plain(&n.file.to_string_lossy()),
                 n.span.start_line
             );
         }
@@ -122,8 +155,8 @@ fn print_text(changed: &[Node], affected: &[AffectedCaller], base: &str, head: &
                 caller.hop,
                 caller.risk,
                 n.kind,
-                n.name,
-                n.file.display(),
+                plain(&n.name),
+                plain(&n.file.to_string_lossy()),
                 n.span.start_line,
                 potential_label(caller)
             );
@@ -137,6 +170,7 @@ fn print_github_comment(
     base: &str,
     head: &str,
     risk: &str,
+    note: Option<&str>,
 ) {
     let risk_emoji = match risk {
         "LOW" => "🟢",
@@ -148,7 +182,9 @@ fn print_github_comment(
     println!("## {risk_emoji} Blast Radius — Risk: **{risk}**");
     println!();
     println!(
-        "> `{head}` → `{base}` · {} changed · {} affected",
+        "> {} → {} · {} changed · {} affected",
+        code_span(head),
+        code_span(base),
         changed.len(),
         affected.len()
     );
@@ -160,11 +196,10 @@ fn print_github_comment(
         println!("|------|------|------|");
         for n in changed {
             println!(
-                "| `{}` | `{}` | `{}:{}` |",
+                "| `{}` | {} | {} |",
                 n.kind,
-                n.name,
-                n.file.display(),
-                n.span.start_line
+                code_cell(&n.name),
+                code_cell(&location(n))
             );
         }
         println!();
@@ -177,21 +212,28 @@ fn print_github_comment(
         for caller in affected {
             let n = &caller.node;
             println!(
-                "| {} | {} | `{}` | `{}` | `{}:{}`{} |",
+                "| {} | {} | `{}` | {} | {}{} |",
                 caller.hop,
                 caller.risk,
                 n.kind,
-                n.name,
-                n.file.display(),
-                n.span.start_line,
+                code_cell(&n.name),
+                code_cell(&location(n)),
                 potential_label(caller)
             );
         }
         println!();
     }
 
+    if let Some(note) = note {
+        println!("{note}\n");
+    }
+
     println!("---");
     println!("_Generated by [GitCortex](https://github.com/bharath03-a/GitCortex)_");
+}
+
+fn location(node: &Node) -> String {
+    format!("{}:{}", node.file.to_string_lossy(), node.span.start_line)
 }
 
 fn potential_label(caller: &AffectedCaller) -> &'static str {
@@ -213,7 +255,7 @@ fn git_output(root: &Path, args: &[&str]) -> Result<std::process::Output> {
 fn resolve_ref(root: &Path, reference: &str) -> Result<String> {
     resolve_exact_revision(root, reference).map_err(|err| match err {
         RevisionError::Repository(_) => anyhow::Error::new(err),
-        RevisionError::Invalid(_) | RevisionError::Ambiguous(_) => {
+        RevisionError::Invalid(_) | RevisionError::Ambiguous(_) | RevisionError::Unsupported(_) => {
             anyhow::Error::new(CliExit::InvalidInput).context(err.to_string())
         }
     })

@@ -451,7 +451,11 @@ these as `params` to `gcx` with `action: "blast_radius"`. Both commits need
 snapshots indexed under their full SHAs, as in the PR workflow below. A missing,
 stale, or unverified snapshot produces `state: "not_ready"` with readiness for
 both revisions. Large MCP reports include exact counts and a truncation flag.
-Use CLI JSON for the full lists.
+Use CLI JSON for the full symbol and caller lists.
+
+CLI JSON and MCP reports list changed files they could not assess under
+`coverage`. If only such files changed, `risk` is `UNKNOWN`, not `NONE`
+([details](docs/REFERENCE.md#gcx-blast-radius)).
 
 Show which callers are affected by changes between two branches. `--base` defaults to the current checkout branch and `--head` defaults to `HEAD`; pass `--base main --head HEAD` explicitly to compare your current branch against `main`.
 
