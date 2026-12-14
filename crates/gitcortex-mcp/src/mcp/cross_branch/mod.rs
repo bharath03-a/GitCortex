@@ -116,6 +116,9 @@ pub enum Reason {
     /// The pair exists in the base but B edited the caller's text, which can
     /// hide an added call or changed arguments behind the one edge per pair.
     ExistingCallerModified,
+    /// Potential evidence: B moved an unchanged callee declaration to another
+    /// file in the same directory; matched via its unique base identity.
+    TargetMovedOnB,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -353,6 +356,7 @@ fn interaction_json(i: &Interaction) -> Value {
         "reason": match i.reason {
             Reason::NewCall => "new_call",
             Reason::ExistingCallerModified => "existing_caller_modified",
+            Reason::TargetMovedOnB => "target_moved_on_b",
         },
         "confidence": i.confidence.to_string(),
         "language": i.language,

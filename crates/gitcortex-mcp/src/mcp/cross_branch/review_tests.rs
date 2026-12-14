@@ -5,7 +5,7 @@ use std::path::Path;
 use gitcortex_store::kuzu::KuzuGraphStore;
 
 use super::scenario_tests::{
-    branches, commit_files, index, ready, request, scenario_evidence, Scenario, GO,
+    branches, commit_files, index, ready, request, scenario_evidence, Revs, Scenario, GO,
 };
 use super::{cross_branch_impact, Caps, Change, Freshness, Label, Reason, Request, Side};
 use crate::mcp::test_support::{git, lock_stores, TempRepo};
@@ -234,6 +234,106 @@ fn moved_declaration_is_reported_as_potential_move_not_removal() {
         evidence.interactions
     );
     assert_eq!(evidence.to_json()["interactions"][0]["change"], "moved");
+}
+
+#[test]
+fn b_side_moved_declaration_surfaces_signup_as_potential_and_excludes_billing() {
+    let _stores = lock_stores();
+    let repo = TempRepo::init();
+    let root = repo.path();
+    let base = commit_files(root, GO.base, "base");
+    git(root, &["switch", "-c", "agent-a"]);
+    let head_a = commit_files(root, GO.a, "A drops a parameter");
+    git(root, &["switch", "-c", "agent-b", &base]);
+    git(root, &["mv", "auth/auth.go", "auth/validate.go"]);
+    let head_b = commit_files(root, GO.b, "B moves auth and adds callers");
+    git(root, &["switch", "main"]);
+    let revs = Revs {
+        base,
+        head_a,
+        head_b,
+    };
+    // Precondition from the reproduction: Git merges the branches cleanly.
+    git(
+        root,
+        &["merge-tree", "--write-tree", &revs.head_a, &revs.head_b],
+    );
+    let mut store = KuzuGraphStore::open(root).expect("store");
+    index(&repo, &mut store, &[&revs.base, &revs.head_a, &revs.head_b]);
+    let evidence = ready(cross_branch_impact(root, &store, &request(&revs)).expect("impact"));
+
+    let hits: Vec<_> = evidence
+        .interactions
+        .iter()
+        .map(|i| {
+            (
+                i.caller.name.as_str(),
+                i.label,
+                i.change,
+                i.reason,
+                i.declaration.file.clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        hits,
+        vec![(
+            "Signup",
+            Label::Potential,
+            Change::Signature,
+            Reason::TargetMovedOnB,
+            Path::new("auth/auth.go").to_path_buf()
+        )],
+        "{:?}",
+        evidence.interactions
+    );
+    assert!(evidence.interactions.iter().all(
+        |i| i.caller.name != "Charge" && i.declaration.file != Path::new("billing/billing.go")
+    ));
+    assert_eq!(evidence.unresolved_references, 0);
+
+    let json = evidence.to_json();
+    assert_eq!(json["interactions"][0]["label"], "potential");
+    assert_eq!(json["interactions"][0]["change"], "signature");
+    assert_eq!(json["interactions"][0]["reason"], "target_moved_on_b");
+}
+
+#[test]
+fn b_side_cross_package_remove_and_add_is_not_matched_as_move() {
+    let _stores = lock_stores();
+    let repo = TempRepo::init();
+    let root = repo.path();
+    let base = commit_files(root, &GO.base[..2], "base");
+    git(root, &["switch", "-c", "agent-a"]);
+    let head_a = commit_files(root, &GO.a[..1], "A drops a parameter");
+    git(root, &["switch", "-c", "agent-b", &base]);
+    git(root, &["rm", "auth/auth.go"]);
+    let head_b = commit_files(
+        root,
+        &[
+            (
+                "billing/billing.go",
+                "package billing\n\nfunc Validate(user, tenant string) bool {\n\treturn user != \"\" && tenant != \"\"\n}\n",
+            ),
+            GO.b[1],
+        ],
+        "B removes auth and adds unrelated billing package",
+    );
+    git(root, &["switch", "main"]);
+    let revs = Revs {
+        base,
+        head_a,
+        head_b,
+    };
+    let mut store = KuzuGraphStore::open(root).expect("store");
+    index(&repo, &mut store, &[&revs.base, &revs.head_a, &revs.head_b]);
+    let evidence = ready(cross_branch_impact(root, &store, &request(&revs)).expect("impact"));
+    assert!(
+        evidence.interactions.is_empty(),
+        "{:?}",
+        evidence.interactions
+    );
+    assert_eq!(evidence.unresolved_references, 0);
 }
 
 #[test]
