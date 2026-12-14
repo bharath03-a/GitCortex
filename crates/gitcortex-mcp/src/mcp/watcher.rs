@@ -16,7 +16,7 @@ use tokio::time::{interval, sleep_until, Instant, Interval, MissedTickBehavior};
 use tracing::{info, warn};
 
 const DEBOUNCE_MS: u64 = 500;
-const MAX_BATCH_MS: u64 = 1_000;
+const MAX_BATCH_MS: u64 = 2_000;
 const MAX_PENDING: usize = 4096;
 const MIN_IDLE_PROBE: Duration = Duration::from_secs(2);
 const MAX_IDLE_PROBE: Duration = Duration::from_secs(8);
@@ -41,17 +41,26 @@ fn skip_quiet_tick(
     healthy_idle && since_head_probe < MIN_IDLE_PROBE && since_source_probe < probe_period
 }
 
-/// When the active batch becomes due. Once `MAX_BATCH_MS` has passed, an armed
-/// wakeup stays put so a burst cannot postpone it; with none armed (the batch
-/// failed), retry after a debounce rather than on every event.
-fn batch_wakeup(armed: Option<Instant>, first: Instant, last: Instant) -> Instant {
-    let quiet = last + Duration::from_millis(DEBOUNCE_MS);
-    let cap = first + Duration::from_millis(MAX_BATCH_MS);
-    if cap > last {
-        quiet.min(cap)
-    } else {
-        armed.unwrap_or(quiet)
-    }
+/// Earliest time the active batch is quiet; the only deadline worth a wakeup.
+/// The burst cap stays on periodic ticks, where sustained writes coalesce.
+fn quiet_deadline(last: Instant) -> Instant {
+    last + Duration::from_millis(DEBOUNCE_MS)
+}
+
+fn burst_expired(first: Option<Instant>, now: Instant) -> bool {
+    first.is_some_and(|first| {
+        now.saturating_duration_since(first) >= Duration::from_millis(MAX_BATCH_MS)
+    })
+}
+
+fn batch_due(has_pending: bool, first: Option<Instant>, last: Instant, now: Instant) -> bool {
+    burst_expired(first, now) || (has_pending && now >= quiet_deadline(last))
+}
+
+/// An open batch probes sources once when it becomes due, which also finds
+/// missed events, so the periodic fallback only runs between batches.
+fn source_probe_due(active: bool, batch_open: bool, since: Duration, period: Duration) -> bool {
+    active || (!batch_open && since >= period)
 }
 
 /// Wait for the periodic tick or the batch wakeup, whichever is first.
@@ -290,14 +299,14 @@ async fn run_watcher(
                 branch_cache.invalidate();
                 probe_period = MIN_IDLE_PROBE;
                 last_event = Instant::now();
-                let first = *first_event.get_or_insert(last_event);
-                wakeup = Some(batch_wakeup(wakeup, first, last_event));
+                first_event.get_or_insert(last_event);
+                wakeup = Some(quiet_deadline(last_event));
                 events_pending.store(true, Ordering::Release);
                 queue_pending(&mut pending, path, &rescan);
                 if rescan.load(Ordering::Acquire) { unhealthy.store(true, Ordering::Release); }
             }
             _ = tick_or_wakeup(&mut tick, wakeup) => {
-                // One shot: failed batches retry on the periodic tick, not in a spin.
+                // One shot, so an elapsed deadline cannot spin the loop.
                 if wakeup.is_some_and(|at| at <= Instant::now()) { wakeup = None; }
                 if rescan.load(Ordering::Acquire) || events_pending.load(Ordering::Acquire) {
                     branch_cache.invalidate();
@@ -320,14 +329,13 @@ async fn run_watcher(
                 let scope = (current.clone(), head.clone());
                 let branch_changed = previous_scope.as_ref().map_or(true, |previous| previous.0 != current);
                 let head_changed = previous_scope.as_ref().is_some_and(|previous| previous.1 != head);
-                let due = first_event.is_some_and(|first: Instant| first.elapsed() >= Duration::from_millis(MAX_BATCH_MS))
-                    || (!pending.is_empty() && last_event.elapsed() >= Duration::from_millis(DEBOUNCE_MS));
+                let due = batch_due(!pending.is_empty(), first_event, last_event, Instant::now());
                 // Coalescing OS backends can omit a create event when a rename
                 // happens in the same directory. Probe changed source metadata
                 // on active batches. Back off only after quiet, successful scans.
                 // Query-time readiness still verifies against disk independently.
                 let active = due || head_changed || branch_changed || rescan.load(Ordering::Acquire);
-                if active || last_probe.elapsed() >= probe_period {
+                if source_probe_due(active, first_event.is_some(), last_probe.elapsed(), probe_period) {
                     match super::readiness::changed_sources(&repo_root) {
                         Ok(paths) => {
                             let mut observed = HashMap::new();
@@ -355,7 +363,7 @@ async fn run_watcher(
                         active || !pending.is_empty() || rescan.load(Ordering::Acquire));
                     last_probe = Instant::now();
                 }
-                let due = due || first_event.is_some_and(|first: Instant| first.elapsed() >= Duration::from_millis(MAX_BATCH_MS));
+                let due = due || burst_expired(first_event, Instant::now());
                 let recover = rescan.swap(false, Ordering::AcqRel) || branch_changed || rules_changed;
                 if !recover && !due && !head_changed { continue; }
                 // Cache only gates idle ticks; any write re-verifies via CLI.
@@ -369,6 +377,8 @@ async fn run_watcher(
                         continue;
                     }
                 }
+                // This attempt covers the armed batch; a failure retries on ticks.
+                wakeup = None;
                 events_pending.store(true, Ordering::Release);
                 if recover || head_changed {
                     unhealthy.store(true, Ordering::Release);
@@ -393,7 +403,7 @@ async fn run_watcher(
                         previous_scope = Some(scope);
                         applied_rules = Some(rules);
                         if let Ok(mut active) = branch.lock() { *active = current; }
-                        pending.clear(); first_event = None; wakeup = None;
+                        pending.clear(); first_event = None;
                         let more_events = event_epoch.load(Ordering::Acquire) != epoch || !rx.is_empty();
                         let needs_rescan = rescan.load(Ordering::Acquire);
                         events_pending.store(needs_rescan || more_events, Ordering::Release);
@@ -1037,18 +1047,53 @@ mod tests {
         ));
     }
 
+    /// Batch times in virtual ms for `events`, with periodic ticks at `phase`.
+    fn batch_times(events: &[u64], phase: u64, until: u64) -> Vec<u64> {
+        let start = Instant::now();
+        let (mut first, mut last, mut wakeup) = (None, start, None::<Instant>);
+        let mut batches = Vec::new();
+        for ms in 0..=until {
+            let now = start + Duration::from_millis(ms);
+            if events.contains(&ms) {
+                last = now;
+                first.get_or_insert(now);
+                wakeup = Some(quiet_deadline(last));
+            }
+            let woken = wakeup.is_some_and(|at| at <= now);
+            let ticked = ms % DEBOUNCE_MS == phase;
+            if (woken || ticked) && batch_due(first.is_some(), first, last, now) {
+                batches.push(ms);
+                first = None;
+                wakeup = None;
+            }
+        }
+        batches
+    }
+
     #[test]
-    fn batch_wakeup_tracks_debounce_and_burst_cap() {
-        let first = Instant::now();
-        let at = |ms| first + Duration::from_millis(ms);
-        assert_eq!(batch_wakeup(None, first, first), at(500));
-        assert_eq!(batch_wakeup(Some(at(500)), first, at(300)), at(800));
-        assert_eq!(batch_wakeup(Some(at(800)), first, at(700)), at(1_000));
-        // Events past the cap neither postpone an owed wakeup...
-        assert_eq!(batch_wakeup(Some(at(1_000)), first, at(1_001)), at(1_000));
-        // ...nor retry a failed batch immediately.
-        assert_eq!(batch_wakeup(None, first, at(5_000)), at(5_500));
-        assert_eq!(batch_wakeup(Some(at(5_500)), first, at(5_100)), at(5_500));
+    fn single_save_is_due_at_the_quiet_deadline_for_any_tick_phase() {
+        for phase in [0, 130, 499] {
+            assert_eq!(batch_times(&[0], phase, 3_000), [500]);
+        }
+        assert_eq!(batch_times(&[0, 300, 700], 130, 3_000), [1_200]);
+    }
+
+    #[test]
+    fn sustained_saves_coalesce_to_the_periodic_cap_then_flush_when_quiet() {
+        let events: Vec<u64> = (0..=40).map(|n| n * 250).collect();
+        assert_eq!(
+            batch_times(&events, 130, 12_000),
+            [2_130, 4_630, 7_130, 9_630, 10_500]
+        );
+    }
+
+    #[test]
+    fn periodic_source_probe_waits_for_an_open_batch() {
+        let period = MIN_IDLE_PROBE;
+        assert!(source_probe_due(false, false, period, period));
+        assert!(!source_probe_due(false, true, period, period));
+        assert!(source_probe_due(true, true, Duration::ZERO, period));
+        assert!(!source_probe_due(false, false, Duration::ZERO, period));
     }
 
     #[tokio::test]
@@ -1623,6 +1668,60 @@ mod tests {
         wait_for(&store, "main", "companion", &["feature_only"]).await;
         watcher.abort();
         let _ = watcher.await;
+    }
+
+    #[test]
+    fn sustained_edits_converge_during_and_after_the_stream() {
+        use crate::mcp::test_support::{commit_file, run_async};
+        const LIMIT: Duration = Duration::from_secs(20);
+        fn indexed_edits(store: &Mutex<KuzuGraphStore>) -> HashSet<String> {
+            let store = store.lock().expect("store");
+            store
+                .list_definitions("main", Path::new("a.rs"))
+                .expect("definitions")
+                .into_iter()
+                .map(|node| node.name)
+                .filter(|name| name.starts_with("edit_"))
+                .collect()
+        }
+        run_async(|repo| async move {
+            commit_file(repo.path(), "a.rs", "pub fn edit_0() {}\n", "start");
+            let root = repo.path().to_path_buf();
+            let store = Arc::new(Mutex::new(KuzuGraphStore::open(&root).expect("store")));
+            let watcher = spawn_file_watcher(
+                root.clone(),
+                store.clone(),
+                Arc::new(Mutex::new("main".to_owned())),
+                Arc::new(AtomicU64::new(0)),
+                Arc::new(AtomicBool::new(false)),
+            );
+            let started = Instant::now();
+            while !indexed_edits(&store).contains("edit_0") {
+                assert!(started.elapsed() < LIMIT, "startup did not converge");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+
+            let started = Instant::now();
+            let mut seen = indexed_edits(&store);
+            let mut edit = 0;
+            while seen.len() < 3 {
+                assert!(started.elapsed() < LIMIT, "sustained edits starved batches");
+                edit += 1;
+                let source = format!("pub fn edit_{edit}() {{}}\n");
+                std::fs::write(root.join("a.rs"), source).expect("edit");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                seen.extend(indexed_edits(&store));
+            }
+
+            let last = HashSet::from([format!("edit_{edit}")]);
+            let stopped = Instant::now();
+            while indexed_edits(&store) != last {
+                assert!(stopped.elapsed() < LIMIT, "final edit did not converge");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            watcher.abort();
+            let _ = watcher.await;
+        });
     }
 
     #[test]
