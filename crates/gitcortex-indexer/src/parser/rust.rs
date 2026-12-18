@@ -95,6 +95,18 @@ struct RustScopeImports {
     local_items: HashSet<String>,
 }
 
+struct FreeFunction {
+    id: NodeId,
+    // A unique, un-attributed declaration can be reached through an inline
+    // child's glob. The AST identity keeps this lookup in the immediate parent.
+    glob_parent: Option<usize>,
+}
+
+struct ParentGlob {
+    parent: usize,
+    local_values: HashSet<String>,
+}
+
 struct FileVisitor<'src> {
     source: &'src [u8],
     file: PathBuf,
@@ -109,10 +121,14 @@ struct FileVisitor<'src> {
     nodes: Vec<Node>,
     edges: Vec<Edge>,
     type_index: HashMap<String, NodeId>,
-    /// Qualified free-function name → NodeId.
-    fn_index: HashMap<String, NodeId>,
+    /// Qualified free-function name → declaration and graph identity.
+    fn_index: HashMap<String, FreeFunction>,
     /// Active `use` bindings and child `mod` declarations for the current scope.
     current_imports: RustScopeImports,
+    /// Direct parent functions stay separate from inherited import bindings.
+    parent_glob: Option<ParentGlob>,
+    parent_glob_safe_in_module: bool,
+    parent_glob_safe_in_body: bool,
     /// Local value bindings inside the current function (shadow bare calls).
     local_names: HashSet<String>,
     deferred_calls: Vec<(NodeId, String, u32)>,
@@ -162,6 +178,9 @@ impl<'src> FileVisitor<'src> {
             type_index: HashMap::new(),
             fn_index: HashMap::new(),
             current_imports: RustScopeImports::default(),
+            parent_glob: None,
+            parent_glob_safe_in_module: true,
+            parent_glob_safe_in_body: false,
             local_names: HashSet::new(),
             deferred_calls: Vec::new(),
             deferred_uses: Vec::new(),
@@ -371,9 +390,14 @@ impl<'src> FileVisitor<'src> {
                 }
                 "function_item" => {
                     if let Some(name) = self.field_text(child, "name") {
+                        let glob_parent = (!Self::has_outer_attribute(child)).then_some(node.id());
                         self.fn_index
                             .entry(Self::qualified(scope, &name))
-                            .or_default();
+                            .and_modify(|function| function.glob_parent = None)
+                            .or_insert_with(|| FreeFunction {
+                                id: NodeId::new(),
+                                glob_parent,
+                            });
                     }
                 }
                 "impl_item" => {
@@ -439,7 +463,7 @@ impl<'src> FileVisitor<'src> {
         } else {
             self.fn_index
                 .get(&Self::qualified(scope, &name))
-                .cloned()
+                .map(|function| function.id.clone())
                 .unwrap_or_else(NodeId::new)
         };
         let mut graph_node = self.make_node(id.clone(), kind, name, scope, node);
@@ -473,13 +497,15 @@ impl<'src> FileVisitor<'src> {
 
         // Walk the function body for call sites.
         if let Some(body) = node.child_by_field_name("body") {
-            let locals = self.declared_names(node);
+            let (locals, glob_safe) = self.function_scope(node);
             let saved_locals = std::mem::replace(&mut self.local_names, locals);
+            let saved_glob_safe = std::mem::replace(&mut self.parent_glob_safe_in_body, glob_safe);
             let saved_imports = self.current_imports.clone();
             self.collect_body_imports(body);
             self.collect_calls(body, &id, scope);
             self.current_imports = saved_imports;
             self.local_names = saved_locals;
+            self.parent_glob_safe_in_body = saved_glob_safe;
         }
     }
 
@@ -601,6 +627,9 @@ impl<'src> FileVisitor<'src> {
                     if let Some(path) = self.current_imports.bindings.get(name) {
                         return Some((path.join("::"), false));
                     }
+                    if let Some(path) = self.direct_parent_function(name) {
+                        return Some((path, false));
+                    }
                 }
                 Some((name.to_owned(), false))
             }
@@ -672,6 +701,37 @@ impl<'src> FileVisitor<'src> {
         }
     }
 
+    fn direct_parent_function(&self, name: &str) -> Option<String> {
+        let glob = self.parent_glob.as_ref()?;
+        if !self.parent_glob_safe_in_body
+            || !name.is_ascii()
+            || name.starts_with("r#")
+            || glob.local_values.contains(name)
+            || self.current_imports.local_items.contains(name)
+        {
+            return None;
+        }
+        // Rust binds `name` and `r#name` in the same namespace. The legacy
+        // maps keep source spelling, so check the other spelling before adding
+        // an extracted edge through the glob.
+        let raw_name = format!("r#{name}");
+        if self.local_names.contains(&raw_name)
+            || self.current_imports.bindings.contains_key(&raw_name)
+            || self.current_imports.local_items.contains(&raw_name)
+            || self
+                .fn_index
+                .contains_key(&Self::qualified(&self.mod_scope, &raw_name))
+        {
+            return None;
+        }
+        let (_, parent_scope) = self.mod_scope.split_last()?;
+        let path = Self::qualified(parent_scope, name);
+        self.fn_index
+            .get(&path)
+            .filter(|function| function.glob_parent == Some(glob.parent))?;
+        Some(path)
+    }
+
     /// Resolve a call: create an intra-file edge or push to deferred list.
     /// `line` is the 1-indexed source line of the call expression.
     fn record_call(
@@ -685,15 +745,17 @@ impl<'src> FileVisitor<'src> {
             return;
         }
         if callee_name.contains("::") {
-            if let Some(callee_id) = self.fn_index.get(&callee_name).cloned() {
-                self.edges.push(Edge::call(caller_id, callee_id, line));
+            if let Some(function) = self.fn_index.get(&callee_name) {
+                self.edges
+                    .push(Edge::call(caller_id, function.id.clone(), line));
             } else {
                 self.deferred_calls.push((caller_id, callee_name, line));
             }
         } else if !is_field_call {
             let local_qname = Self::qualified(&self.mod_scope, &callee_name);
-            if let Some(callee_id) = self.fn_index.get(&local_qname).cloned() {
-                self.edges.push(Edge::call(caller_id, callee_id, line));
+            if let Some(function) = self.fn_index.get(&local_qname) {
+                self.edges
+                    .push(Edge::call(caller_id, function.id.clone(), line));
             } else {
                 self.deferred_calls.push((caller_id, callee_name, line));
             }
@@ -835,10 +897,103 @@ impl<'src> FileVisitor<'src> {
             let child_imports =
                 self.collect_scope_imports(body, &new_scope, Some(&self.current_imports));
             let saved_imports = std::mem::replace(&mut self.current_imports, child_imports);
+            let saved_glob_safe = self.parent_glob_safe_in_module;
+            self.parent_glob_safe_in_module = saved_glob_safe
+                && Self::outer_attributes(node).all(|attr| self.glob_safe_attribute(attr));
+            let child_glob = self.collect_parent_glob(node, body);
+            let saved_glob = std::mem::replace(&mut self.parent_glob, child_glob);
             self.visit_items(body, &new_scope, Some(id));
+            self.parent_glob = saved_glob;
+            self.parent_glob_safe_in_module = saved_glob_safe;
             self.current_imports = saved_imports;
             self.mod_scope = saved_mod_scope;
         }
+    }
+
+    fn collect_parent_glob(&self, module: TsNode<'_>, body: TsNode<'_>) -> Option<ParentGlob> {
+        if !self.parent_glob_safe_in_module {
+            return None;
+        }
+        let parent = module.parent()?.id();
+        let mut direct_glob = false;
+        let mut local_values = HashSet::new();
+        let mut cursor = body.walk();
+        for item in body.named_children(&mut cursor) {
+            // NFC can equate a non-ASCII spelling with an ASCII one (K and K).
+            // Preserve source spelling in the existing parser maps.
+            if item
+                .child_by_field_name("name")
+                .is_some_and(|name| !self.text(name).is_ascii())
+            {
+                return None;
+            }
+            match item.kind() {
+                "use_declaration" => {
+                    let arg = item.child_by_field_name("argument")?;
+                    if !self.text(arg).is_ascii() {
+                        return None;
+                    }
+                    let parent_wildcard = arg.kind() == "use_wildcard"
+                        && arg
+                            .named_child(0)
+                            .is_some_and(|path| path.kind() == "super");
+                    if parent_wildcard && !Self::has_outer_attribute(item) {
+                        direct_glob = true;
+                    } else if Self::contains_wildcard(arg) {
+                        // Without resolving competing globs we cannot prove the target.
+                        return None;
+                    }
+                }
+                "const_item" | "static_item" => {
+                    let name = self.field_text(item, "name")?;
+                    local_values.insert(name.strip_prefix("r#").unwrap_or(&name).to_owned());
+                }
+                "attribute_item" | "inner_attribute_item" if !self.glob_safe_attribute(item) => {
+                    return None;
+                }
+                // These can introduce a value binding absent from the syntax index.
+                "macro_invocation" | "expression_statement" | "foreign_mod_item" | "ERROR" => {
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        direct_glob.then_some(ParentGlob {
+            parent,
+            local_values,
+        })
+    }
+
+    fn contains_wildcard(node: TsNode<'_>) -> bool {
+        let mut cursor = node.walk();
+        let found = node.kind() == "use_wildcard"
+            || node
+                .named_children(&mut cursor)
+                .any(Self::contains_wildcard);
+        found
+    }
+
+    fn glob_safe_attribute(&self, item: TsNode<'_>) -> bool {
+        // Other attributes may expand into declarations or rewrite a module.
+        matches!(
+            self.extract_attribute_name(item).as_deref(),
+            Some("cfg" | "test" | "doc" | "allow" | "warn" | "deny" | "forbid")
+        )
+    }
+
+    fn has_outer_attribute(item: TsNode<'_>) -> bool {
+        Self::outer_attributes(item).next().is_some()
+    }
+
+    fn outer_attributes(item: TsNode<'_>) -> impl Iterator<Item = TsNode<'_>> {
+        std::iter::successors(item.prev_named_sibling(), TsNode::prev_named_sibling)
+            .take_while(|sibling| {
+                matches!(
+                    sibling.kind(),
+                    "attribute_item" | "line_comment" | "block_comment"
+                )
+            })
+            .filter(|sibling| sibling.kind() == "attribute_item")
     }
 
     fn visit_const(&mut self, node: TsNode<'_>, scope: &[String], container_id: Option<NodeId>) {
@@ -1193,8 +1348,10 @@ impl<'src> FileVisitor<'src> {
     /// depth. Function-wide on purpose: a block-scoped shadow suppresses bare
     /// import qualification elsewhere in the function so calls stay inferred
     /// rather than linked to the wrong module.
-    fn declared_names(&self, fn_node: TsNode<'_>) -> HashSet<String> {
+    fn function_scope(&self, fn_node: TsNode<'_>) -> (HashSet<String>, bool) {
         let mut names = HashSet::new();
+        let mut glob_safe = self.parent_glob.is_some()
+            && Self::outer_attributes(fn_node).all(|attr| self.glob_safe_attribute(attr));
         let root_id = fn_node.id();
         let mut stack = vec![fn_node];
         while let Some(current) = stack.pop() {
@@ -1215,12 +1372,20 @@ impl<'src> FileVisitor<'src> {
                         names.insert(self.text(name).to_owned());
                     }
                 }
+                // A nested import (including inside a closure), a generated
+                // local, or unfamiliar binding pattern can shadow a glob.
+                "use_declaration" | "macro_invocation" | "match_arm" | "struct_item"
+                | "mod_item" | "foreign_mod_item" | "ERROR" => glob_safe = false,
+                "attribute_item" | "inner_attribute_item" => {
+                    glob_safe = glob_safe && self.glob_safe_attribute(current);
+                }
                 _ => {}
             }
             let mut cursor = current.walk();
             stack.extend(current.named_children(&mut cursor));
         }
-        names
+        glob_safe = glob_safe && names.iter().all(|name| name.is_ascii());
+        (names, glob_safe)
     }
 
     fn collect_pattern_identifiers(&self, node: TsNode<'_>, out: &mut HashSet<String>) {
@@ -1649,5 +1814,216 @@ pub fn check() {
         assert_eq!(local_calls, 1);
         let deferred: Vec<_> = r.deferred_calls.into_iter().map(|(_, n, _)| n).collect();
         assert_eq!(deferred, ["crate::billing::validate"]);
+    }
+
+    #[test]
+    fn direct_super_glob_resolves_only_functions_declared_in_the_parent() {
+        let src = r#"
+fn target() {}
+mod child {
+    use super::*;
+    fn positive() { target(); }
+    mod transitive {
+        use super::*;
+        fn ambiguous() { target(); }
+    }
+    mod nearer {
+        use super::*;
+        fn target() {}
+        mod nested {
+            use super::*;
+            fn positive() { target(); }
+        }
+    }
+}
+mod other {
+    pub fn target() {}
+}
+mod explicit {
+    use super::*;
+    use crate::other::target;
+    fn positive() { target(); }
+}
+"#;
+        let result = RustParser::new()
+            .parse(Path::new("src/lib.rs"), src)
+            .unwrap();
+        let calls: Vec<_> = result
+            .edges
+            .iter()
+            .filter(|edge| edge.kind == EdgeKind::Calls)
+            .map(|edge| {
+                let name = |id| {
+                    result
+                        .nodes
+                        .iter()
+                        .find(|node| &node.id == id)
+                        .unwrap()
+                        .qualified_name
+                        .as_str()
+                };
+                (name(&edge.src), name(&edge.dst))
+            })
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                ("crate::child::positive", "crate::target"),
+                (
+                    "crate::child::nearer::nested::positive",
+                    "crate::child::nearer::target"
+                ),
+                ("crate::explicit::positive", "crate::other::target"),
+            ]
+        );
+        assert_eq!(result.deferred_calls.len(), 1);
+        assert_eq!(result.deferred_calls[0].1, "target");
+    }
+
+    #[test]
+    fn ambiguous_super_glob_cases_do_not_extract_a_parent_call() {
+        let src = r#"
+fn target() {}
+mod shadowed {
+    use super::*;
+    fn replacement() {}
+    static target: fn() = replacement;
+    fn call() { target(); }
+}
+mod closure_import {
+    use super::*;
+    fn call() {
+        let run = || {
+            use crate::other::target;
+            target();
+        };
+        run();
+    }
+}
+mod other {
+    pub fn target() {}
+}
+mod unrelated {
+    pub fn extra() {}
+}
+mod competing_glob {
+    use super::*;
+    use crate::unrelated::{*};
+    fn call() { target(); }
+}
+#[cfg(any())]
+// A comment between the cfg attribute and its item still gates the function.
+fn drop<T>(_: T) {}
+mod disabled_target {
+    use super::*;
+    fn call() { drop(1); }
+}
+mod disabled_glob {
+    fn drop<T>(_: T) {}
+    mod nested {
+        #[cfg(any())]
+        use super::*;
+        fn call() { drop(1); }
+    }
+}
+"#;
+        let (_, edges) = parse(src);
+        assert!(!edges.iter().any(|edge| edge.kind == EdgeKind::Calls));
+    }
+
+    #[test]
+    fn raw_identifier_shadows_prevent_extracting_a_parent_glob_call() {
+        let src = r#"
+fn probe() -> u8 { 1 }
+mod raw_function {
+    use super::*;
+    fn r#probe() -> u8 { 2 }
+    pub fn call() -> u8 { probe() }
+}
+mod raw_static {
+    use super::*;
+    fn replacement() -> u8 { 3 }
+    static r#probe: fn() -> u8 = replacement;
+    pub fn call() -> u8 { probe() }
+}
+mod raw_local {
+    use super::*;
+    pub fn call() -> u8 {
+        let r#probe = || 4;
+        probe()
+    }
+}
+mod other {
+    pub fn probe() -> u8 { 5 }
+}
+mod raw_import {
+    use super::*;
+    use crate::other::r#probe;
+    pub fn call() -> u8 { probe() }
+}
+"#;
+        let (_, edges) = parse(src);
+        assert!(!edges.iter().any(|edge| edge.kind == EdgeKind::Calls));
+    }
+
+    #[test]
+    fn normalized_identifiers_and_enclosing_attributes_stay_conservative() {
+        // Rust normalizes the two spellings, while tree-sitter preserves them.
+        let src = r#"
+fn café() -> u8 { 1 }
+mod child {
+    use super::*;
+    fn café() -> u8 { 2 }
+    pub fn call() -> u8 { café() }
+}
+fn K() -> u8 { 1 }
+mod kelvin_item {
+    use super::*;
+    fn K() -> u8 { 2 }
+    pub fn call() -> u8 { K() }
+}
+mod kelvin_local {
+    use super::*;
+    pub fn call() -> u8 {
+        let K = || 2;
+        K()
+    }
+}
+mod kelvin_source {
+    pub fn K() -> u8 { 2 }
+}
+mod kelvin_import {
+    use super::*;
+    use crate::kelvin_source::K as K;
+    pub fn call() -> u8 { K() }
+}
+#[cfg_attr(any(), unknown_attribute)]
+mod opaque_parent {
+    fn probe() -> u8 { 3 }
+    mod nested {
+        use super::*;
+        pub fn call() -> u8 { probe() }
+    }
+}
+fn target() -> u8 { 3 }
+mod opaque_method {
+    use super::*;
+    struct Tool;
+    impl Tool {
+        #[cfg_attr(any(), unknown_attribute)]
+        fn call() -> u8 { target() }
+    }
+}
+mod opaque_local_item {
+    use super::*;
+    fn call() -> u8 {
+        #[cfg_attr(any(), unknown_attribute)]
+        fn unrelated() {}
+        target()
+    }
+}
+"#;
+        let (_, edges) = parse(src);
+        assert!(!edges.iter().any(|edge| edge.kind == EdgeKind::Calls));
     }
 }
