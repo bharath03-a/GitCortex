@@ -1595,7 +1595,7 @@ impl GraphStore for KuzuGraphStore {
             folder_edges(&conn, &nt, &et, !id_remap.is_empty(), &surviving_ids)?
         };
         let resolved = |id: String| id_remap.get(&id).cloned().unwrap_or(id);
-        let edge_rows: Vec<String> = diff
+        let mut edge_rows = diff
             .added_edges
             .iter()
             .filter(|e| {
@@ -1633,22 +1633,39 @@ impl GraphStore for KuzuGraphStore {
                 let k = esc(&edge.kind.to_string());
                 let line = edge.line.map(|l| l as i64).unwrap_or(-1);
                 let conf = esc(&edge.confidence.to_string());
-                format!("{{s:'{s}', d:'{d}', k:'{k}', ln:{line}, cf:'{conf}'}}")
+                (s, d, k, line, conf)
             })
-            .collect();
+            .peekable();
 
-        // Batch edge inserts via `UNWIND … MATCH … CREATE`. Edge rows are tiny
-        // (three ids), so a larger chunk than nodes is fine. Endpoints missing
-        // from the store yield no MATCH row and are skipped silently — same
-        // semantics as the per-edge version.
-        for chunk in edge_rows.chunks(EDGE_INSERT_CHUNK) {
-            let list = chunk.join(", ");
-            conn.query(&format!(
-                "UNWIND [{list}] AS r \
-                 MATCH (s:{nt} {{id: r.s}}), (d:{nt} {{id: r.d}}) \
-                 CREATE (s)-[:{et} {{kind: r.k, line: r.ln, confidence: r.cf}}]->(d)"
-            ))
-            .map_err(|e| GitCortexError::Store(format!("batch insert edges: {e}")))?;
+        match edge_rows.next() {
+            Some((s, d, k, line, conf)) if edge_rows.peek().is_none() => {
+                // Literal IDs let Kuzu use primary-key lookups for both endpoints.
+                conn.query(&format!(
+                    "MATCH (s:{nt} {{id: '{s}'}}), (d:{nt} {{id: '{d}'}}) \
+                     CREATE (s)-[:{et} {{kind: '{k}', line: {line}, confidence: '{conf}'}}]->(d)"
+                ))
+                .map_err(|e| GitCortexError::Store(format!("insert edge: {e}")))?;
+            }
+            Some(first) => {
+                let rows: Vec<_> = std::iter::once(first)
+                    .chain(edge_rows)
+                    .map(|(s, d, k, line, conf)| {
+                        format!("{{s:'{s}', d:'{d}', k:'{k}', ln:{line}, cf:'{conf}'}}")
+                    })
+                    .collect();
+                // Batches retain the existing UNWIND query. Both forms skip
+                // edges if either endpoint produces no MATCH row.
+                for chunk in rows.chunks(EDGE_INSERT_CHUNK) {
+                    let list = chunk.join(", ");
+                    conn.query(&format!(
+                        "UNWIND [{list}] AS r \
+                         MATCH (s:{nt} {{id: r.s}}), (d:{nt} {{id: r.d}}) \
+                         CREATE (s)-[:{et} {{kind: r.k, line: r.ln, confidence: r.cf}}]->(d)"
+                    ))
+                    .map_err(|e| GitCortexError::Store(format!("batch insert edges: {e}")))?;
+                }
+            }
+            None => {}
         }
 
         restore_incoming_edges(
