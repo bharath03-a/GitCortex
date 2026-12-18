@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use gitcortex_core::{
     graph::{Edge, GraphDiff, Node, NodeId, NodeMetadata, Span},
-    schema::{EdgeKind, NodeKind, Visibility, SCHEMA_VERSION},
+    schema::{EdgeConfidence, EdgeKind, NodeKind, Visibility, SCHEMA_VERSION},
     store::GraphStore,
 };
 use gitcortex_store::{branch, kuzu::KuzuGraphStore};
@@ -252,6 +252,66 @@ fn replacement_edge_is_not_duplicated_when_already_present_in_diff() {
     assert_eq!(
         matching_edges, 1,
         "an edge emitted by the diff must not also be restored"
+    );
+}
+
+#[test]
+fn incremental_single_edge_preserves_remapping_and_skips_missing_endpoints() {
+    let (mut store, _dir) = tmp_store();
+    let folder = make_node("src", NodeKind::Folder, "src", 1);
+    let file = make_node("lib.rs", NodeKind::File, "src/lib.rs", 1);
+    store
+        .apply_diff(
+            "main",
+            &GraphDiff {
+                added_nodes: vec![folder.clone(), file.clone()],
+                ..Default::default()
+            },
+        )
+        .expect("seed endpoints");
+
+    let parsed_folder = make_node("src", NodeKind::Folder, "src", 1);
+    let edge = Edge::new(
+        parsed_folder.id.clone(),
+        file.id.clone(),
+        EdgeKind::Contains,
+    )
+    .with_confidence(EdgeConfidence::Inferred);
+    store
+        .apply_diff(
+            "main",
+            &GraphDiff {
+                added_nodes: vec![parsed_folder],
+                added_edges: vec![edge.clone(), edge.clone()],
+                ..Default::default()
+            },
+        )
+        .expect("insert a single eligible edge after deduplication");
+    let expected = Edge {
+        src: folder.id,
+        ..edge
+    };
+    assert_eq!(
+        store.list_all_edges("main").expect("list edges").as_slice(),
+        std::slice::from_ref(&expected)
+    );
+
+    store
+        .apply_diff(
+            "main",
+            &GraphDiff {
+                added_edges: vec![Edge::new(
+                    expected.src.clone(),
+                    NodeId::new(),
+                    EdgeKind::Contains,
+                )],
+                ..Default::default()
+            },
+        )
+        .expect("skip a single edge whose destination is absent");
+    assert_eq!(
+        store.list_all_edges("main").expect("list edges"),
+        [expected]
     );
 }
 
