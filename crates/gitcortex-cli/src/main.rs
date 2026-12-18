@@ -1,5 +1,6 @@
 mod cmd;
 pub mod exit;
+mod inert;
 pub mod style;
 
 use clap::{Parser, Subcommand, ValueEnum};

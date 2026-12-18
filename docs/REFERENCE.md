@@ -516,15 +516,36 @@ gcx blast-radius [OPTIONS]
 
 **Formats:**
 - `text` — human-readable terminal output
-- `json` — machine-readable `{ base, head, risk, changed_count, affected_count, changed_nodes, affected_callers }` object
+- `json` — machine-readable `{ base, head, risk, changed_count, affected_count, changed_nodes, affected_callers, coverage }` object
 - `github-comment` — Markdown suitable for posting as a sticky PR comment (used by the CI workflow)
+
+**`risk`** describes the changed symbols in the graph:
+
+| Value | Meaning |
+|-------|---------|
+| `NONE` | Nothing changed between the two commits |
+| `UNKNOWN` | Files changed, but no indexed symbol did, so nothing was assessed. Not an all-clear. These reports said `NONE` through 0.8.0. |
+| `LOW`, `MEDIUM`, `HIGH`, `CRITICAL` | Band for the affected callers. It does not cover the files listed in `coverage`. |
+
+**`coverage`** has the same shape in CLI JSON and the MCP `blast_radius` tool:
+
+| Field | Description |
+|-------|-------------|
+| `state` | `complete` when every changed file has a changed indexed symbol, otherwise `partial` |
+| `unassessed_file_count` | Exact number of changed files in which no indexed symbol changed: unsupported or ignored files, and edits outside any symbol |
+| `unassessed_files` | The first 50 of those paths, sorted. A renamed file can appear under both names. |
+| `truncated` | Whether `unassessed_files` is shorter than the count |
+
+`complete` is judged per file: an edit outside any symbol is not reported when
+the same file also has a changed symbol. Scripts that gate on risk should require
+`coverage.state == "complete"` or review the listed files.
 
 **Examples:**
 
 ```bash
 gcx blast-radius --base main --head HEAD --format text
 gcx blast-radius --base main --head feat/auth
-gcx blast-radius --base main --head HEAD --format json | jq '.risk'
+gcx blast-radius --base main --head HEAD --format json | jq '{risk, coverage}'
 gcx blast-radius --base main --head HEAD --format github-comment > /tmp/comment.md
 ```
 
@@ -1644,6 +1665,21 @@ Every named, referenceable syntactic entity becomes a node.
 | `imports` | `use path::to::Thing`, `import` |
 | `throws` | Java `throws ExceptionType` — method → exception class |
 | `annotated` | Node decorated by `#[attr]`, `@decorator`, `@annotation` |
+
+**Go package calls.** A call such as `auth.Check()` is `resolved` only when
+committed `go.mod` files map its import to one repository directory holding one
+function of that name. An import without an alias is assumed to be named after
+its path; its package declaration is not read. These cases are not `resolved`:
+
+- Imports without an alias whose paths imply the same package name (`a/util` and
+  `b/util`, or `util` and `go-util`) give `inferred` name matches. An explicit
+  alias settles the name.
+- `go.work` is not used to resolve imports. An import covered by one of its
+  `replace` directives gives `inferred` name matches.
+- A `replace` in `go.mod` that points to another module or outside the repository
+  makes the import external: only a copy under `vendor/` is linked.
+- Standard library imports are external, except inside a Go source tree, where
+  `module std` has `module cmd` in its `cmd` directory.
 
 ### Node metadata
 

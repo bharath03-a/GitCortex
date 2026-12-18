@@ -3,6 +3,7 @@ pub(crate) mod audit;
 pub mod branch_gc;
 pub mod centrality;
 pub mod clustering;
+pub mod coverage;
 pub mod cross_branch;
 pub(crate) mod git_helpers;
 pub mod guidance;
