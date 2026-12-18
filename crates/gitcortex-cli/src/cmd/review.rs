@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use gitcortex_mcp::mcp::cross_branch::surface::{
-    review_cross_branch, ReviewCrossBranchParams, ReviewError,
+    review_cross_branch, ReviewCrossBranchParams, ReviewError, STABILITY,
 };
 use gitcortex_store::kuzu::KuzuGraphStore;
 use serde_json::Value;
@@ -17,8 +17,14 @@ pub enum ReviewFormat {
 
 #[derive(clap::Subcommand)]
 pub enum ReviewCmd {
-    /// Join branch A's changed declarations with branch B's new call sites,
-    /// both measured against their pinned merge base.
+    /// Experimental: join branch A's changed declarations with branch B's new
+    /// call sites, both measured against their pinned merge base.
+    ///
+    /// Covers indexed call edges only: unresolved calls and ignored, oversized
+    /// or unsupported files are missing, and some matches are name-only. Even
+    /// `identified` is an indexed candidate that needs source verification.
+    /// Nothing is compiled, and accuracy on production repositories is not
+    /// established. An empty result is not a safety verdict.
     CrossBranch(CrossBranchArgs),
 }
 
@@ -101,7 +107,7 @@ fn evidence(payload: &Value) -> &Value {
 fn print_text(payload: &Value) {
     let e = evidence(payload);
     let s = |v: &Value| v.as_str().unwrap_or_default().to_owned();
-    println!("Cross-branch review");
+    println!("Cross-branch review ({STABILITY})");
     println!(
         "  base {}  head_a {}  head_b {}",
         s(&e["base"]),
@@ -114,7 +120,7 @@ fn print_text(payload: &Value) {
         return;
     }
     println!(
-        "  freshness: {}  interactions: {}  truncated: {}  unresolved references: {}  unverified callers: {}",
+        "  freshness: {}  interactions: {}  truncated: {}  stored edges with a missing endpoint: {} (not an index-completeness measure)  unverified callers: {}",
         s(&e["freshness"]["state"]),
         e["interaction_count"],
         e["truncated"],

@@ -98,9 +98,10 @@ pub struct Interaction {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Label {
-    /// B's call binds to the same declaration A changed: unique qualified
-    /// identity, path and language, and not name-only. No arity or type
-    /// check is made, so this is the same target, not a verified break.
+    /// Indexed candidate: the graph links B's call to the declaration A
+    /// changed by unique qualified identity, path and language. Some same-file
+    /// or import links are name-only and no arity or type check is made, so it
+    /// still needs source verification and is not a verified break.
     Identified,
     /// Name-only, ambiguous, moved or edit-hidden evidence; left unresolved.
     Potential,
@@ -121,6 +122,9 @@ pub enum Reason {
     /// The pair exists in the base but B edited the caller's text, which can
     /// hide an added call or changed arguments behind the one edge per pair.
     ExistingCallerModified,
+    /// Potential evidence: B moved an unchanged callee declaration to another
+    /// file in the same directory; matched via its unique base identity.
+    TargetMovedOnB,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -335,10 +339,10 @@ impl Evidence {
             "changed_b_count": self.b.changed.len(),
             "interactions": interactions,
             "label_meaning": {
-                "identified": "B's call binds to the same declaration A changed (unique qualified identity, path and language; not name-only). No arity or type check is made: same target, not a verified break.",
+                "identified": "Indexed candidate that still needs source verification: the graph links B's call to the declaration A changed (unique qualified identity, path and language), but some same-file or import links are name-only. No arity or type check is made: not a verified break.",
                 "potential": "Name-only, ambiguous, moved or edit-hidden evidence; unresolved until a person or a build checks it.",
             },
-            "note": "Graph evidence for these exact revisions only. Calls the indexer cannot resolve produce no edge, so an empty list is not a safety verdict; build the combined checkout. Changes to Folder, File, Module and Section nodes are not tracked.",
+            "note": "Experimental graph evidence for these exact revisions only. Every interaction, including identified ones, is a candidate to verify in source. Calls the indexer cannot resolve produce no edge, and ignored, oversized and unsupported files are not indexed, so an empty list is not a safety verdict and zero unresolved_references does not mean complete indexing. Nothing is compiled and production accuracy is not established; build the combined checkout. Changes to Folder, File, Module and Section nodes are not tracked.",
         })
     }
 }
@@ -358,6 +362,7 @@ fn interaction_json(i: &Interaction) -> Value {
         "reason": match i.reason {
             Reason::NewCall => "new_call",
             Reason::ExistingCallerModified => "existing_caller_modified",
+            Reason::TargetMovedOnB => "target_moved_on_b",
         },
         "confidence": i.confidence.to_string(),
         "language": i.language,

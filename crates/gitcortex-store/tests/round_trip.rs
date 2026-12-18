@@ -752,9 +752,9 @@ fn go_package_qualified_calls_stay_in_their_package_on_every_store_path() {
     let full_diff = GraphDiff {
         added_nodes: vec![auth.clone(), login.clone(), bill.clone()],
         deferred_calls: vec![
-            (login.id.clone(), "auth.Validate".into(), 3),
-            (bill.id.clone(), "billing.Validate".into(), 3),
-            (bill.id.clone(), "fmt.Println".into(), 4),
+            (login.id.clone(), "//auth.Validate".into(), 3),
+            (bill.id.clone(), "//billing.Validate".into(), 3),
+            (bill.id.clone(), "//vendor/fmt.Println".into(), 4),
         ],
         ..Default::default()
     };
@@ -773,8 +773,8 @@ fn go_package_qualified_calls_stay_in_their_package_on_every_store_path() {
     incr_diff.removed_node_ids.push(sentinel.id.clone());
     store_incr.apply_diff("main", &incr_diff).expect("incr");
 
-    // The billing package appears later: stored `billing.Validate` facts must
-    // reconcile against it and never against `auth.Validate`.
+    // The billing package appears later: stored `//billing.Validate` facts must
+    // reconcile against it and never against `//auth.Validate`.
     for store in [&mut store_bulk, &mut store_incr] {
         store
             .apply_diff(
@@ -827,7 +827,7 @@ fn go_local_call_survives_a_qualified_fact_with_the_same_leaf_name() {
         added_nodes: vec![local.clone(), check.clone(), billing.clone()],
         // Same-file calls are parser-direct edges with no reference fact.
         added_edges: vec![Edge::call(check.id.clone(), local.id.clone(), 5)],
-        deferred_calls: vec![(check.id.clone(), "billing.Validate".into(), 6)],
+        deferred_calls: vec![(check.id.clone(), "//billing.Validate".into(), 6)],
         ..Default::default()
     };
     store_bulk.apply_diff("main", &diff).expect("bulk");
@@ -903,7 +903,7 @@ fn bare_fact_reconcile_keeps_qualified_sibling_edges() {
     let auth = make_node("Validate", NodeKind::Function, "auth/auth.go", 2);
     let calls = vec![
         (charge.id.clone(), "Validate".to_owned(), 3),
-        (charge.id.clone(), "auth.Validate".to_owned(), 4),
+        (charge.id.clone(), "//auth.Validate".to_owned(), 4),
     ];
     store_incr
         .apply_diff(

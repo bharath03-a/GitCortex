@@ -37,7 +37,7 @@ pub const DISPATCH_ACTIONS: &[(&str, &str)] = &[
     ("get_call_sites", "each call line"),
     ("pre_edit_impact", "before editing or renaming X"),
     ("blast_radius", "impact between Git revisions"),
-    ("review_cross_branch", ""),
+    ("review_cross_branch", "experimental"),
     ("find_callees", "what X calls"),
     ("trace_path", "from/to call path"),
     ("find_type_usages", "where type T is used"),
@@ -66,7 +66,7 @@ pub const DISPATCH_ACTIONS: &[(&str, &str)] = &[
 const COMPACT_LEAD: &str = "Use when you need code relationships grep cannot give: who calls a \
 function (callers, references, call sites), what breaks before you edit, rename, or delete a \
 symbol (impact, blast radius), the call path between two functions across files, where a type is \
-used, imports and module dependencies, a file outline, or a symbol search. Not for exact strings, \
+used, imports and module dependencies, or a file outline. Not for exact strings, \
 config, or comments.";
 
 const COMPACT_PARAMS: &str = "params: object with the action's fields: question, name, \
@@ -183,7 +183,7 @@ pub fn teaching_hint(
             "Use get_call_sites to verify affected callers in source and tests."
         }
         "review_cross_branch" => {
-            "Verify each interaction with get_call_sites, then build the combined checkout; an empty list is not safe."
+            "Experimental, partial evidence: verify each interaction with get_call_sites, then build the combined checkout; an empty list is not safe."
         }
         "find_callees" => {
             "Check upstream callers with find_callers or trace a multi-hop path with trace_path."

@@ -215,8 +215,24 @@ fn gcx(repo: &Path, data: &Path, cache: &Path) -> Command {
     command
 }
 
+/// `gcx init` installs hooks that run whichever `gcx` is on `PATH`, which may
+/// be an old release writing to the user's real store.
+const NO_HOOKS: [&str; 2] = ["-c", "core.hooksPath=/dev/null"];
+
+#[test]
+fn test_git_commits_never_run_installed_hooks() {
+    let fixture = Fixture::indexed();
+    let repo = fixture.repo.path();
+    let hook = repo.join(".git/hooks/post-commit");
+    assert!(hook.exists(), "gcx init installs the hook");
+    std::fs::write(&hook, "#!/bin/sh\ntouch hook-ran\n").expect("replace hook");
+    git(repo, &["commit", "-q", "--allow-empty", "-m", "next"]);
+    assert!(!repo.join("hook-ran").exists());
+}
+
 fn git(repo: &Path, args: &[&str]) {
     let status = Command::new("git")
+        .args(NO_HOOKS)
         .args(args)
         .current_dir(repo)
         .status()
@@ -470,6 +486,63 @@ fn generated_hooks_run_successfully() {
 }
 
 #[test]
+fn blast_radius_refuses_a_graph_holding_uncommitted_edits() {
+    let fixture = Fixture::indexed();
+    let repo = fixture.repo.path();
+    let init = || {
+        let output = fixture
+            .gcx()
+            .args(["init", "--editor", "none"])
+            .output()
+            .expect("gcx init");
+        assert!(output.status.success(), "{output:?}");
+    };
+    git(repo, &["add", "-A"]);
+    git(repo, &["commit", "-qm", "generated files"]);
+    git(repo, &["switch", "-q", "-c", "base"]);
+    init();
+    git(repo, &["switch", "-q", "-c", "feat"]);
+    std::fs::write(repo.join("main.rs"), "fn main() { run() }\n").expect("edit");
+    git(repo, &["commit", "-qam", "feature"]);
+    init();
+    let blast = || {
+        fixture
+            .gcx()
+            .args(["blast-radius", "--base", "base", "--head", "HEAD"])
+            .output()
+            .expect("blast radius")
+    };
+    let committed = blast();
+    assert!(committed.status.success(), "{committed:?}");
+    assert!(String::from_utf8_lossy(&committed.stdout).contains("Changed: 1"));
+
+    // Undo the committed change without committing, and let the watcher index it.
+    std::fs::write(repo.join("main.rs"), "fn main() {}\n").expect("undo");
+    let mut client = fixture.client();
+    client.initialize_and_list_tools();
+    let overlay = fixture.repo_data_dir().join("feat.overlay");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !overlay.exists() {
+        assert!(Instant::now() < deadline, "watcher never indexed the edit");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    client.close();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let output = loop {
+        let output = blast();
+        let busy = String::from_utf8_lossy(&output.stderr).contains("graph is busy");
+        if !busy || Instant::now() > deadline {
+            break output;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let text = String::from_utf8_lossy(&output.stderr);
+    assert!(text.contains("uncommitted edits"), "{text}");
+}
+
+#[test]
 fn exact_blast_radius_matches_cli_in_both_mcp_modes() {
     let repo = tempfile::tempdir().expect("repo tempdir");
     let data = tempfile::tempdir().expect("data tempdir");
@@ -523,6 +596,47 @@ fn exact_blast_radius_matches_cli_in_both_mcp_modes() {
     assert_eq!(cli["changed_nodes"][0]["name"], "target");
     assert_eq!(cli["affected_callers"][0]["name"], "caller");
 
+    // A branch named like the base's short ID must not turn into a silent
+    // head-to-head comparison, with or without a revision suffix.
+    let short = &base[..8];
+    git(repo, &["branch", short, &head]);
+    let refused = [
+        short.to_owned(),
+        format!("{short}~0"),
+        format!("{short}^0"),
+        format!("{short}@{{0}}"),
+    ];
+    let accepted = [
+        (base.clone(), &base),
+        (format!("{base}~0"), &base),
+        (format!("refs/heads/{short}~0"), &head),
+        ("HEAD~1".to_owned(), &base),
+    ];
+    let blast = |rev: &str| {
+        gcx(repo, data, cache)
+            .args(["blast-radius", "--base", rev, "--head", &head])
+            .args(["--format", "json"])
+            .output()
+            .expect("run CLI")
+    };
+    for rev in &refused {
+        let output = blast(rev);
+        let text = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{rev}: {output:?}");
+        assert!(text.contains("ambiguous"), "{rev}: {text}");
+    }
+    for (rev, want) in &accepted {
+        // `refs/heads/<short>` is a branch without its own index.
+        if rev.starts_with("refs/") {
+            continue;
+        }
+        let output = blast(rev);
+        assert!(output.status.success(), "{rev}: {output:?}");
+        let report: Value = serde_json::from_slice(&output.stdout).expect("CLI JSON");
+        assert_eq!(&report["base"], want.as_str(), "{rev}");
+        assert_eq!(report["changed_nodes"][0]["name"], "target", "{rev}");
+    }
+
     for full in [false, true] {
         let mut client = McpClient::start(repo, data, cache, full);
         let tools = client.initialize_and_list_tools();
@@ -542,6 +656,33 @@ fn exact_blast_radius_matches_cli_in_both_mcp_modes() {
         assert_eq!(report["state"], "ready", "{response}");
         for (key, value) in cli.as_object().expect("report") {
             assert_eq!(&report[key], value, "{key}: {response}");
+        }
+        let mut call = |rev: &str| {
+            let params = json!({"base": rev, "head": head});
+            let arguments = if full {
+                params
+            } else {
+                json!({"action":"blast_radius", "params":params})
+            };
+            client.send(json!({
+                "jsonrpc":"2.0", "id":4, "method":"tools/call",
+                "params":{"name":name, "arguments":arguments}
+            }));
+            client.receive()
+        };
+        for rev in &refused {
+            let response = call(rev);
+            assert_eq!(response["result"]["isError"], true, "{rev}: {response}");
+            assert!(
+                response.to_string().contains("ambiguous"),
+                "{rev}: {response}"
+            );
+        }
+        for (rev, want) in &accepted {
+            let response = call(rev);
+            let report = &response["result"]["structuredContent"];
+            assert_eq!(report["state"], "ready", "{rev}: {response}");
+            assert_eq!(&report["base"], want.as_str(), "{rev}: {response}");
         }
         client.close();
     }
