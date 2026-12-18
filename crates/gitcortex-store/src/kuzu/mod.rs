@@ -200,7 +200,7 @@ fn restore_incoming_edges(
                     dst_qualified_name: &fact.target_qualified_name,
                     dst_name: names.get(target_id)?,
                     line: fact.line,
-                    inferred: fact.confidence == "inferred",
+                    confidence: EdgeConfidence::from_label(&fact.confidence),
                 }) {
                     return None;
                 }
@@ -1005,14 +1005,17 @@ fn clear_resolved_references(
             by_name.insert(row);
         }
     }
-    let by_package: Vec<String> = by_package.difference(&by_name).cloned().collect();
-    let by_name: Vec<String> = by_name.into_iter().collect();
+    // Where both fact types share a leaf, use the full ownership predicate so
+    // the qualified fact still gets to clear the edges in its own scope.
+    let by_name: Vec<String> = by_name.difference(&by_package).cloned().collect();
+    let by_package: Vec<String> = by_package.into_iter().collect();
     for chunk in by_name.chunks(EDGE_INSERT_CHUNK) {
         let rows = chunk.join(",");
         conn.query(&format!(
             "UNWIND [{rows}] AS r \
              MATCH (src:{nt} {{id: r.s}})-[e:{et}]->(dst:{nt}) \
-             WHERE dst.name = r.t AND e.kind = r.k DELETE e"
+             WHERE dst.name = r.t AND e.kind = r.k \
+               AND (r.k <> 'calls' OR e.confidence IN ['resolved', 'inferred']) DELETE e"
         ))
         .map_err(|e| GitCortexError::Store(format!("clear resolved references: {e}")))?;
     }
@@ -1040,7 +1043,7 @@ fn clear_resolved_references(
                 dst_qualified_name: &str_val(&row[4])?,
                 dst_name: &str_val(&row[5])?,
                 line,
-                inferred: confidence == "inferred",
+                confidence: EdgeConfidence::from_label(&confidence),
             }) {
                 doomed.push(format!(
                     "{{s:'{}',d:'{}',k:'{}',ln:{line},cf:'{}'}}",
@@ -1951,7 +1954,7 @@ impl GraphStore for KuzuGraphStore {
                             dst_qualified_name: &dst.qualified_name,
                             dst_name: &dst.name,
                             line: e.line.map_or(-1, i64::from),
-                            inferred: e.confidence == EdgeConfidence::Inferred,
+                            confidence: e.confidence,
                         })
                     })
                 })

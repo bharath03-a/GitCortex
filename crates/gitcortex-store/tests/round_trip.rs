@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use gitcortex_core::{
     graph::{Edge, GraphDiff, Node, NodeId, NodeMetadata, Span},
-    schema::{EdgeKind, NodeKind, Visibility, SCHEMA_VERSION},
+    schema::{EdgeConfidence, EdgeKind, NodeKind, Visibility, SCHEMA_VERSION},
     store::GraphStore,
 };
 use gitcortex_store::{branch, kuzu::KuzuGraphStore};
@@ -978,6 +978,97 @@ fn bare_fact_reconcile_keeps_qualified_sibling_edges() {
     for repo_id in repo_ids {
         branch::wipe_repo_data(&repo_id).expect("clean test data");
     }
+}
+
+#[test]
+fn bare_rust_call_facts_preserve_direct_edges_on_bulk_and_incremental_paths() {
+    let (mut store, dir) = tmp_store();
+    let caller = make_node("mixed_audit", NodeKind::Function, "src/lib.rs", 7);
+    let local = make_node("validate", NodeKind::Function, "src/lib.rs", 6);
+    let external = make_node("validate", NodeKind::Function, "src/other.rs", 1);
+    let wrong_language = make_node("validate", NodeKind::Function, "wrong.py", 1);
+
+    for (name, qualified) in [("bare", false), ("mixed", true)] {
+        let mut stale = vec![Edge {
+            confidence: EdgeConfidence::Inferred,
+            ..Edge::call(caller.id.clone(), wrong_language.id.clone(), 9)
+        }];
+        let mut deferred_calls = vec![(caller.id.clone(), "validate".into(), 9)];
+        if qualified {
+            // A qualified fact must still replace a stale extracted edge in
+            // its own scope, even when a bare fact shares the leaf name.
+            stale.push(Edge::call(caller.id.clone(), external.id.clone(), 11));
+            deferred_calls.push((caller.id.clone(), "crate::other::validate".into(), 10));
+        }
+        let mut added_edges = vec![Edge::call(caller.id.clone(), local.id.clone(), 8)];
+        added_edges.extend(stale.iter().cloned());
+        store
+            .apply_diff(
+                name,
+                &GraphDiff {
+                    added_nodes: vec![
+                        caller.clone(),
+                        local.clone(),
+                        external.clone(),
+                        wrong_language.clone(),
+                    ],
+                    added_edges,
+                    deferred_calls,
+                    ..Default::default()
+                },
+            )
+            .expect("bulk apply");
+
+        let calls = |store: &KuzuGraphStore| {
+            let mut calls: Vec<_> = store
+                .list_edges_page(name, 0, 50)
+                .expect("edges")
+                .into_iter()
+                .filter(|e| e.src == caller.id && e.kind == EdgeKind::Calls)
+                .map(|e| (e.line, e.dst.as_str(), e.confidence.to_string()))
+                .collect();
+            calls.sort();
+            calls
+        };
+        let mut want = vec![
+            (Some(8), local.id.as_str(), "extracted".to_owned()),
+            (Some(9), local.id.as_str(), "inferred".to_owned()),
+            (Some(9), external.id.as_str(), "inferred".to_owned()),
+        ];
+        if qualified {
+            want.push((Some(10), external.id.as_str(), "resolved".to_owned()));
+        }
+        want.sort();
+        assert_eq!(calls(&store), want, "{name} bulk");
+
+        // Seed stale edges independently of the reference pass, then trigger
+        // reconciliation by adding a same-named declaration in another file.
+        // The original caller and both Rust endpoints remain in the store.
+        let expected_stale_count = stale.len();
+        store
+            .apply_diff(
+                name,
+                &GraphDiff {
+                    added_edges: stale,
+                    ..Default::default()
+                },
+            )
+            .expect("seed stale edges");
+        assert_eq!(calls(&store).len(), want.len() + expected_stale_count);
+        store
+            .apply_diff(
+                name,
+                &GraphDiff {
+                    added_nodes: vec![make_node("validate", NodeKind::Function, "new.py", 1)],
+                    ..Default::default()
+                },
+            )
+            .expect("incremental reconciliation");
+        assert_eq!(calls(&store), want, "{name} incremental");
+    }
+
+    drop(store);
+    branch::wipe_repo_data(&branch::repo_id(dir.path())).expect("clean test data");
 }
 
 #[test]

@@ -159,7 +159,7 @@ pub(super) fn reconcile_full_index_edges(
             dst_qualified_name: dst.qualified_name,
             dst_name: dst.name,
             line: e.line.map_or(-1, i64::from),
-            inferred: e.confidence == EdgeConfidence::Inferred,
+            confidence: e.confidence,
         }) {
             continue;
         }

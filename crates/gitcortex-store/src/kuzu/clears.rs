@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use gitcortex_core::{
     resolution::{name_fallback_owns_edge, target_matches_qualifier},
-    schema::EdgeKind,
+    schema::{EdgeConfidence, EdgeKind},
 };
 
 use super::RawReference;
@@ -15,7 +15,7 @@ pub(super) struct EdgeView<'a> {
     pub(super) dst_qualified_name: &'a str,
     pub(super) dst_name: &'a str,
     pub(super) line: i64,
-    pub(super) inferred: bool,
+    pub(super) confidence: EdgeConfidence,
 }
 
 struct Owner<'a> {
@@ -25,9 +25,9 @@ struct Owner<'a> {
 }
 
 /// The edges a set of reference facts re-resolves, and so must clear first:
-/// same source, kind and target name. A qualified call only owns targets in
-/// its qualifier's scope plus its own name-only fallback, so a same-named
-/// parser-direct local call survives.
+/// same source, kind and target name. A bare call cannot replace a direct
+/// parser edge. A qualified call owns targets in its qualifier's scope plus
+/// its own name-only fallback.
 pub(super) struct ReferenceClears<'a> {
     owners: HashMap<(&'a str, &'a str, &'a EdgeKind), Vec<Owner<'a>>>,
 }
@@ -53,8 +53,8 @@ impl<'a> ReferenceClears<'a> {
         self.owners
             .get(&(edge.src_id, edge.dst_name, edge.kind))
             .is_some_and(|owners| {
-                owners.iter().any(|owner| {
-                    owner.qualifier.map_or(true, |qualifier| {
+                owners.iter().any(|owner| match owner.qualifier {
+                    Some(qualifier) => {
                         target_matches_qualifier(
                             owner.src_file,
                             edge.dst_file,
@@ -65,9 +65,13 @@ impl<'a> ReferenceClears<'a> {
                             owner.src_file,
                             owner.line,
                             edge.line,
-                            edge.inferred,
+                            edge.confidence == EdgeConfidence::Inferred,
                         )
-                    })
+                    }
+                    None => {
+                        *edge.kind != EdgeKind::Calls
+                            || edge.confidence != EdgeConfidence::Extracted
+                    }
                 })
             })
     }
