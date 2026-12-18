@@ -54,7 +54,7 @@ pub fn run(args: IndexArgs) -> Result<()> {
 fn index_commit(root: &std::path::Path, rev: &str) -> Result<()> {
     let sha = resolve_exact_revision(root, rev).map_err(|err| match err {
         RevisionError::Repository(_) => anyhow::Error::new(err),
-        RevisionError::Invalid(_) | RevisionError::Ambiguous(_) => {
+        RevisionError::Invalid(_) | RevisionError::Ambiguous(_) | RevisionError::Unsupported(_) => {
             anyhow::Error::new(CliExit::InvalidInput).context(err.to_string())
         }
     })?;

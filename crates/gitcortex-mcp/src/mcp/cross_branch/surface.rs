@@ -163,7 +163,7 @@ fn caps(p: &ReviewCrossBranchParams) -> Result<Caps, ReviewError> {
 fn resolve(root: &Path, rev: &str) -> Result<String, ReviewError> {
     resolve_exact_revision(root, rev).map_err(|err| match err {
         RevisionError::Repository(_) => ReviewError::Failed(err.to_string()),
-        RevisionError::Invalid(_) | RevisionError::Ambiguous(_) => {
+        RevisionError::Invalid(_) | RevisionError::Ambiguous(_) | RevisionError::Unsupported(_) => {
             ReviewError::InvalidInput(err.to_string())
         }
     })

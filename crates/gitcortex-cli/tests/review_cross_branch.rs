@@ -173,6 +173,20 @@ fn cli_reports_not_ready_rejects_ambiguity_and_matches_mcp() {
     assert!(message(&o).contains("ambiguous"), "{}", message(&o));
     assert!(o.stdout.is_empty(), "{}", message(&o));
 
+    let unsupported = "HEAD:auth/auth.go";
+    for o in [
+        review(&f, unsupported, &r.head_a, &r.head_b, "json"),
+        f.run(&["index", "--commit", unsupported]),
+    ] {
+        assert_eq!(o.status.code(), Some(2), "{}", message(&o));
+        assert!(
+            message(&o).contains("unsupported git revision"),
+            "{}",
+            message(&o)
+        );
+        assert!(o.stdout.is_empty(), "{}", message(&o));
+    }
+
     let o = review(&f, &r.base, "agent-a", "agent-b", "json");
     assert!(o.status.success(), "{}", message(&o));
     let cli = stdout_json(&o);

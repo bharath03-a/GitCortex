@@ -250,7 +250,7 @@ fn go_scenario_identifies_b_new_caller_and_excludes_control() {
 }
 
 #[test]
-fn ambiguous_refs_and_unbounded_limits_are_rejected() {
+fn invalid_revisions_and_unbounded_limits_are_rejected() {
     both_modes(|repo, compact| async move {
         let live = Live::start(repo, compact).await;
         let revs = &live.revs;
@@ -261,6 +261,11 @@ fn ambiguous_refs_and_unbounded_limits_are_rejected() {
             .call(json!({"base": short, "head_a": revs.head_a, "head_b": revs.head_b}))
             .await;
         assert_rejected(&ambiguous, "ambiguous");
+        let mut params = live.params();
+        params["base"] = json!("HEAD:auth/auth.go");
+        let unsupported = live.call(params).await;
+        assert_rejected(&unsupported, "unsupported git revision");
+
         for (field, value) in [("depth", json!(6)), ("max_interactions", json!(0))] {
             let mut params = live.params();
             params[field] = value;
