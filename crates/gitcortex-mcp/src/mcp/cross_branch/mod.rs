@@ -13,6 +13,8 @@ use super::readiness::inspect_commit;
 use super::revision::resolve_exact_revision;
 use join::Graph;
 
+#[cfg(test)]
+mod eval;
 mod join;
 #[cfg(test)]
 mod review_tests;
