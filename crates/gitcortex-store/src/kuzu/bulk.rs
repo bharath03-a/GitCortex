@@ -19,7 +19,7 @@ use gitcortex_core::{
     graph::{Edge, Node, NodeId},
     resolution::{
         database_candidate_count_is_resolvable, qualified_call_falls_back_to_name,
-        qualifier_match_is_proven, target_kind_is_valid, target_matches_qualifier,
+        qualified_call_target_matches, qualifier_match_is_proven, target_kind_is_valid,
     },
     schema::{EdgeConfidence, EdgeKind},
 };
@@ -187,11 +187,12 @@ pub(super) fn reconcile_full_index_edges(
                 let node = &dedup_nodes[idx];
                 if !target_kind_is_valid(edge_kind, &node.kind)
                     || qualifier.is_some_and(|q| {
-                        !target_matches_qualifier(
+                        !qualified_call_target_matches(
                             caller_file,
                             &node.file,
                             node.qualified_name,
                             target_name,
+                            &node.kind,
                             q,
                         )
                     })
@@ -280,11 +281,12 @@ pub(super) fn reconcile_full_index_edges(
                 let node = &dedup_nodes[*idx];
                 qualifier.is_some_and(|q| {
                     target_kind_is_valid(&fact.kind, &node.kind)
-                        && target_matches_qualifier(
+                        && qualified_call_target_matches(
                             &fact.src_file,
                             &node.file,
                             node.qualified_name,
                             target_name,
+                            &node.kind,
                             q,
                         )
                 })
@@ -309,6 +311,9 @@ pub(super) fn reconcile_full_index_edges(
             }
             continue;
         }
+        let imported = imported_by_file
+            .get(&dedup_nodes[src_idx].file)
+            .is_some_and(|names| names.contains(target_name));
         let verified = match (targets.as_slice(), qualifier) {
             ([only], Some(q)) => {
                 let node = &dedup_nodes[*only];
@@ -320,10 +325,8 @@ pub(super) fn reconcile_full_index_edges(
                     q,
                 )
             }
-            ([_], None) => imported_by_file
-                .get(&dedup_nodes[src_idx].file)
-                .is_some_and(|names| names.contains(target_name)),
-            _ => false,
+            ([_], None) => imported,
+            _ => fact.kind == EdgeKind::Calls && fact.src_file.ends_with(".go") && imported,
         };
         let confidence = if verified {
             EdgeConfidence::Resolved

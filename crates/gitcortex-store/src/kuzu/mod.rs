@@ -8,8 +8,8 @@ use gitcortex_core::{
     graph::{Edge, GraphDiff, Node, NodeId},
     resolution::{
         database_candidate_count_is_resolvable, qualified_call_falls_back_to_name,
-        qualified_call_targets, qualifier_match_is_proven, split_call_target, target_kind_labels,
-        target_matches_qualifier,
+        qualified_call_target_matches, qualified_call_targets, qualifier_match_is_proven,
+        split_call_target, target_kind_labels,
     },
     schema::{EdgeConfidence, EdgeKind, NodeKind, SCHEMA_VERSION},
     store::{
@@ -34,7 +34,7 @@ mod values;
 pub use compact::{CompactPhase, CompactReport};
 
 use clears::{EdgeView, ReferenceClears};
-use conv::{edge_kind_from_str, lang_scope_clause, vis_str};
+use conv::{edge_kind_from_str, kind_from_str, lang_scope_clause, vis_str};
 use escape::{esc, esc_multiline};
 use queries::{row_to_node, rows_to_nodes, NODE_COLS, NODE_COL_COUNT, SYMBOL_RANK};
 use values::{i64_val, str_val};
@@ -399,21 +399,32 @@ fn resolvable_target_ids(
     let mut by_name: HashMap<String, Vec<String>> =
         target_candidates(conn, nt, names, edge_kind, scope_clause)?
             .into_iter()
-            .map(|(name, found)| (name, found.into_iter().map(|(id, _, _)| id).collect()))
+            .map(|(name, found)| {
+                (
+                    name,
+                    found.into_iter().map(|candidate| candidate.id).collect(),
+                )
+            })
             .collect();
     by_name.retain(|_, ids| database_candidate_count_is_resolvable(ids.len() as i64));
     Ok(by_name)
 }
 
-/// Every `(id, file, qualified_name)` definition named in `names`, before fan-out limits.
-#[allow(clippy::type_complexity)]
+struct Candidate {
+    id: String,
+    file: String,
+    qualified_name: String,
+    kind: NodeKind,
+}
+
+/// Every definition named in `names`, before fan-out limits.
 fn target_candidates(
     conn: &Connection,
     nt: &str,
     names: &HashSet<String>,
     edge_kind: &EdgeKind,
     scope_clause: &str,
-) -> Result<HashMap<String, Vec<(String, String, String)>>> {
+) -> Result<HashMap<String, Vec<Candidate>>> {
     if names.is_empty() {
         return Ok(HashMap::new());
     }
@@ -428,7 +439,7 @@ fn target_candidates(
         })
         .unwrap_or_default();
     let all_names: Vec<&String> = names.iter().collect();
-    let mut by_name: HashMap<String, Vec<(String, String, String)>> = HashMap::new();
+    let mut by_name: HashMap<String, Vec<Candidate>> = HashMap::new();
     for chunk in all_names.chunks(DEFERRED_CHUNK) {
         let name_list = chunk
             .iter()
@@ -439,15 +450,19 @@ fn target_candidates(
             .query(&format!(
                 "MATCH (tgt:{nt}) \
                  WHERE tgt.name IN [{name_list}]{kind_and}{scope_clause} \
-                 RETURN tgt.name, tgt.id, tgt.file, tgt.qualified_name"
+                 RETURN tgt.name, tgt.id, tgt.file, tgt.qualified_name, tgt.kind"
             ))
             .map_err(|e| GitCortexError::Store(format!("resolve deferred candidates: {e}")))?;
         for row in rows.by_ref() {
-            by_name.entry(str_val(&row[0])?).or_default().push((
-                str_val(&row[1])?,
-                str_val(&row[2])?,
-                str_val(&row[3])?,
-            ));
+            by_name
+                .entry(str_val(&row[0])?)
+                .or_default()
+                .push(Candidate {
+                    id: str_val(&row[1])?,
+                    file: str_val(&row[2])?,
+                    qualified_name: str_val(&row[3])?,
+                    kind: kind_from_str(&str_val(&row[4])?),
+                });
         }
     }
     Ok(by_name)
@@ -612,11 +627,18 @@ fn resolve_calls_batch(
             let Some(found) = candidates.get(&name) else {
                 continue;
             };
-            let targets: Vec<&(String, String, String)> = found
+            let targets: Vec<&Candidate> = found
                 .iter()
-                .filter(|(_, file, qname)| {
+                .filter(|candidate| {
                     qualifier.as_deref().map_or(true, |q| {
-                        target_matches_qualifier(src_file, file, qname, &name, q)
+                        qualified_call_target_matches(
+                            src_file,
+                            &candidate.file,
+                            &candidate.qualified_name,
+                            &name,
+                            &candidate.kind,
+                            q,
+                        )
                     })
                 })
                 .collect();
@@ -628,24 +650,30 @@ fn resolve_calls_batch(
                 fallbacks.extend(
                     found
                         .iter()
-                        .map(|(id, _, _)| (src.as_str(), id.as_str(), *line)),
+                        .map(|candidate| (src.as_str(), candidate.id.as_str(), *line)),
                 );
                 continue;
             }
             if targets.is_empty() || !database_candidate_count_is_resolvable(targets.len() as i64) {
                 continue;
             }
+            let imported = imported_by_file
+                .get(src_file)
+                .is_some_and(|names| names.contains(&name));
             let verified = match (targets.as_slice(), qualifier.as_deref()) {
-                ([(_, file, qname)], Some(q)) => {
-                    qualifier_match_is_proven(src_file, file, qname, &name, q)
-                }
-                ([_], None) => imported_by_file
-                    .get(src_file)
-                    .is_some_and(|names| names.contains(&name)),
-                _ => false,
+                ([candidate], Some(q)) => qualifier_match_is_proven(
+                    src_file,
+                    &candidate.file,
+                    &candidate.qualified_name,
+                    &name,
+                    q,
+                ),
+                ([_], None) => imported,
+                _ => src_file.ends_with(".go") && imported,
             };
             let conf = if verified { "resolved" } else { "inferred" };
-            for (tgt_id, _, _) in targets {
+            for candidate in targets {
+                let tgt_id = &candidate.id;
                 placed.insert((src, tgt_id, *line));
                 rows.push(format!(
                     "{{s:'{}',t:'{}',ln:{line},cf:'{conf}'}}",
@@ -687,7 +715,7 @@ pub(super) struct RawReference {
 }
 
 impl RawReference {
-    /// `(package dir, name)` this reference resolves against.
+    /// `(qualifier, name)` this reference resolves against.
     pub(super) fn target(&self) -> (Option<&str>, &str) {
         if self.kind == EdgeKind::Calls {
             split_call_target(&self.src_file, &self.target_name)
@@ -1015,7 +1043,10 @@ fn clear_resolved_references(
             "UNWIND [{rows}] AS r \
              MATCH (src:{nt} {{id: r.s}})-[e:{et}]->(dst:{nt}) \
              WHERE dst.name = r.t AND e.kind = r.k \
-               AND (r.k <> 'calls' OR e.confidence IN ['resolved', 'inferred']) DELETE e"
+               AND (r.k <> 'calls' \
+                 OR coalesce(src.file, '') = '' \
+                 OR coalesce(src.file, '') <> coalesce(dst.file, '') \
+                 OR coalesce(e.confidence, '') IN ['resolved', 'inferred']) DELETE e"
         ))
         .map_err(|e| GitCortexError::Store(format!("clear resolved references: {e}")))?;
     }
@@ -1028,7 +1059,7 @@ fn clear_resolved_references(
                  MATCH (src:{nt} {{id: r.s}})-[e:{et}]->(dst:{nt}) \
                  WHERE dst.name = r.t AND e.kind = r.k \
                  RETURN DISTINCT src.id, dst.id, e.kind, dst.file, dst.qualified_name, \
-                                 dst.name, e.line, e.confidence"
+                                 dst.name, coalesce(e.line, -1), coalesce(e.confidence, '')"
             ))
             .map_err(|e| GitCortexError::Store(format!("find qualified references: {e}")))?;
         for row in found.by_ref() {
@@ -1060,7 +1091,8 @@ fn clear_resolved_references(
         conn.query(&format!(
             "UNWIND [{rows}] AS r \
              MATCH (src:{nt} {{id: r.s}})-[e:{et}]->(dst:{nt} {{id: r.d}}) \
-             WHERE e.kind = r.k AND e.line = r.ln AND e.confidence = r.cf DELETE e"
+             WHERE e.kind = r.k AND coalesce(e.line, -1) = r.ln \
+               AND coalesce(e.confidence, '') = r.cf DELETE e"
         ))
         .map_err(|e| GitCortexError::Store(format!("clear qualified references: {e}")))?;
     }

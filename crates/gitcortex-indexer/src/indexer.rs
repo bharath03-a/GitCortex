@@ -8,8 +8,8 @@ use gitcortex_core::{
     error::{GitCortexError, Result},
     graph::{Edge, GraphDiff, Node, NodeId, NodeMetadata, Span},
     resolution::{
-        candidate_count_is_resolvable, qualifier_match_is_proven, split_call_target,
-        target_kind_is_valid, target_matches_qualifier,
+        candidate_count_is_resolvable, go_package_target, qualified_call_target_matches,
+        qualifier_match_is_proven, split_call_target, target_kind_is_valid,
     },
     schema::{EdgeConfidence, EdgeKind, NodeKind, Visibility},
 };
@@ -18,6 +18,7 @@ use rayon::prelude::*;
 
 use crate::{
     differ::{Differ, FileChange},
+    go_modules::GoModules,
     parser::{parser_for_path, ParseResult},
     tree_source::{DiskSource, SourceProvider, TreeSource},
 };
@@ -39,7 +40,7 @@ type FileIndexResult = Result<(
 /// Orchestrates the differ and parser to produce a `GraphDiff` from
 /// `last_sha..HEAD`. Stateless — callers own the repo root and last SHA.
 pub struct IncrementalIndexer {
-    repo_root: PathBuf,
+    pub(crate) repo_root: PathBuf,
     ignorer: Gitignore,
 }
 
@@ -77,6 +78,11 @@ impl IncrementalIndexer {
         if differ.ignore_rules_changed(from_sha)? {
             let reported: HashSet<PathBuf> = changes.iter().map(|c| c.path().to_owned()).collect();
             let all = differ.changed_files(None, &extensions)?;
+            changes.extend(all.into_iter().filter(|c| !reported.contains(c.path())));
+        }
+        if differ.go_modules_changed(from_sha)? {
+            let reported: HashSet<PathBuf> = changes.iter().map(|c| c.path().to_owned()).collect();
+            let all = differ.changed_files(None, &["go"])?;
             changes.extend(all.into_iter().filter(|c| !reported.contains(c.path())));
         }
         // Excluded files are never read; their nodes are only removed.
@@ -121,10 +127,16 @@ impl IncrementalIndexer {
             .partition(|c| !matches!(c, FileChange::Deleted(_)));
         mark!(format!("diff: {} files to parse", to_parse.len()));
 
+        let go_modules = if to_parse.iter().any(|change| is_go(change.path())) {
+            source.go_modules()?
+        } else {
+            GoModules::default()
+        };
+
         // Parse added/modified files in parallel.
         let per_file: Vec<FileIndexResult> = to_parse
             .par_iter()
-            .map(|change| self.index_source(change.path(), source))
+            .map(|change| self.index_source(change.path(), source, &go_modules))
             .collect();
         mark!("parse (parallel) done");
 
@@ -371,6 +383,11 @@ impl IncrementalIndexer {
             .filter_map(|p| p.strip_prefix(&self.repo_root).ok().map(|r| r.to_owned()))
             .collect();
 
+        let go_modules = if rel_paths.iter().any(|path| is_go(path)) {
+            GoModules::from_head(&self.repo_root)?
+        } else {
+            GoModules::default()
+        };
         let per_file: Vec<FileIndexResult> = rel_paths
             .par_iter()
             // A removed file still contributes removed_files below. Do not let
@@ -380,7 +397,7 @@ impl IncrementalIndexer {
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound) {
                     Ok((GraphDiff { source_hashes: vec![(path.clone(), None)], ..GraphDiff::default() },
                         Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()))
-                } else { self.index_file(path) }
+                } else { self.index_source(path, &DiskSource(self), &go_modules) }
             })
             .collect();
 
@@ -515,14 +532,11 @@ impl IncrementalIndexer {
         ]
     }
 
-    fn index_file(&self, repo_relative_path: &Path) -> FileIndexResult {
-        self.index_source(repo_relative_path, &DiskSource(self))
-    }
-
     fn index_source(
         &self,
         repo_relative_path: &Path,
         provider: &dyn SourceProvider,
+        go_modules: &GoModules,
     ) -> FileIndexResult {
         let empty = || {
             (
@@ -565,6 +579,11 @@ impl IncrementalIndexer {
 
         let mut parsed = parser.parse(repo_relative_path, source)?;
         stabilize_parse_result(&mut parsed);
+        if is_go(repo_relative_path) {
+            for (_, target, _) in &mut parsed.deferred_calls {
+                *target = resolve_go_import(go_modules, repo_relative_path, target);
+            }
+        }
         let ParseResult {
             nodes,
             edges,
@@ -632,6 +651,22 @@ impl IncrementalIndexer {
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
+
+fn is_go(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| extension == "go")
+}
+
+/// Replace the import path of a Go call target with the directory it maps to,
+/// or drop it when no `go.mod` settles it, leaving a name-only match.
+fn resolve_go_import(modules: &GoModules, caller: &Path, target: &str) -> String {
+    let Some((import, name)) = target.rsplit_once('.') else {
+        return target.to_owned();
+    };
+    match modules.package_dir(&caller.to_string_lossy(), import) {
+        Some(dir) => go_package_target(&dir, name),
+        None => name.to_owned(),
+    }
+}
 
 // When a name resolves to too many same-language definitions, it is ambiguous
 // and produces no edges. Hot names like `get`, `save`, `__init__`, and `filter`
@@ -831,16 +866,19 @@ fn resolve_calls(
                     .map(|target| target_kind_is_valid(&EdgeKind::Calls, target))
                     .unwrap_or(true);
                 let qualifier_matches = qualifier.map_or(true, |q| {
-                    dst_path.is_some_and(|p| {
-                        let dst_qname = id_to_qname.get(*dst_id).copied().unwrap_or_default();
-                        target_matches_qualifier(
-                            &src_file_str,
-                            &p.to_string_lossy(),
-                            dst_qname,
-                            callee,
-                            q,
-                        )
-                    })
+                    dst_path
+                        .zip(id_to_kind.get(*dst_id))
+                        .is_some_and(|(p, kind)| {
+                            let dst_qname = id_to_qname.get(*dst_id).copied().unwrap_or_default();
+                            qualified_call_target_matches(
+                                &src_file_str,
+                                &p.to_string_lossy(),
+                                dst_qname,
+                                callee,
+                                kind,
+                                q,
+                            )
+                        })
                 });
                 language_matches && kind_matches && qualifier_matches
             })
@@ -869,12 +907,14 @@ fn resolve_calls(
             continue;
         }
 
-        // Resolved only when unambiguous and either qualified to an imported
-        // module/package or explicitly imported in this file.
+        // Go retains import-verified confidence for explicitly imported names.
+        // Other languages require an unambiguous qualifier or import match.
         let imported = src_file
             .and_then(|f| imported_by_file.get(f))
             .is_some_and(|imports| imports.contains(callee));
-        let confidence = if candidates.len() == 1 && (qualifier.is_some() || imported) {
+        let confidence = if (candidates.len() == 1 && (qualifier.is_some() || imported))
+            || (src_file_str.ends_with(".go") && imported)
+        {
             EdgeConfidence::Resolved
         } else {
             EdgeConfidence::Inferred

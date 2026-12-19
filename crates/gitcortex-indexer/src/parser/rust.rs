@@ -464,7 +464,7 @@ impl<'src> FileVisitor<'src> {
             self.fn_index
                 .get(&Self::qualified(scope, &name))
                 .map(|function| function.id.clone())
-                .unwrap_or_else(NodeId::new)
+                .unwrap_or_default()
         };
         let mut graph_node = self.make_node(id.clone(), kind, name, scope, node);
 

@@ -36,7 +36,10 @@ impl Fixture {
     }
 
     pub fn git(&self, args: &[&str]) -> String {
+        // Installed hooks run whichever `gcx` is on `PATH`, which may be an old
+        // release writing to the user's real store.
         let o = Command::new("git")
+            .args(["-c", "core.hooksPath=/dev/null"])
             .args(args)
             .current_dir(self.repo.path())
             .output()

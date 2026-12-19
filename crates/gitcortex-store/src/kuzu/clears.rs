@@ -25,9 +25,9 @@ struct Owner<'a> {
 }
 
 /// The edges a set of reference facts re-resolves, and so must clear first:
-/// same source, kind and target name. A bare call cannot replace a direct
-/// parser edge. A qualified call owns targets in its qualifier's scope plus
-/// its own name-only fallback.
+/// same source, kind and target name. A bare call preserves extracted edges
+/// within the source file. A qualified call owns targets in its qualifier's
+/// scope plus its own name-only fallback.
 pub(super) struct ReferenceClears<'a> {
     owners: HashMap<(&'a str, &'a str, &'a EdgeKind), Vec<Owner<'a>>>,
 }
@@ -71,6 +71,8 @@ impl<'a> ReferenceClears<'a> {
                     None => {
                         *edge.kind != EdgeKind::Calls
                             || edge.confidence != EdgeConfidence::Extracted
+                            || owner.src_file.is_empty()
+                            || owner.src_file != edge.dst_file
                     }
                 })
             })

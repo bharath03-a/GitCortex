@@ -812,7 +812,7 @@ impl GitCortexServer {
     }
 
     #[tool(
-        description = "Use when reviewing changes between exact Git revisions. Reports changed symbols, affected callers, and risk. Requires committed snapshots indexed by full SHA."
+        description = "Use when reviewing changes between exact Git revisions. Reports changed symbols, affected callers, risk, and changed files it could not assess. Requires committed snapshots indexed by full SHA."
     )]
     async fn blast_radius(&self, Parameters(p): Parameters<BlastRadiusParams>) -> CallToolResult {
         let server = self.clone();
@@ -823,11 +823,12 @@ impl GitCortexServer {
     }
 
     fn blast_radius_inner(&self, p: BlastRadiusParams) -> CallToolResult {
-        let resolve = |rev: &str| super::revision::resolve_exact_revision(&self.repo_root, rev);
+        use super::revision::{resolve_exact_revision, RevisionError};
+        let resolve = |rev: &str| resolve_exact_revision(&self.repo_root, rev);
         let (base, head) = match (resolve(&p.base), resolve(&p.head)) {
             (Ok(base), Ok(head)) => (base, head),
-            (Err(err @ super::revision::RevisionError::Ambiguous(_)), _)
-            | (_, Err(err @ super::revision::RevisionError::Ambiguous(_))) => {
+            (Err(err @ (RevisionError::Ambiguous(_) | RevisionError::Unsupported(_))), _)
+            | (_, Err(err @ (RevisionError::Ambiguous(_) | RevisionError::Unsupported(_)))) => {
                 return CallToolResult::error(vec![Content::text(format!("{err}."))])
             }
             _ => {
@@ -852,6 +853,16 @@ impl GitCortexServer {
             Ok(impact) => impact,
             Err(err) => return CallToolResult::error(vec![Content::text(err.to_string())]),
         };
+        let changed = &impact.changed;
+        let coverage =
+            match super::coverage::Coverage::between(&self.repo_root, &base, &head, changed) {
+                Ok(coverage) => coverage,
+                Err(err) => {
+                    return CallToolResult::error(vec![Content::text(format!(
+                        "comparing changed files failed: {err}"
+                    ))])
+                }
+            };
         // Keep MCP responses bounded while retaining exact counts.
         const MAX_ITEMS: usize = 50;
         let mut report = super::impact::report_json(
@@ -859,8 +870,9 @@ impl GitCortexServer {
             &impact.affected[..impact.affected.len().min(MAX_ITEMS)],
             &base,
             &head,
-            impact.risk,
+            coverage.risk(&impact),
         );
+        report["coverage"] = coverage.to_json();
         report["changed_count"] = json!(impact.changed.len());
         report["affected_count"] = json!(impact.affected.len());
         report["truncated"] =
