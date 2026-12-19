@@ -307,7 +307,7 @@ pub fn report_json(
     })
 }
 
-fn node_to_json(n: &Node) -> Value {
+pub(crate) fn node_to_json(n: &Node) -> Value {
     json!({
         "id": n.id.as_str(),
         "kind": n.kind.to_string(),
