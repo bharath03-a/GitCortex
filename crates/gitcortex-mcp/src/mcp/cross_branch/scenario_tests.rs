@@ -99,6 +99,10 @@ const RUST: Scenario = Scenario {
     ],
     b: &[
         (
+            "src/lib.rs",
+            "pub mod auth;\npub mod billing;\npub mod login;\npub mod signup;\npub mod charge;\n",
+        ),
+        (
             "src/signup.rs",
             "use crate::auth::validate;\n\npub fn signup(user: &str, tenant: &str) -> bool {\n    validate(user, tenant)\n}\n",
         ),
@@ -156,8 +160,8 @@ const PYTHON: Scenario = Scenario {
     control_file: "app/billing.py",
 };
 
-/// Module-attribute calls bind by name only, so both calls are ambiguous.
-const PYTHON_ATTR: Scenario = Scenario {
+/// Explicit module imports identify the receiver of each attribute call.
+const PYTHON_MODULE: Scenario = Scenario {
     base: &[
         ("app/__init__.py", ""),
         (
@@ -196,6 +200,22 @@ const PYTHON_ATTR: Scenario = Scenario {
     caller: "signup",
     control_caller: "charge",
     control_file: "app/billing.py",
+};
+
+/// The caller receives a module at runtime, so either provider can supply
+/// `validate` at the same call site.
+const PYTHON_DYNAMIC: Scenario = Scenario {
+    b: &[
+        (
+            "app/signup.py",
+            "def signup(provider, user, tenant):\n    return provider.validate(user, tenant)\n",
+        ),
+        (
+            "app/charge.py",
+            "from app.billing import validate\n\n\ndef charge(user, tenant):\n    return validate(user, tenant)\n",
+        ),
+    ],
+    ..PYTHON
 };
 
 pub(super) struct Revs {
@@ -357,27 +377,37 @@ fn go_join_surfaces_new_caller_and_excludes_control() {
 }
 
 #[test]
-#[ignore = "indexer gap: Rust calls link to every same-named fn; qualified names omit file modules"]
+#[ignore = "requires #178's Rust import resolution on the combined review stack"]
 fn rust_join_surfaces_new_caller_and_excludes_control() {
     join_surfaces_new_caller_of_changed_declaration(&RUST);
 }
 
 #[test]
-#[ignore = "indexer gap: imported Python calls link to every same-named def"]
+#[ignore = "requires #178's Python import resolution on the combined review stack"]
 fn python_join_surfaces_new_caller_and_excludes_control() {
     join_surfaces_new_caller_of_changed_declaration(&PYTHON);
 }
 
-/// Calls the engine binds by name alone stay potential: B's caller surfaces,
-/// and the same-named control is never reported as identified.
-fn ambiguous_calls_stay_potential(s: &Scenario) {
-    let (evidence, _) = scenario_evidence(s);
-    assert_exact_comparisons_miss_the_interaction(s, &evidence);
+#[test]
+#[ignore = "requires #178's Python module import resolution on the combined review stack"]
+fn python_module_import_join_surfaces_new_caller_and_excludes_control() {
+    join_surfaces_new_caller_of_changed_declaration(&PYTHON_MODULE);
+}
+
+#[test]
+fn python_runtime_receiver_calls_stay_potential() {
+    let scenario = &PYTHON_DYNAMIC;
+    let (evidence, _) = scenario_evidence(scenario);
+    assert_exact_comparisons_miss_the_interaction(scenario, &evidence);
     assert!(
-        evidence
-            .interactions
-            .iter()
-            .any(|i| i.caller.name == s.caller && i.label == Label::Potential),
+        evidence.interactions.iter().any(|i| {
+            i.caller.name == scenario.caller
+                && i.caller.file == Path::new(scenario.caller_file)
+                && i.declaration.file == Path::new(scenario.declaration_file)
+                && i.label == Label::Potential
+                && i.change == Change::Signature
+                && i.reason == Reason::NewCall
+        }),
         "{:?}",
         evidence.interactions
     );
@@ -385,7 +415,8 @@ fn ambiguous_calls_stay_potential(s: &Scenario) {
         evidence
             .interactions
             .iter()
-            .all(|i| i.label == Label::Potential && i.declaration.file != Path::new(s.control_file)),
+            .all(|i| i.label == Label::Potential
+                && i.declaration.file != Path::new(scenario.control_file)),
         "{:?}",
         evidence.interactions
     );
@@ -395,21 +426,6 @@ fn ambiguous_calls_stay_potential(s: &Scenario) {
         .expect("interactions")
         .iter()
         .all(|i| i["label"] == "potential"));
-}
-
-#[test]
-fn python_module_attribute_calls_stay_potential() {
-    ambiguous_calls_stay_potential(&PYTHON_ATTR);
-}
-
-#[test]
-fn python_imported_calls_fanned_out_by_name_stay_potential() {
-    ambiguous_calls_stay_potential(&PYTHON);
-}
-
-#[test]
-fn rust_imported_calls_fanned_out_by_name_stay_potential() {
-    ambiguous_calls_stay_potential(&RUST);
 }
 
 #[test]
