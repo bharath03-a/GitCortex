@@ -22,9 +22,11 @@ mod compact;
 mod conv;
 mod escape;
 mod queries;
+mod reclaim;
 mod values;
 
 pub use compact::{CompactPhase, CompactReport};
+pub use reclaim::{ReclaimOutcome, ReclaimSkip};
 
 use conv::{edge_kind_from_str, lang_scope_clause, vis_str};
 use escape::{esc, esc_multiline};

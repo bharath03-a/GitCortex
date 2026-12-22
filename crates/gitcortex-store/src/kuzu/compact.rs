@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, HashSet},
-    fs,
-    path::Path,
+    fs::{self, File},
+    path::{Path, PathBuf},
 };
 
 use gitcortex_core::{
@@ -10,7 +10,13 @@ use gitcortex_core::{
 };
 use kuzu::{Connection, Database, SystemConfig, Value};
 
-use super::{acquire_repository_lock, escape::esc, queries::NODE_COLS, KuzuGraphStore};
+use super::{
+    acquire_repository_lock,
+    escape::esc,
+    queries::NODE_COLS,
+    reclaim::{self, SwapGate},
+    KuzuGraphStore,
+};
 use crate::{branch, meta, schema as db_schema};
 
 /// Checkpoints inside [`KuzuGraphStore::compact_with`] used for fault-injection
@@ -153,7 +159,7 @@ fn hash_sorted_rows(rows: &mut [Vec<u8>], hasher: &mut blake3::Hasher) {
     }
 }
 
-fn list_all_table_names(conn: &Connection) -> Result<HashSet<String>> {
+pub(super) fn list_all_table_names(conn: &Connection) -> Result<HashSet<String>> {
     let mut rows = conn
         .query("CALL show_tables() RETURN name")
         .map_err(|e| GitCortexError::Store(format!("list tables: {e}")))?;
@@ -256,6 +262,109 @@ fn allocate_compact_ts(repo_id: &str) -> u64 {
     }
 }
 
+/// Copy the closed payload in `dir` into a new directory and return the copied
+/// database path.
+fn copy_payload(dir: &Path, copy_dir: &Path) -> Result<PathBuf> {
+    fs::create_dir(copy_dir)?;
+    let targets = branch::payload_files_in_dir(copy_dir);
+    for (from, to) in branch::payload_files_in_dir(dir).iter().zip(&targets) {
+        if from.try_exists()? {
+            std::io::copy(&mut File::open(from)?, &mut File::create_new(to)?)?;
+        }
+    }
+    let [copied_db, _] = targets;
+    Ok(copied_db)
+}
+
+/// Fails unless `conn` holds exactly `pre_tables`, every registered key, and
+/// the same per-branch fingerprints.
+fn verify_compacted(
+    conn: &Connection,
+    pre_tables: &[String],
+    expected_registered: &[String],
+    pre_fingerprints: &BTreeMap<String, [u8; 32]>,
+) -> Result<()> {
+    let post_tables = db_schema::list_branch_table_keys(conn)?;
+    if post_tables != pre_tables {
+        return Err(GitCortexError::Store(format!(
+            "compact verification failed: branch tables mismatch (before={pre_tables:?}, after={post_tables:?})"
+        )));
+    }
+    let post_table_set: HashSet<&str> = post_tables.iter().map(String::as_str).collect();
+    for key in expected_registered {
+        if !post_table_set.contains(key.as_str()) {
+            return Err(GitCortexError::Store(format!(
+                "compact verification failed: registered branch key '{key}' missing after import"
+            )));
+        }
+    }
+    if &compute_db_fingerprints(conn, &post_tables)? != pre_fingerprints {
+        return Err(GitCortexError::Store(
+            "compact verification failed: branch content fingerprint mismatch".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn verify_db_at(
+    path: &Path,
+    config: SystemConfig,
+    pre_tables: &[String],
+    expected_registered: &[String],
+    pre_fingerprints: &BTreeMap<String, [u8; 32]>,
+) -> Result<()> {
+    let db = Database::new(path, config)
+        .map_err(|e| GitCortexError::Store(format!("open staged db for verification: {e}")))?;
+    let conn = Connection::new(&db)
+        .map_err(|e| GitCortexError::Store(format!("connect staged db for verification: {e}")))?;
+    verify_compacted(&conn, pre_tables, expected_registered, pre_fingerprints)
+}
+
+/// Open the staged graph read-write, verify it, and checkpoint it with a
+/// checked query: Kuzu's destructor suppresses checkpoint errors.
+fn verify_and_checkpoint_staged(
+    path: &Path,
+    pre_tables: &[String],
+    expected_registered: &[String],
+    pre_fingerprints: &BTreeMap<String, [u8; 32]>,
+) -> Result<()> {
+    let db = Database::new(path, SystemConfig::default())
+        .map_err(|e| GitCortexError::Store(format!("open staged db for verification: {e}")))?;
+    let conn = Connection::new(&db)
+        .map_err(|e| GitCortexError::Store(format!("connect staged db for verification: {e}")))?;
+    verify_compacted(&conn, pre_tables, expected_registered, pre_fingerprints)?;
+    conn.query("CHECKPOINT")
+        .map_err(|e| GitCortexError::Store(format!("checkpoint staged db: {e}")))?;
+    Ok(())
+}
+
+/// Require the staging dir to hold only a regular `graph.kuzu` plus, at most,
+/// an empty regular WAL and an empty regular shadow file, which Kuzu leaves
+/// after a clean close. Those placeholders are removed, so publishing is one
+/// rename.
+fn require_self_contained(staging: &Path) -> Result<()> {
+    let [staged_db, staged_wal] = branch::payload_files_in_dir(staging);
+    let placeholders = [staged_wal, staging.join("graph.kuzu.shadow")];
+    for entry in fs::read_dir(staging)? {
+        let path = entry?.path();
+        let meta = fs::symlink_metadata(&path)?;
+        let ok = if path == staged_db {
+            meta.file_type().is_file()
+        } else {
+            placeholders.contains(&path) && meta.file_type().is_file() && meta.len() == 0
+        };
+        if !ok {
+            return Err(GitCortexError::Store(format!(
+                "compact verification failed: staged graph is not self-contained ({})",
+                path.display()
+            )));
+        }
+    }
+    placeholders
+        .iter()
+        .try_for_each(|path| remove_if_exists(path))
+}
+
 impl KuzuGraphStore {
     /// Reclaim unused space inside `graph.kuzu` by exporting to a same-filesystem
     /// staging directory, re-importing into a fresh Kuzu database, atomically
@@ -287,7 +396,7 @@ impl KuzuGraphStore {
     /// Phase-hook entry point used by integration tests to observe or inject
     /// failures at each [`CompactPhase`] while holding the repository lock.
     #[doc(hidden)]
-    pub fn compact_with_hook<F>(repo_root: &Path, mut on_phase: F) -> Result<CompactReport>
+    pub fn compact_with_hook<F>(repo_root: &Path, on_phase: F) -> Result<CompactReport>
     where
         F: FnMut(CompactPhase) -> Result<()>,
     {
@@ -296,11 +405,29 @@ impl KuzuGraphStore {
         let _lock = acquire_repository_lock(repo_root, "storage compact")?;
 
         let repo_id = branch::storage_repo_id(repo_root);
-        let dir = branch::data_dir(&repo_id);
 
         // If a prior compaction crashed mid-swap, restore before proceeding.
         recover_pre_compact_if_needed(&repo_id)?;
 
+        Self::compact_locked(&repo_id, on_phase, None)?.ok_or_else(|| {
+            GitCortexError::Store("compaction finished without replacing the graph".to_owned())
+        })
+    }
+
+    /// Compact while the caller holds the repository lock.
+    ///
+    /// With a `gate`, the live payload is only read until the gate accepts the
+    /// staged graph, and the report counts allocated bytes. Returns `None` if
+    /// the gate declines. Without one, the swap always proceeds.
+    pub(super) fn compact_locked<F>(
+        repo_id: &str,
+        mut on_phase: F,
+        gate: Option<&SwapGate>,
+    ) -> Result<Option<CompactReport>>
+    where
+        F: FnMut(CompactPhase) -> Result<()>,
+    {
+        let dir = branch::data_dir(repo_id);
         let [live_db, live_wal] = branch::payload_files_in_dir(&dir);
         if !live_db.exists() {
             return Err(GitCortexError::Store(
@@ -308,36 +435,46 @@ impl KuzuGraphStore {
             ));
         }
 
-        let persisted_schema = branch::read_schema_version(&repo_id);
+        let persisted_schema = branch::read_schema_version(repo_id);
         if persisted_schema != SCHEMA_VERSION {
             return Err(GitCortexError::Store(format!(
                 "graph schema version {persisted_schema} is incompatible with expected version {SCHEMA_VERSION}; run `gcx init` to rebuild the local index"
             )));
         }
 
-        let before = payload_size_bytes(&dir);
-        let ts = allocate_compact_ts(&repo_id);
-        let staging = branch::staging_dir(&repo_id, ts);
+        let before = gate.map_or_else(|| payload_size_bytes(&dir), SwapGate::live_bytes);
+        let ts = allocate_compact_ts(repo_id);
+        let staging = branch::staging_dir(repo_id, ts);
+        let source_dir = staging.join("source");
         let export_dir = staging.join("export");
         let [staged_db, staged_wal] = branch::payload_files_in_dir(&staging);
         let [bak_db, bak_wal] = branch::pre_compact_payload_files_in_dir(&dir, ts);
 
         let mut old_moved_aside = false;
         let mut new_in_place = false;
+        let mut declined = false;
 
         let outcome: Result<()> = (|| {
             fs::create_dir_all(&staging)?;
 
-            // Phase 1: open live DB, capture pre-compact fingerprints, EXPORT DATABASE.
+            // Opening a graph for export can checkpoint it, so a gated run, which
+            // may still decline the swap, exports from a copy.
+            let source_db = if gate.is_some() {
+                copy_payload(&dir, &source_dir)?
+            } else {
+                live_db.clone()
+            };
+
+            // Phase 1: open source DB, capture pre-compact fingerprints, EXPORT DATABASE.
             let (pre_tables, pre_fingerprints, expected_registered) = {
-                let live = Database::new(&live_db, SystemConfig::default())
+                let source = Database::new(&source_db, SystemConfig::default())
                     .map_err(|e| GitCortexError::Store(format!("open db for compact: {e}")))?;
-                let conn = Connection::new(&live)
+                let conn = Connection::new(&source)
                     .map_err(|e| GitCortexError::Store(format!("connect db for compact: {e}")))?;
 
                 let pre_tables = db_schema::list_branch_table_keys(&conn)?;
                 let pre_table_set: HashSet<&str> = pre_tables.iter().map(String::as_str).collect();
-                let registry = meta::read_branch_registry(&repo_id)?;
+                let registry = meta::read_branch_registry(repo_id)?;
                 let expected_registered: Vec<String> = registry
                     .into_iter()
                     .map(|e| e.key)
@@ -351,7 +488,8 @@ impl KuzuGraphStore {
 
                 (pre_tables, pre_fingerprints, expected_registered)
             };
-            // Live DB handle is dropped here before signaling Exported.
+            // Source DB handle is dropped here before signaling Exported.
+            remove_dir_if_exists(&source_dir)?;
             on_phase(CompactPhase::Exported)?;
 
             // Phase 2: IMPORT DATABASE into staging/graph.kuzu, then drop handle.
@@ -369,6 +507,37 @@ impl KuzuGraphStore {
             // Staged DB handle is dropped here before moving files.
             on_phase(CompactPhase::Imported)?;
 
+            // Recovery keeps any present live graph, so a gated run must only
+            // publish a graph already verified and sealed in staging.
+            let sealed = match gate {
+                Some(gate) => {
+                    remove_dir_if_exists(&export_dir)?;
+                    // Refuse unexpected artifacts before Kuzu can replay them.
+                    require_self_contained(&staging)?;
+                    verify_and_checkpoint_staged(
+                        &staged_db,
+                        &pre_tables,
+                        &expected_registered,
+                        &pre_fingerprints,
+                    )?;
+                    require_self_contained(&staging)?;
+                    verify_db_at(
+                        &staged_db,
+                        SystemConfig::default().read_only(true),
+                        &pre_tables,
+                        &expected_registered,
+                        &pre_fingerprints,
+                    )?;
+                    require_self_contained(&staging)?;
+                    if !gate.allows(&dir, &staging)? {
+                        declined = true;
+                        return Ok(());
+                    }
+                    true
+                }
+                None => false,
+            };
+
             // Phase 3: rename live payload aside to graph.kuzu.pre-compact-<ts>{,.wal}.
             fs::rename(&live_db, &bak_db)?;
             old_moved_aside = true;
@@ -380,7 +549,7 @@ impl KuzuGraphStore {
             // Phase 4: rename staged payload into live position.
             fs::rename(&staged_db, &live_db)?;
             new_in_place = true;
-            if staged_wal.exists() {
+            if !sealed && staged_wal.exists() {
                 fs::rename(&staged_wal, &live_wal)?;
             }
             on_phase(CompactPhase::NewInPlace)?;
@@ -388,7 +557,7 @@ impl KuzuGraphStore {
             // Phase 5: reopen live payload and verify schema version, registry keys,
             // table set, and per-branch structural fingerprints.
             {
-                let post_schema = branch::read_schema_version(&repo_id);
+                let post_schema = branch::read_schema_version(repo_id);
                 if post_schema != SCHEMA_VERSION {
                     return Err(GitCortexError::Store(format!(
                         "compact verification failed: schema version {post_schema} != {SCHEMA_VERSION}"
@@ -400,28 +569,7 @@ impl KuzuGraphStore {
                 let conn = Connection::new(&reopened).map_err(|e| {
                     GitCortexError::Store(format!("connect compacted db for verification: {e}"))
                 })?;
-                let post_tables = db_schema::list_branch_table_keys(&conn)?;
-                if post_tables != pre_tables {
-                    return Err(GitCortexError::Store(format!(
-                        "compact verification failed: branch tables mismatch (before={pre_tables:?}, after={post_tables:?})"
-                    )));
-                }
-                let post_table_set: HashSet<&str> =
-                    post_tables.iter().map(String::as_str).collect();
-                for key in &expected_registered {
-                    if !post_table_set.contains(key.as_str()) {
-                        return Err(GitCortexError::Store(format!(
-                            "compact verification failed: registered branch key '{key}' missing after import"
-                        )));
-                    }
-                }
-                let post_fingerprints = compute_db_fingerprints(&conn, &post_tables)?;
-                if post_fingerprints != pre_fingerprints {
-                    return Err(GitCortexError::Store(
-                        "compact verification failed: branch content fingerprint mismatch"
-                            .to_owned(),
-                    ));
-                }
+                verify_compacted(&conn, &pre_tables, &expected_registered, &pre_fingerprints)?;
             }
             on_phase(CompactPhase::Verified)?;
 
@@ -446,13 +594,20 @@ impl KuzuGraphStore {
             let _ = remove_dir_if_exists(&staging);
             return Err(err);
         }
+        if declined {
+            remove_dir_if_exists(&staging)?;
+            return Ok(None);
+        }
 
         // Verification succeeded: delete pre-compact backup and staging dir.
         remove_if_exists(&bak_db)?;
         remove_if_exists(&bak_wal)?;
         remove_dir_if_exists(&staging)?;
 
-        let after = payload_size_bytes(&dir);
-        Ok(CompactReport { before, after })
+        let after = match gate {
+            Some(_) => reclaim::allocated_bytes_in_dir(&dir)?,
+            None => payload_size_bytes(&dir),
+        };
+        Ok(Some(CompactReport { before, after }))
     }
 }

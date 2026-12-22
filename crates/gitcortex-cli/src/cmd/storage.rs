@@ -5,7 +5,7 @@ use clap::Subcommand;
 use gitcortex_mcp::mcp::branch_gc::{prune_stale_branches, GitKeepState};
 use gitcortex_store::{
     branch,
-    kuzu::KuzuGraphStore,
+    kuzu::{CompactReport, KuzuGraphStore, ReclaimOutcome, ReclaimSkip},
     usage::{
         apply_prune, inspect_repo_dir, plan_prune, scan_store_root, PrunePolicy, RepoStatus,
         RepoUsage,
@@ -50,6 +50,10 @@ pub enum StorageCmd {
     },
     /// Reclaim unused space inside `graph.kuzu` via atomic payload swap (dry-run by default).
     Compact {
+        /// Replace the graph only if that frees enough disk space, at most once a day.
+        /// Otherwise print why it was skipped and exit successfully.
+        #[arg(long, requires = "apply")]
+        if_needed: bool,
         /// Perform the compaction (without `--apply`, only prints current payload usage).
         #[arg(long)]
         apply: bool,
@@ -74,7 +78,10 @@ pub fn run(cmd: StorageCmd) -> Result<()> {
             apply,
         } => run_prune(orphaned, backups, unknown_older_than, apply),
         StorageCmd::Gc { apply } => run_gc(apply),
-        StorageCmd::Compact { apply } => run_compact(apply),
+        StorageCmd::Compact {
+            if_needed: true, ..
+        } => run_compact_if_needed(),
+        StorageCmd::Compact { apply, .. } => run_compact(apply),
     }
 }
 
@@ -347,7 +354,25 @@ fn run_compact(apply: bool) -> Result<()> {
         return Ok(());
     }
 
-    let report = KuzuGraphStore::compact(&repo_root)?;
+    print_compact_report(KuzuGraphStore::compact(&repo_root)?);
+    Ok(())
+}
+
+fn run_compact_if_needed() -> Result<()> {
+    match KuzuGraphStore::reclaim_if_needed(&current_repo_root()?)? {
+        ReclaimOutcome::Reclaimed(report) => print_compact_report(report),
+        ReclaimOutcome::Skipped(reason) => println!(
+            "{}",
+            paint(
+                hint_style(),
+                &format!("Skipped compaction: {}.", skip_reason(reason))
+            )
+        ),
+    }
+    Ok(())
+}
+
+fn print_compact_report(report: CompactReport) {
     let saved = report.before.saturating_sub(report.after);
     println!(
         "{} {} -> {} ({} reclaimed).",
@@ -356,7 +381,21 @@ fn run_compact(apply: bool) -> Result<()> {
         paint(name_style(), &format_bytes(report.after)),
         paint(name_style(), &format_bytes(saved)),
     );
-    Ok(())
+}
+
+fn skip_reason(reason: ReclaimSkip) -> &'static str {
+    match reason {
+        ReclaimSkip::NoGraph => "this repository has no local graph yet",
+        ReclaimSkip::Busy => "the graph store is in use by another process",
+        ReclaimSkip::RecoveryArtifacts => {
+            "files from an interrupted operation are next to the graph and were left in place"
+        }
+        ReclaimSkip::PayloadTooSmall => "the graph is too small to free enough disk space",
+        ReclaimSkip::Unchanged => "the graph has not changed since the last attempt",
+        ReclaimSkip::Cooldown => "the last attempt was less than 24 hours ago",
+        ReclaimSkip::InsufficientSpace => "there is not enough free disk space to build a copy",
+        ReclaimSkip::InsufficientSavings => "a compacted copy would not free enough disk space",
+    }
 }
 
 fn status_label(status: RepoStatus) -> &'static str {
@@ -382,5 +421,37 @@ pub(crate) fn format_bytes(bytes: u64) -> String {
         format!("{:.1} KiB", b / KIB)
     } else {
         format!("{bytes} B")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::*;
+
+    #[derive(Parser)]
+    struct TestCli {
+        #[command(subcommand)]
+        cmd: StorageCmd,
+    }
+
+    fn parse_compact(flags: &[&str]) -> Option<(bool, bool)> {
+        let args = ["gcx", "compact"].iter().chain(flags);
+        match TestCli::try_parse_from(args).ok()?.cmd {
+            StorageCmd::Compact { if_needed, apply } => Some((if_needed, apply)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn compact_if_needed_is_opt_in_and_requires_apply() {
+        assert_eq!(parse_compact(&[]), Some((false, false)));
+        assert_eq!(parse_compact(&["--apply"]), Some((false, true)));
+        assert_eq!(
+            parse_compact(&["--if-needed", "--apply"]),
+            Some((true, true))
+        );
+        assert_eq!(parse_compact(&["--if-needed"]), None);
     }
 }

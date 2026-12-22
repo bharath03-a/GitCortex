@@ -26,7 +26,8 @@ pub enum EntryClass {
     /// `editor_prompted`, `repo.json`, `branches.json`, `last_branch_gc`).
     Durable,
     /// Process-local runtime files (`serve.lock`, `mcp.sock`, `daemon.log`,
-    /// `calls.jsonl*`, `worktrees/*/`). Never copied or moved.
+    /// `calls.jsonl*`, `last_storage_reclaim`, `worktrees/*/`). Never copied or
+    /// moved.
     Runtime,
     /// Any unrecognized file or directory (including interrupted compaction
     /// artifacts `compact-*/` or `graph.kuzu.pre-compact-*`).
@@ -88,7 +89,9 @@ fn classify_top_level_file(file_name: &str) -> EntryClass {
         "schema_version" | "editor_prompted" | "repo.json" | "branches.json" | "last_branch_gc" => {
             EntryClass::Durable
         }
-        "serve.lock" | "mcp.sock" | "daemon.log" | "calls.jsonl" => EntryClass::Runtime,
+        "serve.lock" | "mcp.sock" | "daemon.log" | "calls.jsonl" | "last_storage_reclaim" => {
+            EntryClass::Runtime
+        }
         _ => {
             if file_name.starts_with("calls.jsonl.") {
                 return EntryClass::Runtime;

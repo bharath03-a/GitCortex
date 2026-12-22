@@ -37,6 +37,33 @@ fn gc_keeps_checked_out_branch_that_shares_a_tag_name() {
 }
 
 #[test]
+fn compact_if_needed_skips_small_graph_without_touching_it() {
+    let fixture = Fixture::new();
+    fixture.init();
+    let output = fixture.run(&["storage", "list", "--json"]);
+    let stores: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let graph = std::path::Path::new(stores[0]["dir"].as_str().expect("dir")).join("graph.kuzu");
+    let before = std::fs::read(&graph).unwrap();
+
+    let output = fixture.run(&["storage", "compact", "--if-needed", "--apply"]);
+    assert!(output.status.success(), "{}", message(&output));
+    assert!(
+        message(&output).contains("Skipped compaction:"),
+        "{}",
+        message(&output)
+    );
+    assert!(std::fs::read(&graph).unwrap() == before);
+
+    let output = fixture.run(&["storage", "compact", "--apply"]);
+    assert!(output.status.success(), "{}", message(&output));
+    assert!(
+        message(&output).contains("reclaimed"),
+        "{}",
+        message(&output)
+    );
+}
+
+#[test]
 fn gc_keeps_index_after_case_only_branch_rename() {
     let fixture = Fixture::new();
     fixture.git(&["switch", "-c", "Foo"]);
