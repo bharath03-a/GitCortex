@@ -447,6 +447,53 @@ mod tests {
     }
 
     #[test]
+    fn unreserved_tree_index_never_reads_reserved_blobs() {
+        const GUIDE: &str = "# Guide\n\nText\n";
+        let root = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(root.path()).unwrap();
+        let sha = raw_commit(
+            &repo,
+            None,
+            &[
+                (
+                    b".gitcortex",
+                    0o040000,
+                    Entry::Tree(vec![
+                        (&b"guide.md"[..], REGULAR, Entry::File(GUIDE)),
+                        (&b"ignore"[..], REGULAR, Entry::File("skipped.rs\n")),
+                    ]),
+                ),
+                (b"kept.rs", REGULAR, Entry::File(FN_A)),
+                (b"skipped.rs", REGULAR, Entry::File(FN_B)),
+            ],
+        );
+        let indexer = IncrementalIndexer::new(root.path()).unwrap();
+        let guide = std::path::Path::new(".gitcortex/guide.md");
+        let (full, _) = indexer.run_tree(&sha, None).unwrap();
+        assert!(full.source_hashes.iter().any(|(path, _)| path == guide));
+
+        let blob = git2::Oid::hash_object(git2::ObjectType::Blob, GUIDE.as_bytes())
+            .unwrap()
+            .to_string();
+        std::fs::remove_file(
+            repo.path()
+                .join("objects")
+                .join(&blob[..2])
+                .join(&blob[2..]),
+        )
+        .unwrap();
+        assert!(indexer.run_tree(&sha, None).is_err());
+        let (diff, actual) = indexer.run_tree_unreserved(&sha).unwrap();
+        assert_eq!(actual, sha);
+        assert!(names(&diff).contains(&"alpha"));
+        assert!(
+            !names(&diff).contains(&"beta"),
+            "committed rules were skipped"
+        );
+        assert!(diff.source_hashes.iter().all(|(path, _)| path != guide));
+    }
+
+    #[test]
     fn typechange_to_symlink_removes_old_symbols_and_back_restores_them() {
         let root = tempfile::tempdir().unwrap();
         let repo = git2::Repository::init(root.path()).unwrap();

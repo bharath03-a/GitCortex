@@ -951,6 +951,35 @@ impl KuzuGraphStore {
         db_schema::list_branch_table_keys(&conn)
     }
 
+    /// Check the complete set of branch tables without creating missing ones.
+    /// Compare exact physical names, including the branch sanitization suffix.
+    pub fn has_branch_tables(&self, branch: &str) -> Result<bool> {
+        let tables = compact::list_all_table_names(&self.conn()?)?;
+        Ok(tables.contains(&db_schema::node_table(branch))
+            && tables.contains(&db_schema::edge_table(branch))
+            && tables.contains(&db_schema::reference_table(branch)))
+    }
+
+    /// Read the source paths represented in an existing graph without creating
+    /// tables or loading definition bodies into memory.
+    pub fn indexed_source_paths(&self, branch: &str) -> Result<Vec<std::path::PathBuf>> {
+        let nt = db_schema::node_table(branch);
+        let conn = self.conn()?;
+        let mut rows = conn
+            .query(&format!(
+                "MATCH (n:{nt}) WHERE n.kind <> 'folder' RETURN DISTINCT n.file"
+            ))
+            .map_err(|e| GitCortexError::Store(format!("list indexed files: {e}")))?;
+        rows.by_ref()
+            .map(|row| match row.first() {
+                Some(kuzu::Value::String(path)) => Ok(std::path::PathBuf::from(path)),
+                _ => Err(GitCortexError::Store(
+                    "invalid indexed file path".to_owned(),
+                )),
+            })
+            .collect()
+    }
+
     /// Dry-run branch garbage collection using `keep`.
     ///
     /// [`branch::BranchKind::Commit`] entries are always retained regardless of

@@ -90,6 +90,44 @@ fn create_branch_sidecars(repo_id: &str, branch_name: &str) -> [PathBuf; 3] {
 }
 
 #[test]
+fn table_check_rejects_partial_graphs() -> Result<(), Box<dyn std::error::Error>> {
+    use gitcortex_store::schema;
+    use kuzu::{Connection, Database, SystemConfig};
+
+    let _guard = StoreRootGuard::new();
+    let repo = tempfile::tempdir()?;
+    let id = KuzuGraphStore::open(repo.path())?.repo_id().to_owned();
+    let missing_edge = "feature/a";
+    let missing_refs = "feature__a";
+    {
+        let db = Database::new(branch::db_path(&id), SystemConfig::default())?;
+        let mut conn = Connection::new(&db)?;
+        for name in [missing_edge, missing_refs, "empty"] {
+            schema::ensure_branch(&mut conn, name)?;
+        }
+        for name in [
+            schema::edge_table(missing_edge),
+            schema::reference_table(missing_refs),
+        ] {
+            conn.query(&format!("DROP TABLE {name}"))?;
+        }
+    }
+
+    let store = KuzuGraphStore::open(repo.path())?;
+    assert!(store.has_branch_tables("empty")?);
+    let nodes = store.list_branch_tables()?;
+    for name in [missing_edge, missing_refs] {
+        assert!(nodes.contains(&branch::sanitize(name)));
+        assert!(!store.has_branch_tables(name)?);
+        assert!(
+            !store.has_branch_tables(name)?,
+            "check recreated missing table"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn deleted_branch_tables_dropped() {
     let _guard = StoreRootGuard::new();
     let repo = tempfile::tempdir().unwrap();

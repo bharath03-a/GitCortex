@@ -168,6 +168,225 @@ pub fn spawn_file_watcher_with_pending(
     })
 }
 
+/// Paths in `head`'s tree. Git status can hide changes on assume-unchanged or
+/// sparse paths, so returns `None` when those flags could affect a source.
+fn committed_paths(
+    root: &Path,
+    head: &str,
+    indexer: &IncrementalIndexer,
+) -> Option<HashSet<PathBuf>> {
+    let repo = git2::Repository::open(root).ok()?;
+    let index = repo.index().ok()?;
+    if index.has_conflicts()
+        || index.iter().any(|entry| {
+            (entry.flags & git2::IndexEntryFlag::VALID.bits() != 0
+                || entry.flags_extended & git2::IndexEntryExtendedFlag::SKIP_WORKTREE.bits() != 0)
+                && indexer.includes_path(Path::new(std::ffi::OsStr::from_bytes(&entry.path)))
+        })
+    {
+        return None;
+    }
+    let commit = repo.find_commit(git2::Oid::from_str(head).ok()?).ok()?;
+    let tree = commit.tree().ok()?;
+    let files = repo.diff_tree_to_tree(None, Some(&tree), None).ok()?;
+    let paths = files
+        .deltas()
+        .filter_map(|delta| delta.new_file().path().map(Path::to_owned))
+        .collect();
+    Some(paths)
+}
+
+/// Whether the graph holds only `committed` sources and lacks none that define
+/// symbols. Reads recreate missing tables empty, so tables alone prove little.
+fn graph_covers_commit(
+    root: &Path,
+    store: &KuzuGraphStore,
+    branch: &str,
+    indexer: &IncrementalIndexer,
+    committed: &HashSet<PathBuf>,
+) -> Option<bool> {
+    let indexed: HashSet<PathBuf> = store
+        .indexed_source_paths(branch)
+        .ok()?
+        .into_iter()
+        .collect();
+    // Older watchers could retain ignored or deleted sources. Committed indexing
+    // also covers tracked `.gitcortex/` docs, which the disk reconcile keeps.
+    if indexed
+        .iter()
+        .any(|path| !committed.contains(path) || !indexer.includes_committed_path(path))
+    {
+        return Some(false);
+    }
+    // Binary, oversized, and empty sources legitimately have no nodes.
+    let absent: Vec<PathBuf> = committed
+        .iter()
+        .filter(|path| indexer.includes_path(path) && !indexed.contains(*path))
+        .map(|path| root.join(path))
+        .filter(|path| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file()))
+        .collect();
+    let missed = indexer.index_files_from_disk(&absent).ok()?;
+    Some(missed.added_nodes.is_empty())
+}
+
+/// Largest source the indexer parses; larger files yield no symbols either way.
+const RAW_CHECK_LIMIT: u64 = gitcortex_indexer::indexer::MAX_PARSE_BYTES as u64;
+
+/// Whether every eligible committed source on disk is byte-identical to its
+/// committed blob. Git status hides checkout transforms (`ident`, `eol`,
+/// `filter`, `working-tree-encoding`) whose expansion the graph never saw.
+/// Compares object-header size first, then hashes raw (unfiltered) bytes.
+/// Paths resolve via `IncrementalIndexer::source_path`, so a symlinked leaf
+/// or parent is a mismatch and nothing outside the checkout is opened.
+fn raw_checkout_matches(
+    root: &Path,
+    head: &str,
+    indexer: &IncrementalIndexer,
+    committed: &HashSet<PathBuf>,
+) -> Option<bool> {
+    let repo = git2::Repository::open(root).ok()?;
+    let odb = repo.odb().ok()?;
+    let tree = repo
+        .find_commit(git2::Oid::from_str(head).ok()?)
+        .ok()?
+        .tree()
+        .ok()?;
+    for path in committed
+        .iter()
+        .filter(|path| indexer.includes_committed_path(path))
+    {
+        let entry = tree.get_path(path).ok()?;
+        if !matches!(entry.filemode(), 0o100644 | 0o100755) {
+            continue;
+        }
+        let Some(disk) = indexer.source_path(path).ok()? else {
+            return Some(false);
+        };
+        let meta = std::fs::symlink_metadata(&disk).ok()?;
+        let (size, _) = odb.read_header(entry.id()).ok()?;
+        if !meta.is_file() || meta.len() != size as u64 {
+            return Some(false);
+        }
+        // Both sides exceed the parse limit, so neither contributes symbols.
+        if meta.len() > RAW_CHECK_LIMIT {
+            continue;
+        }
+        if git2::Oid::hash_file(git2::ObjectType::Blob, &disk).ok()? != entry.id() {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
+/// Certify an existing committed graph, or bootstrap a missing one from
+/// immutable Git objects. An absent marker is weaker evidence than a recorded
+/// absence of rules. Any uncertainty leaves the startup disk rescan armed.
+fn clean_startup(
+    root: &Path,
+    store: &mut KuzuGraphStore,
+    branch: &str,
+    head: &str,
+    revision: &AtomicU64,
+) -> Option<Option<String>> {
+    let indexer = IncrementalIndexer::new(root).ok()?;
+    let committed = committed_paths(root, head, &indexer)?;
+    let indexed = store.last_indexed_sha(branch).ok()?;
+    if store.working_tree_dirty(branch).ok()? || indexed.as_deref().is_some_and(|sha| sha != head) {
+        return None;
+    }
+    let rules = super::ignore_rules::rules_hash(root).ok()?;
+    if rules != super::ignore_rules::committed_rules_hash(root, head).ok()?
+        || !super::readiness::changed_sources(root).ok()?.is_empty()
+        || !checkout_matches(root, branch, head)
+    {
+        return None;
+    }
+    // Before bootstrap/coverage: a transformed checkout falls back to disk reconcile.
+    if !raw_checkout_matches(root, head, &indexer, &committed)? {
+        return None;
+    }
+    if indexed.is_none() {
+        super::tree_jobs::bootstrap_tree_index(root, store, branch, head).ok()?;
+        revision.fetch_add(1, Ordering::Release);
+        if !super::readiness::changed_sources(root).ok()?.is_empty() {
+            return None;
+        }
+    }
+    // A replaced database can leave a valid SHA and ignore marker behind.
+    // Never use those sidecars alone as proof that the graph survived.
+    if !store.has_branch_tables(branch).ok()?
+        || !graph_covers_commit(root, store, branch, &indexer, &committed)?
+    {
+        return None;
+    }
+    let recorded =
+        gitcortex_store::branch::read_indexed_ignore_hash(store.repo_id(), branch).ok()??;
+    (recorded == rules
+        && super::ignore_rules::rules_hash(root).ok()? == rules
+        && store.last_indexed_sha(branch).ok()?.as_deref() == Some(head)
+        && !store.working_tree_dirty(branch).ok()?
+        && checkout_matches(root, branch, head))
+    .then_some(rules)
+}
+
+/// notify's macOS kqueue backend reports a directory that vanished between
+/// its event and `read_dir` as a pathless `NotFound` I/O error. It names no
+/// lost notification, so it alone need not poison the startup retry; the
+/// retry still re-verifies Git source state and rejects any epoch change.
+fn is_vanished_dir_error(error: &notify::Error) -> bool {
+    cfg!(target_os = "macos")
+        && error.paths.is_empty()
+        && matches!(&error.kind, notify::ErrorKind::Io(io) if io.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// Every callback error keeps the ordinary rescan, health, and epoch
+/// publication; only errors other than the narrow subtype mark loss.
+fn on_callback_error(
+    error: &notify::Error,
+    dropped: &AtomicBool,
+    epoch: &AtomicU64,
+    rescan: &AtomicBool,
+    health: &AtomicBool,
+    pending: &AtomicBool,
+) {
+    if !is_vanished_dir_error(error) {
+        dropped.store(true, Ordering::SeqCst);
+    }
+    raise_rescan(epoch, rescan);
+    health.store(true, Ordering::Release);
+    pending.store(true, Ordering::Release);
+}
+
+/// One bounded retry after a certified clean startup lost a race only to
+/// notifications that never reached the queue. The epoch is captured before a
+/// fresh, authoritative verification, so any later event, dropped batch,
+/// queued path, dirty flag, rules change, or branch switch still falls back to
+/// the normal startup rescan. Returns the verified rules and captured epoch.
+#[allow(clippy::too_many_arguments)]
+fn retry_clean_startup(
+    root: &Path,
+    store: &Mutex<KuzuGraphStore>,
+    branch: &str,
+    head: &str,
+    revision: &AtomicU64,
+    epoch: &AtomicU64,
+    dropped: &AtomicBool,
+    queued: impl Fn() -> bool,
+) -> Option<(Option<String>, u64)> {
+    let retry_epoch = epoch.load(Ordering::SeqCst);
+    if dropped.load(Ordering::SeqCst) || queued() {
+        return None;
+    }
+    let rules = store.lock().ok().and_then(|mut store| {
+        if store.working_tree_dirty(branch).ok()? {
+            return None;
+        }
+        clean_startup(root, &mut store, branch, head, revision)
+    })?;
+    (epoch.load(Ordering::SeqCst) == retry_epoch && !dropped.load(Ordering::SeqCst) && !queued())
+        .then_some((rules, retry_epoch))
+}
+
 async fn run_watcher(
     repo_root: PathBuf,
     store_arc: Arc<Mutex<KuzuGraphStore>>,
@@ -183,18 +402,28 @@ async fn run_watcher(
     let callback_pending = events_pending.clone();
     let event_epoch = Arc::new(AtomicU64::new(0));
     let callback_epoch = event_epoch.clone();
+    // Set before the epoch bump whenever notifications may have been lost, so
+    // the startup retry never treats a dropped batch as verified.
+    let dropped_events = Arc::new(AtomicBool::new(false));
+    let callback_dropped = dropped_events.clone();
     let mut watcher: RecommendedWatcher =
         notify::recommended_watcher(move |res: notify::Result<Event>| {
             let event = match res {
                 Ok(event) => event,
-                Err(_) => {
-                    raise_rescan(&callback_epoch, &callback_rescan);
-                    callback_health.store(true, Ordering::Release);
-                    callback_pending.store(true, Ordering::Release);
+                Err(error) => {
+                    on_callback_error(
+                        &error,
+                        &callback_dropped,
+                        &callback_epoch,
+                        &callback_rescan,
+                        &callback_health,
+                        &callback_pending,
+                    );
                     return;
                 }
             };
             if event.need_rescan() {
+                callback_dropped.store(true, Ordering::SeqCst);
                 raise_rescan(&callback_epoch, &callback_rescan);
                 callback_health.store(true, Ordering::Release);
                 callback_pending.store(true, Ordering::Release);
@@ -229,6 +458,7 @@ async fn run_watcher(
                 callback_epoch.fetch_add(1, Ordering::AcqRel);
                 callback_pending.store(true, Ordering::Release);
                 if tx.try_send(path).is_err() {
+                    callback_dropped.store(true, Ordering::SeqCst);
                     callback_rescan.store(true, Ordering::Release);
                     callback_health.store(true, Ordering::Release);
                 }
@@ -254,32 +484,50 @@ async fn run_watcher(
     // `.gitcortex/` are not delivered, so rule edits are detected by polling.
     let mut applied_rules: Option<RulesHash> = None;
 
-    // On daemon restart, if the persisted store already holds a dirty overlay
-    // whose checkpoint matches HEAD and the current changed source bytes on
-    // disk, recertify immediately without running a redundant full re-index.
+    // Arm notifications before checking the graph. Keep the store guard
+    // local to verification, and reject a raced result before publishing it.
     if let Some(CheckoutState {
         branch: current,
         head: Some(head),
     }) = checkout_state(&repo_root)
     {
         let pre_epoch = event_epoch.load(Ordering::Acquire);
-        let recertified = store_arc.lock().ok().and_then(|store| {
-            let last = store.last_indexed_sha(&current).ok().flatten()?;
-            let dirty = store.working_tree_dirty(&current).ok()?;
-            if last != head || !dirty {
+        let recertified = store_arc.lock().ok().and_then(|mut store| {
+            if !store.working_tree_dirty(&current).ok()? {
+                let rules =
+                    clean_startup(&repo_root, &mut store, &current, &head, &graph_revision)?;
+                return Some((rules, Vec::new(), HashMap::new(), true));
+            }
+            if store.last_indexed_sha(&current).ok()?.as_deref() != Some(head.as_str())
+                || !store.has_branch_tables(&current).ok()?
+            {
                 return None;
             }
             let changed = super::readiness::changed_sources(&repo_root).ok()?;
             let cp =
                 super::readiness::verify_overlay_checkpoint(&repo_root, &current, &head, &changed)?;
-            Some((changed, cp))
+            checkout_matches(&repo_root, &current, &head)
+                .then(|| (cp.ignore, changed, cp.files.into_iter().collect(), false))
         });
-        if let Some((changed, cp)) = recertified {
-            if event_epoch.load(Ordering::Acquire) == pre_epoch && rx.is_empty() {
-                applied_rules = Some(Some(cp.ignore.clone()));
-                for (rel, hash) in cp.files {
-                    snapshots.insert(rel, hash);
-                }
+        if let Some((rules, changed, restored, clean)) = recertified {
+            let mut accepted = (event_epoch.load(Ordering::Acquire) == pre_epoch && rx.is_empty())
+                .then_some((rules, pre_epoch));
+            // Only a certified clean result may retry; a dirty overlay never does.
+            if accepted.is_none() && clean {
+                accepted = retry_clean_startup(
+                    &repo_root,
+                    &store_arc,
+                    &current,
+                    &head,
+                    &graph_revision,
+                    &event_epoch,
+                    &dropped_events,
+                    || !rx.is_empty(),
+                );
+            }
+            if let Some((rules, pre_epoch)) = accepted {
+                applied_rules = Some(Some(rules));
+                snapshots = restored;
                 for relative in changed {
                     let path = repo_root.join(relative);
                     let stamp = std::fs::symlink_metadata(&path)
@@ -1027,6 +1275,303 @@ mod tests {
     use notify::event::{RemoveKind, RenameMode};
 
     #[test]
+    fn clean_startup_reuses_exact_graph_and_rejects_uncertain_evidence() {
+        use crate::mcp::test_support::{commit_file, git, lock_stores, TempRepo};
+        let _guard = lock_stores();
+        let repo = TempRepo::init();
+        let root = repo.path();
+        let head = commit_file(root, "a.rs", "pub fn original() {}\n", "base");
+        let mut store = KuzuGraphStore::open(root).expect("store");
+        let revision = AtomicU64::new(0);
+        let check =
+            |store: &mut KuzuGraphStore| clean_startup(root, store, "main", &head, &revision);
+        assert_eq!(check(&mut store), Some(None));
+        assert!(super::super::readiness::inspect(root, &store, "main").working_tree_verified);
+        for flag in ["assume-unchanged", "skip-worktree"] {
+            git(root, &["update-index", &format!("--{flag}"), "a.rs"]);
+            assert_eq!(check(&mut store), None);
+            git(root, &["update-index", &format!("--no-{flag}"), "a.rs"]);
+        }
+        let epoch = store.mutation_epoch("main").expect("epoch");
+        assert_eq!(check(&mut store), Some(None));
+        assert_eq!(store.mutation_epoch("main").expect("epoch"), epoch);
+        assert_eq!(revision.load(Ordering::Acquire), 1);
+
+        std::fs::write(root.join("a.rs"), "pub fn dirty() {}\n").expect("edit");
+        assert_eq!(check(&mut store), None);
+        git(root, &["restore", "a.rs"]);
+        store.set_working_tree_dirty("main", true).expect("dirty");
+        assert_eq!(check(&mut store), None);
+        store.set_working_tree_dirty("main", false).expect("clean");
+        git(root, &["checkout", "-b", "other"]);
+        assert_eq!(check(&mut store), None);
+        git(root, &["checkout", "main"]);
+        assert_eq!(check(&mut store), Some(None));
+        let rules = root.join(".gitcortex/ignore");
+        std::fs::create_dir_all(rules.parent().expect("parent")).expect("dir");
+        std::fs::write(&rules, "a.rs\n").expect("rules");
+        assert_eq!(check(&mut store), None);
+        std::fs::remove_file(rules).expect("remove rules");
+        std::fs::remove_file(gitcortex_store::branch::indexed_ignore_path(
+            store.repo_id(),
+            "main",
+        ))
+        .expect("remove marker");
+        assert_eq!(check(&mut store), None);
+        let next = commit_file(root, "b.rs", "pub fn next() {}\n", "next");
+        assert_eq!(
+            clean_startup(root, &mut store, "main", &next, &revision),
+            None
+        );
+        assert_eq!(store.mutation_epoch("main").expect("epoch"), epoch);
+    }
+
+    #[test]
+    fn clean_startup_rejects_ident_expanded_checkout() {
+        use crate::mcp::test_support::{commit_file, git, lock_stores, TempRepo};
+        use crate::mcp::tree_jobs::apply_tree_index;
+        let _guard = lock_stores();
+        let repo = TempRepo::init();
+        let root = repo.path();
+        commit_file(root, ".gitattributes", "*.md ident\n", "attrs");
+        let head = commit_file(root, "doc.md", "# Title $Id$\n\nText\n", "doc");
+        // Re-checkout so the working tree holds the expanded form.
+        std::fs::remove_file(root.join("doc.md")).expect("remove");
+        git(root, &["checkout", "--", "doc.md"]);
+        let raw = std::fs::read_to_string(root.join("doc.md")).expect("read");
+        assert!(
+            raw.contains("$Id: "),
+            "checkout did not expand ident: {raw}"
+        );
+        assert!(super::super::readiness::changed_sources(root)
+            .expect("status")
+            .is_empty());
+
+        let mut store = KuzuGraphStore::open(root).expect("store");
+        let revision = AtomicU64::new(0);
+        apply_tree_index(root, &mut store, "main", &head).expect("index");
+        let epoch = store.mutation_epoch("main").expect("epoch");
+        assert_eq!(
+            clean_startup(root, &mut store, "main", &head, &revision),
+            None,
+            "graph of committed blob certified against expanded checkout"
+        );
+        assert_eq!(store.mutation_epoch("main").expect("epoch"), epoch);
+
+        // Control: without the transform the same graph is reused.
+        commit_file(root, ".gitattributes", "", "drop ident");
+        std::fs::remove_file(root.join("doc.md")).expect("remove");
+        git(root, &["checkout", "--", "doc.md"]);
+        let next = git(root, &["rev-parse", "HEAD"]);
+        apply_tree_index(root, &mut store, "main", &next).expect("index");
+        assert!(clean_startup(root, &mut store, "main", &next, &revision).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn raw_checkout_rejects_symlinked_parent_with_identical_source() {
+        use crate::mcp::test_support::{commit_file, TempRepo};
+        let repo = TempRepo::init();
+        let root = repo.path();
+        let source = "pub fn hidden() {}\n";
+        let head = commit_file(root, "nested/lib.rs", source, "nested");
+        let indexer = IncrementalIndexer::new(root).expect("indexer");
+        let committed = committed_paths(root, &head, &indexer).expect("committed");
+        assert!(committed.contains(Path::new("nested/lib.rs")));
+        assert_eq!(
+            raw_checkout_matches(root, &head, &indexer, &committed),
+            Some(true)
+        );
+
+        let outside = tempfile::tempdir().expect("outside");
+        std::fs::write(outside.path().join("lib.rs"), source).expect("write");
+        std::fs::remove_dir_all(root.join("nested")).expect("remove");
+        std::os::unix::fs::symlink(outside.path(), root.join("nested")).expect("symlink");
+        assert_eq!(
+            raw_checkout_matches(root, &head, &indexer, &committed),
+            Some(false),
+            "identical source behind a symlinked parent was read and certified"
+        );
+    }
+
+    #[test]
+    fn clean_marker_cannot_certify_a_persisted_ignored_file() {
+        use crate::mcp::test_support::{commit_file, lock_stores, TempRepo};
+        let _guard = lock_stores();
+        let repo = TempRepo::init();
+        let root = repo.path();
+        commit_file(root, ".gitignore", "ignored.rs\n", "ignore");
+        let head = commit_file(root, "a.rs", "pub fn original() {}\n", "base");
+        let mut store = KuzuGraphStore::open(root).expect("store");
+        let revision = AtomicU64::new(0);
+        assert_eq!(
+            clean_startup(root, &mut store, "main", &head, &revision),
+            Some(None)
+        );
+        let ignored = root.join("ignored.rs");
+        std::fs::write(&ignored, "pub fn stray() {}\n").expect("ignored source");
+        let diff = IncrementalIndexer::new(root)
+            .expect("indexer")
+            .index_files_from_disk(&[ignored])
+            .expect("parse ignored source");
+        store.apply_diff("main", &diff).expect("seed stale graph");
+        assert!(!store.working_tree_dirty("main").expect("dirty marker"));
+        assert!(super::super::readiness::changed_sources(root)
+            .expect("status")
+            .is_empty());
+        assert_eq!(
+            clean_startup(root, &mut store, "main", &head, &revision),
+            None
+        );
+    }
+
+    #[test]
+    fn cold_startup_keeps_authored_sources_and_excludes_tracked_reserved_ones() {
+        use crate::mcp::test_support::{commit_file, git, lock_stores, TempRepo};
+        const GUIDE: &str = ".gitcortex/AGENT_GUIDE.md";
+        let _guard = lock_stores();
+        // Unstaging the guide must not change the outcome: HEAD still tracks it.
+        for unstaged in [false, true] {
+            let repo = TempRepo::init();
+            let root = repo.path();
+            commit_file(root, "a.rs", "pub fn original() {}\n", "base");
+            commit_file(root, "binary.rs", "\0", "source without symbols");
+            commit_file(root, ".gitcortex/tool.rs", "pub fn tool() {}\n", "tool");
+            let head = commit_file(root, GUIDE, "# Guide\n\nText\n", "guide");
+            if unstaged {
+                git(root, &["rm", "--cached", GUIDE]);
+            }
+            let mut store = KuzuGraphStore::open(root).expect("store");
+            let revision = AtomicU64::new(0);
+
+            std::fs::write(root.join("a.rs"), "pub fn dirty() {}\n").expect("edit");
+            assert_eq!(
+                clean_startup(root, &mut store, "main", &head, &revision),
+                None
+            );
+            assert_eq!(store.last_indexed_sha("main").expect("sha"), None);
+            assert!(!store.has_branch_tables("main").expect("tables"));
+            git(root, &["restore", "a.rs"]);
+
+            assert_eq!(
+                clean_startup(root, &mut store, "main", &head, &revision),
+                Some(None)
+            );
+            assert_eq!(
+                store.indexed_source_paths("main").expect("paths"),
+                [PathBuf::from("a.rs")]
+            );
+            let found = |name: &str| {
+                !store
+                    .lookup_symbol("main", name, false)
+                    .expect("lookup")
+                    .is_empty()
+            };
+            assert!(found("original"));
+            assert!(!found("tool"));
+            assert!(super::super::readiness::inspect(root, &store, "main").working_tree_verified);
+            assert_eq!(revision.load(Ordering::Acquire), 1);
+
+            let epoch = store.mutation_epoch("main").expect("epoch");
+            assert_eq!(
+                clean_startup(root, &mut store, "main", &head, &revision),
+                Some(None)
+            );
+            assert_eq!(store.mutation_epoch("main").expect("epoch"), epoch);
+            assert_eq!(revision.load(Ordering::Acquire), 1);
+        }
+    }
+
+    #[test]
+    fn warm_graph_with_tracked_reserved_source_is_reused() {
+        use crate::mcp::test_support::{commit_file, git, lock_stores, TempRepo};
+        use crate::mcp::tree_jobs::apply_tree_index;
+        const GUIDE: &str = ".gitcortex/AGENT_GUIDE.md";
+        let _guard = lock_stores();
+        let repo = TempRepo::init();
+        let root = repo.path();
+        commit_file(root, "a.rs", "pub fn original() {}\n", "base");
+        commit_file(root, "binary.rs", "\0", "source without symbols");
+        let head = commit_file(root, GUIDE, "# Guide\n\nText\n", "guide");
+        let mut store = KuzuGraphStore::open(root).expect("store");
+        let revision = AtomicU64::new(0);
+
+        apply_tree_index(root, &mut store, "main", &head).expect("index");
+        assert!(store
+            .indexed_source_paths("main")
+            .expect("paths")
+            .contains(&PathBuf::from(GUIDE)));
+        let epoch = store.mutation_epoch("main").expect("epoch");
+        assert_eq!(
+            clean_startup(root, &mut store, "main", &head, &revision),
+            Some(None)
+        );
+        assert_eq!(store.mutation_epoch("main").expect("epoch"), epoch);
+        assert_eq!(revision.load(Ordering::Acquire), 0);
+
+        git(root, &["rm", GUIDE]);
+        git(root, &["commit", "-m", "drop guide"]);
+        let next = git(root, &["rev-parse", "HEAD"]);
+        store.set_last_indexed_sha("main", &next).expect("sha");
+        assert_eq!(
+            clean_startup(root, &mut store, "main", &next, &revision),
+            None,
+            "nodes of a deleted reserved source were certified"
+        );
+    }
+
+    #[test]
+    fn index_claims_cannot_certify_missing_or_recreated_empty_tables() {
+        use crate::mcp::test_support::{commit_file, lock_stores, TempRepo};
+        let _guard = lock_stores();
+        let repo = TempRepo::init();
+        let root = repo.path();
+        let head = commit_file(root, "a.rs", "pub fn original() {}\n", "base");
+        let mut store = KuzuGraphStore::open(root).expect("store");
+        let revision = AtomicU64::new(0);
+        store.set_last_indexed_sha("main", &head).expect("sha");
+        super::super::ignore_rules::persist_indexed_rules(root, "main", None).expect("rules");
+        assert_eq!(
+            clean_startup(root, &mut store, "main", &head, &revision),
+            None
+        );
+        assert!(!store.has_branch_tables("main").expect("tables"));
+
+        // Any concurrent read recreates the tables without their rows.
+        assert!(store.list_all_nodes("main").expect("read").is_empty());
+        assert!(store.has_branch_tables("main").expect("tables"));
+        assert_eq!(
+            clean_startup(root, &mut store, "main", &head, &revision),
+            None
+        );
+    }
+
+    #[test]
+    fn tracked_source_excluded_by_committed_rules_is_not_certified() {
+        use crate::mcp::test_support::{commit_file, lock_stores, TempRepo};
+        use crate::mcp::tree_jobs::apply_tree_index;
+        let _guard = lock_stores();
+        let repo = TempRepo::init();
+        let root = repo.path();
+        commit_file(root, "a.rs", "pub fn original() {}\n", "base");
+        commit_file(root, "b.rs", "pub fn excluded() {}\n", "excluded");
+        let stale = IncrementalIndexer::new(root)
+            .expect("indexer")
+            .index_files_from_disk(&[root.join("b.rs")])
+            .expect("parse");
+        let head = commit_file(root, ".gitcortex/ignore", "b.rs\n", "rules");
+        let mut store = KuzuGraphStore::open(root).expect("store");
+        let revision = AtomicU64::new(0);
+        apply_tree_index(root, &mut store, "main", &head).expect("index");
+        assert!(clean_startup(root, &mut store, "main", &head, &revision).is_some());
+        store.apply_diff("main", &stale).expect("seed stale graph");
+        assert_eq!(
+            clean_startup(root, &mut store, "main", &head, &revision),
+            None
+        );
+    }
+
+    #[test]
     fn deletion_and_rename_events_trigger_updates() {
         assert!(indexes_event(EventKind::Remove(RemoveKind::File)));
         assert!(indexes_event(EventKind::Modify(ModifyKind::Name(
@@ -1543,6 +2088,195 @@ mod tests {
         raise_rescan(&epoch, &rescan);
         assert!(clear_startup_rescan(&rescan, &epoch, pre));
         assert!(rescan.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn raced_clean_startup_retries_once_and_falls_back_on_genuine_changes() {
+        use crate::mcp::test_support::{commit_file, git, lock_stores, TempRepo};
+        let _guard = lock_stores();
+        let repo = TempRepo::init();
+        let root = repo.path();
+        let head = commit_file(root, "a.rs", "pub fn original() {}\n", "base");
+        let store = Mutex::new(KuzuGraphStore::open(root).expect("store"));
+        let revision = AtomicU64::new(0);
+        let dropped = AtomicBool::new(false);
+        // First verification certified clean, but unqueued notifications raced it.
+        let pre = 0;
+        let epoch = AtomicU64::new(27);
+        let rescan = AtomicBool::new(true);
+        let retry = |epoch: &AtomicU64, queued: &dyn Fn() -> bool| {
+            retry_clean_startup(
+                root, &store, "main", &head, &revision, epoch, &dropped, queued,
+            )
+        };
+        assert_ne!(epoch.load(Ordering::SeqCst), pre);
+        let (rules, captured) = retry(&epoch, &|| false).expect("confirmed recovery");
+        assert_eq!((rules, captured), (None, 27));
+        assert!(!clear_startup_rescan(&rescan, &epoch, captured));
+        let graph_epoch = store
+            .lock()
+            .expect("lock")
+            .mutation_epoch("main")
+            .expect("epoch");
+
+        // A notification during the fresh verification invalidates it again.
+        let bump = || {
+            epoch.fetch_add(1, Ordering::SeqCst);
+            false
+        };
+        assert_eq!(retry(&epoch, &bump), None);
+        // Queued paths and dropped notifications are never cleared.
+        assert_eq!(retry(&epoch, &|| true), None);
+        dropped.store(true, Ordering::SeqCst);
+        assert_eq!(retry(&epoch, &|| false), None);
+        dropped.store(false, Ordering::SeqCst);
+
+        // Genuine dirty state, a dirty overlay flag, changed rules, and a
+        // branch switch all fall back to the normal rescan.
+        std::fs::write(root.join("a.rs"), "pub fn dirty() {}\n").expect("edit");
+        assert_eq!(retry(&epoch, &|| false), None);
+        git(root, &["restore", "a.rs"]);
+        store
+            .lock()
+            .expect("lock")
+            .set_working_tree_dirty("main", true)
+            .expect("dirty");
+        assert_eq!(retry(&epoch, &|| false), None);
+        store
+            .lock()
+            .expect("lock")
+            .set_working_tree_dirty("main", false)
+            .expect("clean");
+        let rules = root.join(".gitcortex/ignore");
+        std::fs::create_dir_all(rules.parent().expect("parent")).expect("dir");
+        std::fs::write(&rules, "a.rs\n").expect("rules");
+        assert_eq!(retry(&epoch, &|| false), None);
+        std::fs::remove_file(rules).expect("remove rules");
+        git(root, &["checkout", "-b", "other"]);
+        assert_eq!(retry(&epoch, &|| false), None);
+        git(root, &["checkout", "main"]);
+
+        // Warm committed graph is reused, never rebuilt, by the retry.
+        let current = epoch.load(Ordering::SeqCst);
+        assert_eq!(retry(&epoch, &|| false), Some((None, current)));
+        let store = store.lock().expect("lock");
+        assert_eq!(store.mutation_epoch("main").expect("epoch"), graph_epoch);
+    }
+
+    fn io_error(kind: std::io::ErrorKind) -> notify::Error {
+        notify::Error::io(std::io::Error::from(kind))
+    }
+
+    #[test]
+    fn only_pathless_not_found_io_is_classified_as_vanished_dir_on_macos() {
+        let narrow = notify::Error::io(std::io::Error::from_raw_os_error(2));
+        assert_eq!(is_vanished_dir_error(&narrow), cfg!(target_os = "macos"));
+        assert_eq!(
+            is_vanished_dir_error(&io_error(std::io::ErrorKind::NotFound)),
+            cfg!(target_os = "macos")
+        );
+        let pathful = io_error(std::io::ErrorKind::NotFound).add_path(PathBuf::from("gone"));
+        assert!(!is_vanished_dir_error(&pathful));
+        assert!(!is_vanished_dir_error(&io_error(
+            std::io::ErrorKind::PermissionDenied
+        )));
+        assert!(!is_vanished_dir_error(&notify::Error::generic("unknown")));
+        assert!(!is_vanished_dir_error(&notify::Error::path_not_found()));
+        assert!(!is_vanished_dir_error(&notify::Error::new(
+            notify::ErrorKind::MaxFilesWatch
+        )));
+    }
+
+    #[test]
+    fn every_callback_error_publishes_rescan_but_only_unknown_ones_mark_loss() {
+        let fire = |error: notify::Error| {
+            let flags = [
+                AtomicBool::new(false),
+                AtomicBool::new(false),
+                AtomicBool::new(false),
+            ];
+            let (dropped, epoch) = (AtomicBool::new(false), AtomicU64::new(0));
+            on_callback_error(&error, &dropped, &epoch, &flags[0], &flags[1], &flags[2]);
+            assert_eq!(epoch.load(Ordering::SeqCst), 1);
+            assert!(flags.iter().all(|flag| flag.load(Ordering::SeqCst)));
+            dropped.load(Ordering::SeqCst)
+        };
+        assert_eq!(
+            fire(notify::Error::io(std::io::Error::from_raw_os_error(2))),
+            !cfg!(target_os = "macos")
+        );
+        assert!(fire(
+            io_error(std::io::ErrorKind::NotFound).add_path(PathBuf::from("gone"))
+        ));
+        assert!(fire(notify::Error::generic("unknown")));
+        assert!(fire(io_error(std::io::ErrorKind::Other)));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn startup_retry_survives_vanished_dir_errors_but_not_genuine_source_removal() {
+        use crate::mcp::test_support::{commit_file, git, lock_stores, TempRepo};
+        let _guard = lock_stores();
+        let repo = TempRepo::init();
+        let root = repo.path();
+        commit_file(root, "a.rs", "pub fn a() {}\n", "base");
+        let head = commit_file(root, "nested/b.rs", "pub fn b() {}\n", "nested");
+        let store = Mutex::new(KuzuGraphStore::open(root).expect("store"));
+        let revision = AtomicU64::new(0);
+        let flags = [
+            AtomicBool::new(true),
+            AtomicBool::new(false),
+            AtomicBool::new(false),
+        ];
+        let (dropped, epoch) = (AtomicBool::new(false), AtomicU64::new(0));
+        let retry = |queued: &dyn Fn() -> bool| {
+            retry_clean_startup(
+                root, &store, "main", &head, &revision, &epoch, &dropped, queued,
+            )
+        };
+        // Cold certification, then the replayed stall: 21 pathless NotFound.
+        assert!(retry(&|| false).is_some());
+        let graph_epoch = store
+            .lock()
+            .expect("lock")
+            .mutation_epoch("main")
+            .expect("epoch");
+        for _ in 0..21 {
+            let error = notify::Error::io(std::io::Error::from_raw_os_error(2));
+            on_callback_error(&error, &dropped, &epoch, &flags[0], &flags[1], &flags[2]);
+        }
+        assert_eq!(epoch.load(Ordering::SeqCst), 21);
+        let (_, captured) = retry(&|| false).expect("bounded clean re-verification");
+        assert_eq!(captured, 21);
+        assert!(!clear_startup_rescan(&flags[0], &epoch, captured));
+        assert_eq!(
+            store
+                .lock()
+                .expect("lock")
+                .mutation_epoch("main")
+                .expect("epoch"),
+            graph_epoch
+        );
+
+        // A raced callback during the retry still fails closed.
+        let raced = || {
+            let error = notify::Error::io(std::io::Error::from_raw_os_error(2));
+            on_callback_error(&error, &dropped, &epoch, &flags[0], &flags[1], &flags[2]);
+            false
+        };
+        assert_eq!(retry(&raced), None);
+        assert_eq!(retry(&|| true), None);
+
+        // Genuine tracked-source directory removal is dirt the retry rejects.
+        std::fs::remove_dir_all(root.join("nested")).expect("remove dir");
+        assert_eq!(retry(&|| false), None);
+        git(root, &["restore", "nested"]);
+        assert!(retry(&|| false).is_some());
+
+        // Any non-narrow error marks loss permanently for startup.
+        let pathful = io_error(std::io::ErrorKind::NotFound).add_path(root.join("nested"));
+        on_callback_error(&pathful, &dropped, &epoch, &flags[0], &flags[1], &flags[2]);
+        assert_eq!(retry(&|| false), None);
     }
 
     #[test]

@@ -97,6 +97,18 @@ impl IncrementalIndexer {
         self.run_source(changes, source.sha.clone(), from_sha, &source)
     }
 
+    /// Full [`Self::run_tree`] without the reserved directories that
+    /// [`Self::includes_path`] excludes, matching what a disk reconcile keeps.
+    pub fn run_tree_unreserved(&self, rev: &str) -> Result<(GraphDiff, String)> {
+        let source = TreeSource::new(&self.repo_root, rev)?;
+        let changes = source
+            .changes(None, &self.supported_extensions())?
+            .into_iter()
+            .filter(|change| !in_reserved_dir(change.path()))
+            .collect();
+        self.run_source(changes, source.sha.clone(), None, &source)
+    }
+
     fn run_source(
         &self,
         changes: Vec<FileChange>,
@@ -486,13 +498,13 @@ impl IncrementalIndexer {
     /// Whether a repository-relative source path belongs to this index's
     /// supported, non-generated scope. Also used for freshness checks.
     pub fn includes_path(&self, path: &Path) -> bool {
-        !path.components().any(|component| {
-            matches!(
-                component.as_os_str().to_str(),
-                Some(".git" | ".gitcortex" | "target" | "node_modules")
-            )
-        }) && path
-            .extension()
+        !in_reserved_dir(path) && self.includes_committed_path(path)
+    }
+
+    /// Scope of [`Self::run`] and [`Self::run_tree`], which also index tracked
+    /// sources in directories [`Self::includes_path`] reserves.
+    pub fn includes_committed_path(&self, path: &Path) -> bool {
+        path.extension()
             .and_then(|value| value.to_str())
             .is_some_and(|extension| self.supported_extensions().contains(&extension))
             && !self.should_ignore(path)
@@ -534,7 +546,7 @@ impl IncrementalIndexer {
             .map_err(|error| GitCortexError::Git(error.to_string()))?;
         let text = std::str::from_utf8(&bytes)
             .ok()
-            .filter(|text| text.len() <= 512 * 1024 && !text.contains('\0'));
+            .filter(|text| text.len() <= MAX_PARSE_BYTES && !text.contains('\0'));
         let Some(source) = text else {
             // Oversized or binary source is excluded from AST extraction, but
             // it still existed: never certify it as a deleted file.
@@ -596,8 +608,11 @@ impl IncrementalIndexer {
 
     /// Absolute path of a repository-relative source, or `None` when any
     /// component is a symlink: links are never followed, so nothing outside
-    /// the repository is read.
-    pub(crate) fn source_path(&self, repo_relative_path: &Path) -> Result<Option<PathBuf>> {
+    /// the repository is read. Read-only (`lstat` per component). Errors on
+    /// non-normal components (`..`, absolute, prefix) and on missing paths.
+    /// Callers opening tracked files outside the indexer must resolve through
+    /// this first.
+    pub fn source_path(&self, repo_relative_path: &Path) -> Result<Option<PathBuf>> {
         let mut current = self.repo_root.clone();
         for component in repo_relative_path.components() {
             let Component::Normal(segment) = component else {
@@ -619,6 +634,9 @@ impl IncrementalIndexer {
         Ok(Some(current))
     }
 }
+
+/// Largest UTF-8 source parsed for symbols; larger sources yield no nodes.
+pub const MAX_PARSE_BYTES: usize = 512 * 1024;
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -849,6 +867,15 @@ fn resolve_calls(
         }
     }
     unresolved
+}
+
+fn in_reserved_dir(path: &Path) -> bool {
+    path.components().any(|component| {
+        matches!(
+            component.as_os_str().to_str(),
+            Some(".git" | ".gitcortex" | "target" | "node_modules")
+        )
+    })
 }
 
 /// File extension family for `path`. Mirrors the store-side helper — kept

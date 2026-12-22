@@ -153,7 +153,7 @@ fn hash_sorted_rows(rows: &mut [Vec<u8>], hasher: &mut blake3::Hasher) {
     }
 }
 
-fn list_all_table_names(conn: &Connection) -> Result<HashSet<String>> {
+pub(super) fn list_all_table_names(conn: &Connection) -> Result<HashSet<String>> {
     let mut rows = conn
         .query("CALL show_tables() RETURN name")
         .map_err(|e| GitCortexError::Store(format!("list tables: {e}")))?;

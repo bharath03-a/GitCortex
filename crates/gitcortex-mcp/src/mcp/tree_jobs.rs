@@ -84,6 +84,25 @@ pub fn apply_tree_index(
     finish_tree_apply(root, store, key, plan, diff)
 }
 
+/// Build the checked-out `key` from the tree of commit `sha`, in the scope a
+/// disk reconcile keeps rather than the wider one of [`apply_tree_index`].
+pub(crate) fn bootstrap_tree_index(
+    root: &Path,
+    store: &mut dyn GraphStore,
+    key: &str,
+    sha: &str,
+) -> anyhow::Result<()> {
+    super::readiness::remove_overlay_checkpoint(root, key)?;
+    // The diff is always full, so apply it as a full rebuild.
+    let plan = TreeApply {
+        baseline: None,
+        ..begin_tree_apply(store, key, sha.to_owned())?
+    };
+    let (diff, _) = IncrementalIndexer::new(root)?.run_tree_unreserved(&plan.sha)?;
+    finish_tree_apply(root, store, key, plan, diff)?;
+    Ok(())
+}
+
 struct TreeApply {
     sha: String,
     previous: Option<String>,
