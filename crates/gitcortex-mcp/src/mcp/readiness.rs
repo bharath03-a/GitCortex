@@ -218,7 +218,9 @@ pub fn changed_sources(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
     options
         .include_untracked(true)
         .recurse_untracked_dirs(true)
-        .include_ignored(false);
+        .include_ignored(false)
+        // Read-only readiness probe: don't let libgit2 refresh stat data into .git/index.
+        .update_index(false);
     let statuses = repo.statuses(Some(&mut options))?;
     let mut paths = std::collections::HashSet::new();
     for entry in statuses.iter() {
@@ -482,6 +484,23 @@ mod tests {
         assert_eq!(state.target_revision.as_deref(), Some(sha.as_str()));
         assert_eq!(state.indexed_revision.as_deref(), Some(sha.as_str()));
         assert!(!state.working_tree_verified);
+    }
+
+    #[test]
+    fn changed_sources_does_not_rewrite_index_for_touched_file() {
+        let repo = init_repo();
+        commit_file(repo.path(), "a.rs", "pub fn original() {}\n", "fixture");
+        let index_path = repo.path().join(".git/index");
+        let before = std::fs::read(&index_path).expect("read index");
+        let future = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(repo.path().join("a.rs"))
+            .expect("open a.rs")
+            .set_times(std::fs::FileTimes::new().set_modified(future))
+            .expect("set mtime");
+        assert!(changed_sources(repo.path()).expect("status").is_empty());
+        assert_eq!(std::fs::read(&index_path).expect("reread index"), before);
     }
 
     #[test]
