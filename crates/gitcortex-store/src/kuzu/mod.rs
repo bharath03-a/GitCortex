@@ -1445,24 +1445,50 @@ impl GraphStore for KuzuGraphStore {
             .into_iter()
             .collect();
         candidate_folders.sort_by_key(|dir| std::cmp::Reverse(dir.len()));
-        for dir in &candidate_folders {
-            let dir_str = esc(dir);
+        // Resolve candidate paths to folder IDs once; nothing in this loop
+        // creates folders, so the set can only shrink as pruning proceeds.
+        let mut folder_ids_by_path: HashMap<String, Vec<String>> = HashMap::new();
+        for chunk in candidate_folders.chunks(DEFERRED_CHUNK) {
+            let paths = chunk
+                .iter()
+                .map(|p| format!("'{}'", esc(p)))
+                .collect::<Vec<_>>()
+                .join(",");
             let mut rows = conn
                 .query(&format!(
-                    "MATCH (f:{nt}) WHERE f.file = '{dir_str}' AND f.kind = 'folder' \
-                     AND NOT EXISTS {{ \
-                         MATCH (f)-[:{et} {{kind: 'contains'}}]->(child:{nt}) \
-                         WHERE child.kind = 'file' OR child.kind = 'folder' \
-                     }} \
-                     RETURN f.id"
+                    "MATCH (f:{nt}) WHERE f.file IN [{paths}] AND f.kind = 'folder' \
+                     RETURN f.file, f.id"
                 ))
-                .map_err(|e| GitCortexError::Store(format!("find empty folder: {e}")))?;
-            let mut empty_ids = Vec::new();
+                .map_err(|e| GitCortexError::Store(format!("find candidate folders: {e}")))?;
             for row in rows.by_ref() {
-                empty_ids.push(str_val(&row[0])?);
+                folder_ids_by_path
+                    .entry(str_val(&row[0])?)
+                    .or_default()
+                    .push(str_val(&row[1])?);
             }
-            for id in empty_ids {
-                let id_str = esc(&id);
+        }
+        for dir in &candidate_folders {
+            let Some(ids) = folder_ids_by_path.get(dir) else {
+                continue;
+            };
+            // Snapshot emptiness for every ID at this path before deleting any,
+            // so same-path Contains edges can't cascade within one iteration.
+            let mut empty_ids = Vec::new();
+            for id in ids {
+                let id_str = esc(id);
+                let mut rows = conn
+                    .query(&format!(
+                        "MATCH (f:{nt} {{id: '{id_str}'}})-[e:{et}]->(child:{nt}) \
+                         WHERE e.kind = 'contains' \
+                         AND (child.kind = 'file' OR child.kind = 'folder') \
+                         RETURN 1 LIMIT 1"
+                    ))
+                    .map_err(|e| GitCortexError::Store(format!("find empty folder: {e}")))?;
+                if rows.next().is_none() {
+                    empty_ids.push(id_str);
+                }
+            }
+            for id_str in empty_ids {
                 conn.query(&format!(
                     "MATCH (f:{nt}) WHERE f.id = '{id_str}' DETACH DELETE f"
                 ))

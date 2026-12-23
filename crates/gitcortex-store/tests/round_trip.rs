@@ -306,6 +306,91 @@ fn removed_paths_never_delete_folders_and_ignore_extensions() {
 }
 
 #[test]
+fn removed_file_prunes_empty_ancestors_and_keeps_sibling_folder() {
+    let (mut store, _dir) = tmp_store();
+    let src = make_node("src", NodeKind::Folder, "src", 1);
+    let a = make_node("a", NodeKind::Folder, "src/a", 1);
+    let b = make_node("b", NodeKind::Folder, "src/a/b", 1);
+    let b_dup = make_node("b", NodeKind::Folder, "src/a/b", 1);
+    let c = make_node("c", NodeKind::Folder, "src/c", 1);
+    let x = make_node("x.rs", NodeKind::File, "src/a/b/x.rs", 1);
+    let y = make_node("y.rs", NodeKind::File, "src/c/y.rs", 1);
+    let contains = |p: &Node, ch: &Node| Edge::new(p.id.clone(), ch.id.clone(), EdgeKind::Contains);
+    let setup = GraphDiff {
+        added_edges: vec![
+            contains(&src, &a),
+            contains(&src, &c),
+            contains(&a, &b),
+            contains(&a, &b_dup),
+            contains(&b, &x),
+            contains(&b_dup, &x),
+            contains(&c, &y),
+        ],
+        added_nodes: vec![src.clone(), a, b, b_dup, c.clone(), x, y.clone()],
+        ..GraphDiff::default()
+    };
+    store.apply_diff("main", &setup).expect("seed");
+    let removal = GraphDiff {
+        removed_files: vec![PathBuf::from("src/a/b/x.rs")],
+        ..GraphDiff::default()
+    };
+    store.apply_diff("main", &removal).expect("remove");
+    let mut ids: Vec<_> = store
+        .list_all_nodes("main")
+        .expect("list")
+        .into_iter()
+        .map(|n| n.id)
+        .collect();
+    ids.sort_by_key(|id| id.as_str());
+    let mut expected = vec![src.id, c.id, y.id];
+    expected.sort_by_key(|id| id.as_str());
+    assert_eq!(ids, expected);
+}
+
+#[test]
+fn duplicate_folders_at_one_path_share_one_prune_snapshot() {
+    let (mut store, _dir) = tmp_store();
+    let src = make_node("src", NodeKind::Folder, "src", 1);
+    let first = make_node("first", NodeKind::Folder, "src/nested", 1);
+    let second = make_node("second", NodeKind::Folder, "src/nested", 1);
+    let file = make_node("file.rs", NodeKind::File, "src/nested/file.rs", 1);
+    let contains = |parent: &Node, child: &Node| {
+        Edge::new(parent.id.clone(), child.id.clone(), EdgeKind::Contains)
+    };
+    store
+        .apply_diff(
+            "main",
+            &GraphDiff {
+                added_edges: vec![
+                    contains(&src, &first),
+                    contains(&first, &second),
+                    contains(&second, &file),
+                ],
+                added_nodes: vec![src.clone(), first.clone(), second.clone(), file.clone()],
+                ..Default::default()
+            },
+        )
+        .expect("seed existing noncanonical containment");
+    assert_eq!(store.list_all_nodes("main").expect("seeded nodes").len(), 4);
+    store
+        .apply_diff(
+            "main",
+            &GraphDiff {
+                removed_files: vec![file.file],
+                ..Default::default()
+            },
+        )
+        .expect("remove file");
+    let ids = store
+        .list_all_nodes("main")
+        .expect("pruned nodes")
+        .into_iter()
+        .map(|node| node.id)
+        .collect::<std::collections::HashSet<_>>();
+    assert_eq!(ids, [src.id, first.id].into_iter().collect());
+}
+
+#[test]
 fn last_indexed_sha_round_trip() {
     let (mut store, _dir) = tmp_store();
 
