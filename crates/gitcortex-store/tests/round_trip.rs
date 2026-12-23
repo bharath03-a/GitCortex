@@ -1490,3 +1490,563 @@ fn failed_mid_transaction_apply_leaves_store_writable() {
     drop(store);
     branch::wipe_repo_data(&repo_id).expect("clean test data");
 }
+
+#[test]
+fn bare_rust_call_facts_preserve_direct_edges_on_bulk_and_incremental_paths() {
+    let (mut store, dir) = tmp_store();
+    let caller = make_node("mixed_audit", NodeKind::Function, "src/lib.rs", 7);
+    let local = make_node("validate", NodeKind::Function, "src/lib.rs", 6);
+    let external = make_node("validate", NodeKind::Function, "src/other.rs", 1);
+    let wrong_language = make_node("validate", NodeKind::Function, "wrong.py", 1);
+
+    for (name, qualified) in [("bare", false), ("mixed", true)] {
+        let mut stale = vec![Edge {
+            confidence: EdgeConfidence::Inferred,
+            ..Edge::call(caller.id.clone(), wrong_language.id.clone(), 9)
+        }];
+        let mut deferred_calls = vec![(caller.id.clone(), "validate".into(), 9)];
+        if qualified {
+            // A qualified fact must still replace a stale extracted edge in
+            // its own scope, even when a bare fact shares the leaf name.
+            stale.push(Edge::call(caller.id.clone(), external.id.clone(), 11));
+            deferred_calls.push((caller.id.clone(), "crate::other::validate".into(), 10));
+        }
+        let mut added_edges = vec![Edge::call(caller.id.clone(), local.id.clone(), 8)];
+        added_edges.extend(stale.iter().cloned());
+        store
+            .apply_diff(
+                name,
+                &GraphDiff {
+                    added_nodes: vec![
+                        caller.clone(),
+                        local.clone(),
+                        external.clone(),
+                        wrong_language.clone(),
+                    ],
+                    added_edges,
+                    deferred_calls,
+                    ..Default::default()
+                },
+            )
+            .expect("bulk apply");
+
+        let calls = |store: &KuzuGraphStore| {
+            let mut calls: Vec<_> = store
+                .list_edges_page(name, 0, 50)
+                .expect("edges")
+                .into_iter()
+                .filter(|e| e.src == caller.id && e.kind == EdgeKind::Calls)
+                .map(|e| (e.line, e.dst.as_str(), e.confidence.to_string()))
+                .collect();
+            calls.sort();
+            calls
+        };
+        let mut want = vec![
+            (Some(8), local.id.as_str(), "extracted".to_owned()),
+            (Some(9), local.id.as_str(), "inferred".to_owned()),
+            (Some(9), external.id.as_str(), "inferred".to_owned()),
+        ];
+        if qualified {
+            want.push((Some(10), external.id.as_str(), "resolved".to_owned()));
+        }
+        want.sort();
+        assert_eq!(calls(&store), want, "{name} bulk");
+
+        // Seed stale edges independently of the reference pass, then trigger
+        // reconciliation by adding a same-named declaration in another file.
+        // The original caller and both Rust endpoints remain in the store.
+        let expected_stale_count = stale.len();
+        store
+            .apply_diff(
+                name,
+                &GraphDiff {
+                    added_edges: stale,
+                    ..Default::default()
+                },
+            )
+            .expect("seed stale edges");
+        assert_eq!(calls(&store).len(), want.len() + expected_stale_count);
+        store
+            .apply_diff(
+                name,
+                &GraphDiff {
+                    added_nodes: vec![make_node("validate", NodeKind::Function, "new.py", 1)],
+                    ..Default::default()
+                },
+            )
+            .expect("incremental reconciliation");
+        assert_eq!(calls(&store), want, "{name} incremental");
+    }
+
+    drop(store);
+    branch::wipe_repo_data(&branch::repo_id(dir.path())).expect("clean test data");
+}
+
+#[test]
+fn python_module_qualified_calls_stay_in_their_module_on_every_store_path() {
+    let dir_bulk = tempfile::tempdir().expect("bulk tempdir");
+    let dir_incr = tempfile::tempdir().expect("incr tempdir");
+    let repo_ids = [
+        branch::repo_id(dir_bulk.path()),
+        branch::repo_id(dir_incr.path()),
+    ];
+    let mut store_bulk = KuzuGraphStore::open_for_init(dir_bulk.path()).expect("open bulk");
+    let mut store_incr = KuzuGraphStore::open_for_init(dir_incr.path()).expect("open incr");
+
+    let mut auth = make_node("validate", NodeKind::Function, "app/auth.py", 2);
+    auth.qualified_name = "validate".into();
+    let mut billing = make_node("validate", NodeKind::Function, "app/billing.py", 2);
+    billing.qualified_name = "validate".into();
+    let mut login = make_node("login", NodeKind::Function, "app/login.py", 3);
+    login.qualified_name = "login".into();
+    let mut bill = make_node("bill", NodeKind::Function, "app/bill.py", 3);
+    bill.qualified_name = "bill".into();
+    let full_diff = GraphDiff {
+        added_nodes: vec![auth.clone(), login.clone(), bill.clone()],
+        deferred_calls: vec![
+            (login.id.clone(), "app.auth.validate".into(), 3),
+            (bill.id.clone(), "app.billing.validate".into(), 3),
+            (bill.id.clone(), "app.missing.validate".into(), 4),
+        ],
+        ..Default::default()
+    };
+    store_bulk.apply_diff("main", &full_diff).expect("bulk");
+    let sentinel = make_node("sentinel", NodeKind::Function, "sentinel.py", 1);
+    store_incr
+        .apply_diff(
+            "main",
+            &GraphDiff {
+                added_nodes: vec![sentinel.clone()],
+                ..Default::default()
+            },
+        )
+        .expect("seed sentinel");
+    let mut incr_diff = full_diff.clone();
+    incr_diff.removed_node_ids.push(sentinel.id.clone());
+    store_incr.apply_diff("main", &incr_diff).expect("incr");
+
+    // `app/billing.py` appears later: stored `app.billing.validate` must
+    // resolve precisely to it and never to `app/auth.py`.
+    for store in [&mut store_bulk, &mut store_incr] {
+        store
+            .apply_diff(
+                "main",
+                &GraphDiff {
+                    added_nodes: vec![billing.clone()],
+                    ..Default::default()
+                },
+            )
+            .expect("add billing");
+        let mut calls: Vec<(String, String, String)> = store
+            .list_edges_page("main", 0, 500)
+            .expect("edges")
+            .into_iter()
+            .filter(|e| e.kind == EdgeKind::Calls)
+            .map(|e| (e.src.as_str(), e.dst.as_str(), e.confidence.to_string()))
+            .collect();
+        calls.sort();
+        let mut want = vec![
+            (login.id.as_str(), auth.id.as_str(), "resolved".to_owned()),
+            (bill.id.as_str(), billing.id.as_str(), "resolved".to_owned()),
+            // `app.missing.validate` names no module: name-only fallback.
+            (bill.id.as_str(), auth.id.as_str(), "inferred".to_owned()),
+            (bill.id.as_str(), billing.id.as_str(), "inferred".to_owned()),
+        ];
+        want.sort();
+        assert_eq!(calls, want);
+    }
+
+    drop(store_bulk);
+    drop(store_incr);
+    for repo_id in repo_ids {
+        branch::wipe_repo_data(&repo_id).expect("clean test data");
+    }
+}
+
+#[test]
+fn rust_module_qualified_calls_and_local_siblings_agree_on_bulk_and_incremental() {
+    let dir_bulk = tempfile::tempdir().expect("bulk tempdir");
+    let dir_incr = tempfile::tempdir().expect("incr tempdir");
+    let repo_ids = [
+        branch::repo_id(dir_bulk.path()),
+        branch::repo_id(dir_incr.path()),
+    ];
+    let mut store_bulk = KuzuGraphStore::open_for_init(dir_bulk.path()).expect("open bulk");
+    let mut store_incr = KuzuGraphStore::open_for_init(dir_incr.path()).expect("open incr");
+
+    let mut auth = make_node("validate", NodeKind::Function, "src/auth.rs", 2);
+    auth.qualified_name = "crate::validate".into();
+    let mut billing = make_node("validate", NodeKind::Function, "src/billing/mod.rs", 2);
+    billing.qualified_name = "crate::validate".into();
+    let mut check = make_node("check", NodeKind::Function, "src/billing/mod.rs", 5);
+    check.qualified_name = "crate::check".into();
+    let mut login = make_node("login", NodeKind::Function, "src/login.rs", 3);
+    login.qualified_name = "crate::login".into();
+    let mut bill = make_node("bill", NodeKind::Function, "src/bill.rs", 3);
+    bill.qualified_name = "crate::bill".into();
+
+    let initial_diff = GraphDiff {
+        added_nodes: vec![auth.clone(), login.clone(), bill.clone()],
+        deferred_calls: vec![
+            (login.id.clone(), "crate::auth::validate".into(), 3),
+            (bill.id.clone(), "crate::billing::validate".into(), 3),
+            (bill.id.clone(), "crate::missing::validate".into(), 4),
+        ],
+        ..Default::default()
+    };
+    store_incr
+        .apply_diff("main", &initial_diff)
+        .expect("initial incr");
+    // Now add `src/billing/mod.rs` with both `validate` and `check` (which
+    // calls local `validate` directly + `crate::auth::validate`).
+    store_incr
+        .apply_diff(
+            "main",
+            &GraphDiff {
+                added_nodes: vec![billing.clone(), check.clone()],
+                added_edges: vec![Edge::call(check.id.clone(), billing.id.clone(), 6)],
+                deferred_calls: vec![(check.id.clone(), "crate::auth::validate".into(), 7)],
+                ..Default::default()
+            },
+        )
+        .expect("add billing module");
+
+    // Bulk load the exact final state in one shot.
+    store_bulk
+        .apply_diff(
+            "main",
+            &GraphDiff {
+                added_nodes: vec![
+                    auth.clone(),
+                    billing.clone(),
+                    check.clone(),
+                    login.clone(),
+                    bill.clone(),
+                ],
+                added_edges: vec![Edge::call(check.id.clone(), billing.id.clone(), 6)],
+                deferred_calls: vec![
+                    (login.id.clone(), "crate::auth::validate".into(), 3),
+                    (bill.id.clone(), "crate::billing::validate".into(), 3),
+                    (bill.id.clone(), "crate::missing::validate".into(), 4),
+                    (check.id.clone(), "crate::auth::validate".into(), 7),
+                ],
+                ..Default::default()
+            },
+        )
+        .expect("bulk final");
+
+    let calls_of = |store: &KuzuGraphStore| {
+        let mut calls: Vec<_> = store
+            .list_edges_page("main", 0, 500)
+            .expect("edges")
+            .into_iter()
+            .filter(|e| e.kind == EdgeKind::Calls)
+            .map(|e| {
+                (
+                    e.src.as_str(),
+                    e.dst.as_str(),
+                    e.line,
+                    e.confidence.to_string(),
+                )
+            })
+            .collect();
+        calls.sort();
+        calls
+    };
+    let mut want = vec![
+        (
+            login.id.as_str(),
+            auth.id.as_str(),
+            Some(3),
+            "resolved".to_owned(),
+        ),
+        (
+            bill.id.as_str(),
+            billing.id.as_str(),
+            Some(3),
+            "resolved".to_owned(),
+        ),
+        (
+            check.id.as_str(),
+            billing.id.as_str(),
+            Some(6),
+            "extracted".to_owned(),
+        ),
+        (
+            check.id.as_str(),
+            auth.id.as_str(),
+            Some(7),
+            "resolved".to_owned(),
+        ),
+        // `crate::missing::validate` names no module: it falls back to every
+        // same-named definition, as `Inferred`.
+        (
+            bill.id.as_str(),
+            auth.id.as_str(),
+            Some(4),
+            "inferred".to_owned(),
+        ),
+        (
+            bill.id.as_str(),
+            billing.id.as_str(),
+            Some(4),
+            "inferred".to_owned(),
+        ),
+    ];
+    want.sort();
+    assert_eq!(calls_of(&store_bulk), want);
+    assert_eq!(calls_of(&store_incr), want);
+
+    drop(store_bulk);
+    drop(store_incr);
+    for repo_id in repo_ids {
+        branch::wipe_repo_data(&repo_id).expect("clean test data");
+    }
+}
+
+#[test]
+fn bare_fact_reconcile_keeps_qualified_python_and_rust_sibling_edges() {
+    let dir_bulk = tempfile::tempdir().expect("bulk tempdir");
+    let dir_incr = tempfile::tempdir().expect("incr tempdir");
+    let repo_ids = [
+        branch::repo_id(dir_bulk.path()),
+        branch::repo_id(dir_incr.path()),
+    ];
+    let mut store_bulk = KuzuGraphStore::open_for_init(dir_bulk.path()).expect("open bulk");
+    let mut store_incr = KuzuGraphStore::open_for_init(dir_incr.path()).expect("open incr");
+
+    let mut py_caller = make_node("charge", NodeKind::Function, "app/billing.py", 2);
+    py_caller.qualified_name = "charge".into();
+    let mut py_old = make_node("validate", NodeKind::Function, "app/other.py", 2);
+    py_old.qualified_name = "validate".into();
+    let mut py_new = make_node("validate", NodeKind::Function, "app/other.py", 4);
+    py_new.qualified_name = "validate".into();
+    let mut py_auth = make_node("validate", NodeKind::Function, "app/auth.py", 2);
+    py_auth.qualified_name = "validate".into();
+
+    let mut rs_caller = make_node("charge", NodeKind::Function, "src/billing.rs", 2);
+    rs_caller.qualified_name = "crate::charge".into();
+    let mut rs_old = make_node("validate", NodeKind::Function, "src/other.rs", 2);
+    rs_old.qualified_name = "crate::validate".into();
+    let mut rs_new = make_node("validate", NodeKind::Function, "src/other.rs", 4);
+    rs_new.qualified_name = "crate::validate".into();
+    let mut rs_auth = make_node("validate", NodeKind::Function, "src/auth.rs", 2);
+    rs_auth.qualified_name = "crate::validate".into();
+
+    let calls = vec![
+        (py_caller.id.clone(), "validate".to_owned(), 3),
+        (py_caller.id.clone(), "app.auth.validate".to_owned(), 4),
+        (rs_caller.id.clone(), "validate".to_owned(), 3),
+        (rs_caller.id.clone(), "crate::auth::validate".to_owned(), 4),
+    ];
+
+    store_incr
+        .apply_diff(
+            "main",
+            &GraphDiff {
+                added_nodes: vec![
+                    py_caller.clone(),
+                    py_old.clone(),
+                    py_auth.clone(),
+                    rs_caller.clone(),
+                    rs_old.clone(),
+                    rs_auth.clone(),
+                ],
+                deferred_calls: calls.clone(),
+                ..Default::default()
+            },
+        )
+        .expect("initial");
+    store_incr
+        .apply_diff(
+            "main",
+            &GraphDiff {
+                removed_files: vec![PathBuf::from("app/other.py"), PathBuf::from("src/other.rs")],
+                added_nodes: vec![py_new.clone(), rs_new.clone()],
+                ..Default::default()
+            },
+        )
+        .expect("edit other");
+
+    store_bulk
+        .apply_diff(
+            "main",
+            &GraphDiff {
+                added_nodes: vec![
+                    py_caller.clone(),
+                    py_new.clone(),
+                    py_auth.clone(),
+                    rs_caller.clone(),
+                    rs_new.clone(),
+                    rs_auth.clone(),
+                ],
+                deferred_calls: calls,
+                ..Default::default()
+            },
+        )
+        .expect("bulk");
+
+    let calls_of = |store: &KuzuGraphStore| {
+        let mut out: Vec<_> = store
+            .list_edges_page("main", 0, 500)
+            .expect("edges")
+            .into_iter()
+            .filter(|e| e.kind == EdgeKind::Calls)
+            .map(|e| {
+                (
+                    e.src.as_str(),
+                    e.dst.as_str(),
+                    e.line,
+                    e.confidence.to_string(),
+                )
+            })
+            .collect();
+        out.sort();
+        out
+    };
+    let incremental = calls_of(&store_incr);
+    assert!(incremental.contains(&(
+        py_caller.id.as_str(),
+        py_auth.id.as_str(),
+        Some(4),
+        "resolved".to_owned()
+    )));
+    assert!(incremental.contains(&(
+        rs_caller.id.as_str(),
+        rs_auth.id.as_str(),
+        Some(4),
+        "resolved".to_owned()
+    )));
+    assert_eq!(incremental, calls_of(&store_bulk));
+
+    drop(store_bulk);
+    drop(store_incr);
+    for repo_id in repo_ids {
+        branch::wipe_repo_data(&repo_id).expect("clean test data");
+    }
+}
+
+/// Edges added to a definition already in the store are cleared by the same
+/// rules as edges to definitions arriving in the same diff.
+#[test]
+fn added_edges_to_stored_definitions_do_not_survive_reconciliation() {
+    let (mut store, dir) = tmp_store();
+    let target = make_node("validate", NodeKind::Function, "src/auth.ts", 1);
+    store
+        .apply_diff(
+            "main",
+            &GraphDiff {
+                added_nodes: vec![target.clone()],
+                ..Default::default()
+            },
+        )
+        .expect("target");
+
+    let callers: Vec<Node> = (0..6)
+        .map(|i| {
+            make_node(
+                &format!("caller{i}"),
+                NodeKind::Function,
+                &format!("src/caller{i}.ts"),
+                1,
+            )
+        })
+        .collect();
+    store
+        .apply_diff(
+            "main",
+            &GraphDiff {
+                added_nodes: callers.clone(),
+                added_edges: callers
+                    .iter()
+                    .map(|c| Edge::call(c.id.clone(), target.id.clone(), 2))
+                    .collect(),
+                deferred_calls: callers
+                    .iter()
+                    .map(|c| (c.id.clone(), "validate".to_owned(), 2))
+                    .collect(),
+                ..Default::default()
+            },
+        )
+        .expect("callers");
+
+    let mut got: Vec<(String, String)> = store
+        .list_edges_page("main", 0, 500)
+        .expect("edges")
+        .into_iter()
+        .filter(|e| e.kind == EdgeKind::Calls)
+        .map(|e| (e.src.as_str(), e.confidence.to_string()))
+        .collect();
+    got.sort();
+    let mut want: Vec<(String, String)> = callers
+        .iter()
+        .map(|c| (c.id.as_str(), "inferred".to_owned()))
+        .collect();
+    want.sort();
+    assert_eq!(
+        got, want,
+        "one reconciled edge per caller, no stale direct edge"
+    );
+
+    drop(store);
+    branch::wipe_repo_data(&branch::repo_id(dir.path())).expect("clean test data");
+}
+
+/// Same, when the callers also hold committed edges: the shape in which KuzuDB
+/// misses same-transaction edges during `UNWIND … DELETE`.
+#[test]
+fn added_edges_beside_committed_ones_do_not_survive_reconciliation() {
+    let (mut store, dir) = tmp_store();
+    let auth = make_node("validate", NodeKind::Function, "src/auth.ts", 1);
+    let other = make_node("validate", NodeKind::Function, "src/other.ts", 1);
+    let callers: Vec<Node> = (0..6)
+        .map(|i| {
+            make_node(
+                &format!("caller{i}"),
+                NodeKind::Function,
+                &format!("src/caller{i}.ts"),
+                1,
+            )
+        })
+        .collect();
+    let mut nodes = callers.clone();
+    nodes.push(auth.clone());
+    store
+        .apply_diff(
+            "main",
+            &GraphDiff {
+                added_nodes: nodes,
+                deferred_calls: callers
+                    .iter()
+                    .map(|c| (c.id.clone(), "validate".to_owned(), 2))
+                    .collect(),
+                ..Default::default()
+            },
+        )
+        .expect("base");
+    store
+        .apply_diff(
+            "main",
+            &GraphDiff {
+                added_nodes: vec![other.clone()],
+                added_edges: callers
+                    .iter()
+                    .map(|c| Edge::call(c.id.clone(), auth.id.clone(), 9))
+                    .collect(),
+                removed_files: vec![PathBuf::from("src/other.ts")],
+                ..Default::default()
+            },
+        )
+        .expect("change");
+
+    let stale = store
+        .list_edges_page("main", 0, 500)
+        .expect("edges")
+        .into_iter()
+        .filter(|e| e.kind == EdgeKind::Calls && e.line == Some(9))
+        .count();
+    assert_eq!(stale, 0, "edges reconciliation owns must not survive it");
+
+    drop(store);
+    branch::wipe_repo_data(&branch::repo_id(dir.path())).expect("clean test data");
+}

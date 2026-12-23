@@ -8,8 +8,8 @@ use gitcortex_core::{
     error::{GitCortexError, Result},
     graph::{Edge, GraphDiff, Node, NodeId, NodeMetadata, Span},
     resolution::{
-        candidate_count_is_resolvable, go_package_target, is_package_call_target,
-        split_call_target, target_kind_is_valid,
+        candidate_count_is_resolvable, go_package_target, qualified_call_target_matches,
+        qualifier_match_is_proven, split_call_target, target_kind_is_valid,
     },
     schema::{EdgeConfidence, EdgeKind, NodeKind, Visibility},
 };
@@ -206,6 +206,11 @@ impl IncrementalIndexer {
             .iter()
             .map(|n| (&n.id, &n.kind))
             .collect();
+        let id_to_qname: HashMap<&NodeId, &str> = merged
+            .added_nodes
+            .iter()
+            .map(|n| (&n.id, n.qualified_name.as_str()))
+            .collect();
 
         // File-level imported-names index: file_path → set of leaf names that
         // are explicitly imported in that file. Used by `resolve_calls` and
@@ -234,8 +239,11 @@ impl IncrementalIndexer {
         if from_sha.is_none() {
             merged.deferred_calls = resolve_calls(
                 &name_to_ids,
-                &id_to_file,
-                &id_to_kind,
+                &CallNodeIndex {
+                    file: &id_to_file,
+                    kind: &id_to_kind,
+                    qname: &id_to_qname,
+                },
                 &imported_by_file,
                 &all_calls,
                 &mut merged.added_edges,
@@ -799,17 +807,16 @@ fn resolve_deferred(
             continue;
         }
 
-        // Promote to Resolved when the target was explicitly imported in this file.
-        let confidence = src_file
-            .and_then(|f| imported_by_file.get(f))
-            .map(|imports| {
-                if imports.contains(target_name.as_str()) {
-                    EdgeConfidence::Resolved
-                } else {
-                    EdgeConfidence::Inferred
-                }
-            })
-            .unwrap_or(EdgeConfidence::Inferred);
+        // Promote to Resolved only when unambiguous and explicitly imported in this file.
+        let confidence = if candidates.len() == 1
+            && src_file
+                .and_then(|f| imported_by_file.get(f))
+                .is_some_and(|imports| imports.contains(target_name.as_str()))
+        {
+            EdgeConfidence::Resolved
+        } else {
+            EdgeConfidence::Inferred
+        };
 
         let mut matched_any = false;
         for dst_id in candidates {
@@ -829,27 +836,32 @@ fn resolve_deferred(
     unresolved
 }
 
+struct CallNodeIndex<'a> {
+    file: &'a HashMap<&'a NodeId, &'a Path>,
+    kind: &'a HashMap<&'a NodeId, &'a NodeKind>,
+    qname: &'a HashMap<&'a NodeId, &'a str>,
+}
+
 /// Like [`resolve_deferred`] but for `Calls` edges, carrying each call's source
 /// line onto the resulting edge. Unresolved calls are returned as
 /// `(caller_id, callee_name, line)` so the store can resolve them later and
 /// still record the line.
 fn resolve_calls(
     name_to_ids: &HashMap<&str, Vec<&NodeId>>,
-    id_to_file: &HashMap<&NodeId, &Path>,
-    id_to_kind: &HashMap<&NodeId, &NodeKind>,
+    node_index: &CallNodeIndex<'_>,
     imported_by_file: &HashMap<&Path, HashSet<&str>>,
     deferred: &[(NodeId, String, u32)],
     edges: &mut Vec<Edge>,
     seen: &mut HashSet<(String, String, String)>,
 ) -> Vec<(NodeId, String, u32)> {
+    let (id_to_file, id_to_kind, id_to_qname) =
+        (node_index.file, node_index.kind, node_index.qname);
     let mut unresolved = Vec::new();
     for (src_id, target_name, line) in deferred {
         let src_file = id_to_file.get(src_id).copied();
+        let src_file_str = src_file.map(Path::to_string_lossy).unwrap_or_default();
         let src_exts = src_file.and_then(language_extensions_for_path);
-        let (package, callee) = split_call_target(
-            &src_file.map(Path::to_string_lossy).unwrap_or_default(),
-            target_name,
-        );
+        let (qualifier, callee) = split_call_target(&src_file_str, target_name);
 
         let Some(dst_ids) = name_to_ids.get(callee) else {
             unresolved.push((src_id.clone(), target_name.clone(), *line));
@@ -871,25 +883,56 @@ fn resolve_calls(
                     .get(*dst_id)
                     .map(|target| target_kind_is_valid(&EdgeKind::Calls, target))
                     .unwrap_or(true);
-                let package_matches = package.map_or(true, |package| {
-                    dst_path.zip(id_to_kind.get(*dst_id)).is_some_and(|(p, k)| {
-                        is_package_call_target(&p.to_string_lossy(), k, package)
-                    })
+                let qualifier_matches = qualifier.map_or(true, |q| {
+                    dst_path
+                        .zip(id_to_kind.get(*dst_id))
+                        .is_some_and(|(p, kind)| {
+                            let dst_qname = id_to_qname.get(*dst_id).copied().unwrap_or_default();
+                            qualified_call_target_matches(
+                                &src_file_str,
+                                &p.to_string_lossy(),
+                                dst_qname,
+                                callee,
+                                kind,
+                                q,
+                            )
+                        })
                 });
-                language_matches && kind_matches && package_matches
+                language_matches && kind_matches && qualifier_matches
             })
             .collect();
+
+        // Left for the store, which keeps the fact and re-resolves it when a
+        // definition the qualifier really names appears.
+        let unproven = qualifier.is_some_and(|q| {
+            candidates.iter().any(|dst_id| {
+                let dst_file = id_to_file.get(dst_id).map(|p| p.to_string_lossy());
+                !qualifier_match_is_proven(
+                    &src_file_str,
+                    &dst_file.unwrap_or_default(),
+                    id_to_qname.get(dst_id).copied().unwrap_or_default(),
+                    callee,
+                    q,
+                )
+            })
+        });
+        if unproven {
+            unresolved.push((src_id.clone(), target_name.clone(), *line));
+            continue;
+        }
 
         if !candidate_count_is_resolvable(candidates.len()) {
             continue;
         }
 
-        // Resolved when the import pins one package definition, or the callee
-        // was explicitly imported in this file.
+        // Go retains import-verified confidence for explicitly imported names.
+        // Other languages require an unambiguous qualifier or import match.
         let imported = src_file
             .and_then(|f| imported_by_file.get(f))
             .is_some_and(|imports| imports.contains(callee));
-        let confidence = if imported || (package.is_some() && candidates.len() == 1) {
+        let confidence = if (candidates.len() == 1 && (qualifier.is_some() || imported))
+            || (src_file_str.ends_with(".go") && imported)
+        {
             EdgeConfidence::Resolved
         } else {
             EdgeConfidence::Inferred
@@ -1249,5 +1292,248 @@ mod tests {
         ];
         want.sort_by_key(|(id, _)| id.as_str());
         assert_eq!(audit, want);
+    }
+
+    fn init_fixture_repo(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let repo = tempfile::tempdir().expect("repo");
+        for (rel, contents) in files {
+            let path = repo.path().join(rel);
+            fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            fs::write(path, contents).expect("source");
+        }
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["add", "-A"],
+            &[
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "fixture",
+            ],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo.path())
+                .status()
+                .expect("git");
+            assert!(status.success(), "git {args:?}");
+        }
+        repo
+    }
+
+    #[test]
+    fn python_import_qualified_calls_resolve_only_into_the_imported_module() {
+        let repo = init_fixture_repo(&[
+            ("app/__init__.py", ""),
+            (
+                "app/auth.py",
+                "def validate(user):\n    return bool(user)\n",
+            ),
+            (
+                "app/billing.py",
+                "from app import auth\n\ndef validate(amount):\n    return amount > 0\n\ndef audit(user):\n    return validate(1) and auth.validate(user)\n",
+            ),
+            (
+                "app/from_fn.py",
+                "from app.auth import validate\n\ndef login_direct(user):\n    return validate(user)\n",
+            ),
+            (
+                "app/alias_mod.py",
+                "import app.auth as a\n\ndef login_alias(user):\n    return a.validate(user)\n",
+            ),
+            (
+                "app/from_mod.py",
+                "from app import auth\n\ndef login_mod(user):\n    return auth.validate(user)\n",
+            ),
+            (
+                "app/bill_caller.py",
+                "from app.billing import validate\n\ndef charge(amount):\n    return validate(amount)\n",
+            ),
+            (
+                "app/ambiguous.py",
+                "from app.auth import validate\n\ndef unknown_receiver(svc):\n    return svc.validate()\n",
+            ),
+            (
+                "app/unresolvable.py",
+                "from app.missing import validate\n\ndef missing_call(x):\n    return validate(x)\n",
+            ),
+            (
+                "other/auth.py",
+                "def validate(user):\n    return False\n",
+            ),
+            (
+                "app/ambiguous_mod.py",
+                "import auth\n\ndef call_short_auth(user):\n    return auth.validate(user)\n",
+            ),
+        ]);
+        let (diff, _) = IncrementalIndexer::new(repo.path())
+            .expect("indexer")
+            .run(None)
+            .expect("index");
+        let node = |name: &str, file: &str| {
+            diff.added_nodes
+                .iter()
+                .find(|n| n.name == name && n.file == Path::new(file))
+                .unwrap_or_else(|| panic!("{file}:{name}"))
+                .id
+                .clone()
+        };
+        let callees = |caller: &NodeId| -> Vec<(NodeId, EdgeConfidence)> {
+            let mut out: Vec<_> = diff
+                .added_edges
+                .iter()
+                .filter(|e| e.kind == EdgeKind::Calls && &e.src == caller)
+                .map(|e| (e.dst.clone(), e.confidence))
+                .collect();
+            out.sort_by_key(|(id, _)| id.as_str());
+            out
+        };
+        let auth = node("validate", "app/auth.py");
+        let billing = node("validate", "app/billing.py");
+
+        assert_eq!(
+            callees(&node("login_direct", "app/from_fn.py")),
+            [(auth.clone(), EdgeConfidence::Resolved)]
+        );
+        assert_eq!(
+            callees(&node("login_alias", "app/alias_mod.py")),
+            [(auth.clone(), EdgeConfidence::Resolved)]
+        );
+        assert_eq!(
+            callees(&node("login_mod", "app/from_mod.py")),
+            [(auth.clone(), EdgeConfidence::Resolved)]
+        );
+        assert_eq!(
+            callees(&node("charge", "app/bill_caller.py")),
+            [(billing.clone(), EdgeConfidence::Resolved)]
+        );
+        assert!(
+            callees(&node("missing_call", "app/unresolvable.py")).is_empty(),
+            "unresolvable import must not link to unrelated validate"
+        );
+        let amb = callees(&node("unknown_receiver", "app/ambiguous.py"));
+        assert!(!amb.is_empty());
+        assert!(
+            amb.iter().all(|(_, c)| *c == EdgeConfidence::Inferred),
+            "ambiguous receiver call must stay Inferred, got {amb:?}"
+        );
+        let short = node("call_short_auth", "app/ambiguous_mod.py");
+        assert!(
+            callees(&short).is_empty()
+                && diff
+                    .deferred_calls
+                    .iter()
+                    .any(|(src, target, _)| src == &short && target == "auth.validate"),
+            "an import not provably in this repository is left for the store to infer"
+        );
+        let mut want_audit = vec![
+            (billing, EdgeConfidence::Extracted),
+            (auth, EdgeConfidence::Resolved),
+        ];
+        want_audit.sort_by_key(|(id, _)| id.as_str());
+        assert_eq!(callees(&node("audit", "app/billing.py")), want_audit);
+    }
+
+    #[test]
+    fn rust_import_qualified_calls_resolve_only_into_the_imported_module() {
+        let repo = init_fixture_repo(&[
+            (
+                "src/lib.rs",
+                "pub mod auth;\npub mod billing;\npub mod from_fn;\npub mod from_mod;\npub mod ambiguous;\npub mod unresolvable;\n\npub fn lib_call(user: &str) -> bool { auth::validate(user) }\n",
+            ),
+            (
+                "src/auth.rs",
+                "pub fn validate(user: &str) -> bool { !user.is_empty() }\n",
+            ),
+            (
+                "src/billing/mod.rs",
+                "use crate::auth;\n\npub fn validate(amount: i32) -> bool { amount > 0 }\n\npub fn audit(user: &str) -> bool { validate(1) && auth::validate(user) }\n",
+            ),
+            (
+                "src/from_fn.rs",
+                "use crate::auth::validate;\n\npub fn login_direct(user: &str) -> bool { validate(user) }\n",
+            ),
+            (
+                "src/from_mod.rs",
+                "use crate::auth;\n\npub fn login_mod(user: &str) -> bool { auth::validate(user) }\n",
+            ),
+            (
+                "src/ambiguous.rs",
+                "use crate::auth::validate;\n\npub fn unknown_receiver(svc: &Svc) -> bool { svc.validate() }\n",
+            ),
+            (
+                "src/unresolvable.rs",
+                "use crate::missing::validate;\n\npub fn missing_call() -> bool { validate() }\n",
+            ),
+        ]);
+        let (diff, _) = IncrementalIndexer::new(repo.path())
+            .expect("indexer")
+            .run(None)
+            .expect("index");
+        let node = |name: &str, file: &str| {
+            diff.added_nodes
+                .iter()
+                .find(|n| n.name == name && n.file == Path::new(file))
+                .unwrap_or_else(|| panic!("{file}:{name}"))
+                .clone()
+        };
+        let callees = |caller: &NodeId| -> Vec<(NodeId, EdgeConfidence)> {
+            let mut out: Vec<_> = diff
+                .added_edges
+                .iter()
+                .filter(|e| e.kind == EdgeKind::Calls && &e.src == caller)
+                .map(|e| (e.dst.clone(), e.confidence))
+                .collect();
+            out.sort_by_key(|(id, _)| id.as_str());
+            out
+        };
+        let auth = node("validate", "src/auth.rs");
+        let billing = node("validate", "src/billing/mod.rs");
+        let lib_call = node("lib_call", "src/lib.rs");
+
+        assert_eq!(auth.qualified_name, "crate::validate");
+        assert_eq!(billing.qualified_name, "crate::validate");
+        assert_eq!(lib_call.qualified_name, "crate::lib_call");
+
+        assert_eq!(
+            callees(&lib_call.id),
+            [(auth.id.clone(), EdgeConfidence::Resolved)]
+        );
+        assert_eq!(
+            callees(&node("login_direct", "src/from_fn.rs").id),
+            [(auth.id.clone(), EdgeConfidence::Resolved)]
+        );
+        assert_eq!(
+            callees(&node("login_mod", "src/from_mod.rs").id),
+            [(auth.id.clone(), EdgeConfidence::Resolved)]
+        );
+        let missing = node("missing_call", "src/unresolvable.rs");
+        assert!(
+            callees(&missing.id).is_empty(),
+            "unresolvable import must not resolve precisely to an unrelated validate"
+        );
+        assert!(
+            diff.deferred_calls
+                .iter()
+                .any(|(src, target, _)| src == &missing.id && target == "crate::missing::validate"),
+            "a qualifier matching nothing is left for the store's Inferred fallback"
+        );
+        let amb = callees(&node("unknown_receiver", "src/ambiguous.rs").id);
+        assert!(!amb.is_empty());
+        assert!(
+            amb.iter().all(|(_, c)| *c == EdgeConfidence::Inferred),
+            "ambiguous method call must stay Inferred, got {amb:?}"
+        );
+        let mut want_audit = vec![
+            (billing.id, EdgeConfidence::Extracted),
+            (auth.id, EdgeConfidence::Resolved),
+        ];
+        want_audit.sort_by_key(|(id, _)| id.as_str());
+        assert_eq!(callees(&node("audit", "src/billing/mod.rs").id), want_audit);
     }
 }

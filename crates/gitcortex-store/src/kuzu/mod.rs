@@ -7,8 +7,9 @@ use gitcortex_core::{
     error::{GitCortexError, Result},
     graph::{Edge, GraphDiff, Node, NodeId},
     resolution::{
-        database_candidate_count_is_resolvable, file_in_package_dir, is_package_call_target,
-        package_call_target, split_call_target, target_kind_labels,
+        database_candidate_count_is_resolvable, qualified_call_falls_back_to_name,
+        qualified_call_target_matches, qualified_call_targets, qualifier_match_is_proven,
+        split_call_target, target_kind_labels,
     },
     schema::{EdgeConfidence, EdgeKind, NodeKind, SCHEMA_VERSION},
     store::{
@@ -21,11 +22,14 @@ use kuzu::{Connection, Database, LogicalType, SystemConfig, Value};
 use crate::{branch, schema as db_schema};
 
 mod bulk;
+mod clears;
 mod compact;
 mod conv;
 mod escape;
 mod queries;
 mod reclaim;
+#[cfg(test)]
+mod reconcile_fault_tests;
 #[cfg(test)]
 mod schema_cache_tests;
 mod values;
@@ -35,6 +39,7 @@ pub(crate) use compact::verify_live_matches_backup;
 pub use compact::{CompactPhase, CompactReport};
 pub use reclaim::{ReclaimOutcome, ReclaimSkip};
 
+use clears::{EdgeView, ReferenceClears};
 use conv::{edge_kind_from_str, kind_from_str, lang_scope_clause, vis_str};
 use escape::esc;
 use queries::{row_to_node, rows_to_nodes, NODE_COLS, NODE_COL_COUNT, SYMBOL_RANK};
@@ -167,12 +172,17 @@ fn restore_incoming_edges(
     et: &str,
     incoming: &[IncomingEdgeFact],
     added_nodes: &[Node],
+    clears: &ReferenceClears<'_>,
     seen_edges: &mut HashSet<(String, String, String)>,
 ) -> Result<()> {
     if incoming.is_empty() {
         return Ok(());
     }
 
+    let names: HashMap<String, &str> = added_nodes
+        .iter()
+        .map(|node| (node.id.as_str(), node.name.as_str()))
+        .collect();
     let mut target_ids: HashMap<(String, String, String), HashSet<String>> = HashMap::new();
     for node in added_nodes {
         target_ids
@@ -200,6 +210,17 @@ fn restore_incoming_edges(
                     return None;
                 }
                 let target_id = candidates.iter().next()?;
+                if clears.clears(&EdgeView {
+                    src_id: &fact.src_id,
+                    kind: &edge_kind_from_str(&fact.edge_kind),
+                    dst_file: &fact.target_file,
+                    dst_qualified_name: &fact.target_qualified_name,
+                    dst_name: names.get(target_id)?,
+                    line: fact.line,
+                    confidence: EdgeConfidence::from_label(&fact.confidence),
+                }) {
+                    return None;
+                }
                 let edge_key = (
                     fact.src_id.clone(),
                     target_id.clone(),
@@ -424,14 +445,23 @@ fn resolvable_target_ids(
     let mut by_name: HashMap<String, Vec<String>> =
         target_candidates(w, nt, names, edge_kind, scope_clause)?
             .into_iter()
-            .map(|(name, found)| (name, found.into_iter().map(|(id, _, _)| id).collect()))
+            .map(|(name, found)| {
+                (
+                    name,
+                    found.into_iter().map(|candidate| candidate.id).collect(),
+                )
+            })
             .collect();
     by_name.retain(|_, ids| database_candidate_count_is_resolvable(ids.len() as i64));
     Ok(by_name)
 }
 
-/// `(id, file, kind)` of a possible target.
-type Candidate = (String, String, NodeKind);
+struct Candidate {
+    id: String,
+    file: String,
+    qualified_name: String,
+    kind: NodeKind,
+}
 
 /// Every definition named in `names`, before fan-out limits.
 fn target_candidates(
@@ -462,17 +492,21 @@ fn target_candidates(
             &format!(
                 "MATCH (tgt:{nt}) \
                  WHERE tgt.name IN $names{kind_and}{scope_clause} \
-                 RETURN tgt.name, tgt.id, tgt.file, tgt.kind"
+                 RETURN tgt.name, tgt.id, tgt.file, tgt.qualified_name, tgt.kind"
             ),
             vec![("names", names)],
             "resolve deferred candidates",
         )?;
         for row in rows.by_ref() {
-            by_name.entry(str_val(&row[0])?).or_default().push((
-                str_val(&row[1])?,
-                str_val(&row[2])?,
-                kind_from_str(&str_val(&row[3])?),
-            ));
+            by_name
+                .entry(str_val(&row[0])?)
+                .or_default()
+                .push(Candidate {
+                    id: str_val(&row[1])?,
+                    file: str_val(&row[2])?,
+                    qualified_name: str_val(&row[3])?,
+                    kind: kind_from_str(&str_val(&row[4])?),
+                });
         }
     }
     Ok(by_name)
@@ -566,6 +600,7 @@ fn resolve_deferred_batch(
                 }
             }
             let verified = edge_kind != EdgeKind::Imports
+                && tgt_ids.len() == 1
                 && caller_file
                     .get(src.as_str())
                     .and_then(|file| imported_by_file.get(file))
@@ -633,35 +668,80 @@ fn resolve_calls_batch(
             continue;
         }
         let mut rows = Vec::new();
+        let mut placed: HashSet<(&str, &str, u32)> = HashSet::new();
+        let mut fallbacks: Vec<(&str, &str, u32)> = Vec::new();
         for (src, tgt_name, line) in group {
-            let (package, name) = targets_of(src, tgt_name);
+            let src_file = caller_file
+                .get(src.as_str())
+                .map(String::as_str)
+                .unwrap_or_default();
+            let (qualifier, name) = targets_of(src, tgt_name);
             let Some(found) = candidates.get(&name) else {
                 continue;
             };
-            let tgt_ids: Vec<&String> = found
+            let targets: Vec<&Candidate> = found
                 .iter()
-                .filter(|(_, file, kind)| {
-                    package
-                        .as_deref()
-                        .map_or(true, |package| is_package_call_target(file, kind, package))
+                .filter(|candidate| {
+                    qualifier.as_deref().map_or(true, |q| {
+                        qualified_call_target_matches(
+                            src_file,
+                            &candidate.file,
+                            &candidate.qualified_name,
+                            &name,
+                            &candidate.kind,
+                            q,
+                        )
+                    })
                 })
-                .map(|(id, _, _)| id)
                 .collect();
-            if tgt_ids.is_empty() || !database_candidate_count_is_resolvable(tgt_ids.len() as i64) {
+            if targets.is_empty()
+                && qualifier.is_some()
+                && qualified_call_falls_back_to_name(src_file)
+                && database_candidate_count_is_resolvable(found.len() as i64)
+            {
+                fallbacks.extend(
+                    found
+                        .iter()
+                        .map(|candidate| (src.as_str(), candidate.id.as_str(), *line)),
+                );
                 continue;
             }
-            let verified = (package.is_some() && tgt_ids.len() == 1)
-                || caller_file
-                    .get(src.as_str())
-                    .and_then(|file| imported_by_file.get(file))
-                    .is_some_and(|names| names.contains(&name));
+            if targets.is_empty() || !database_candidate_count_is_resolvable(targets.len() as i64) {
+                continue;
+            }
+            let imported = imported_by_file
+                .get(src_file)
+                .is_some_and(|names| names.contains(&name));
+            let verified = match (targets.as_slice(), qualifier.as_deref()) {
+                ([candidate], Some(q)) => qualifier_match_is_proven(
+                    src_file,
+                    &candidate.file,
+                    &candidate.qualified_name,
+                    &name,
+                    q,
+                ),
+                ([_], None) => imported,
+                _ => src_file.ends_with(".go") && imported,
+            };
             let conf = if verified { "resolved" } else { "inferred" };
-            for tgt_id in tgt_ids {
+            for candidate in targets {
+                let tgt_id = candidate.id.as_str();
+                placed.insert((src.as_str(), tgt_id, *line));
                 rows.push(vec![
                     s(src.as_str()),
-                    s(tgt_id.as_str()),
+                    s(tgt_id),
                     Value::Int64(i64::from(*line)),
                     s(conf),
+                ]);
+            }
+        }
+        for (src, tgt_id, line) in fallbacks {
+            if placed.insert((src, tgt_id, line)) {
+                rows.push(vec![
+                    s(src),
+                    s(tgt_id),
+                    Value::Int64(i64::from(line)),
+                    s("inferred"),
                 ]);
             }
         }
@@ -714,7 +794,7 @@ pub(super) struct RawReference {
 }
 
 impl RawReference {
-    /// `(package, name)` this reference resolves against.
+    /// `(qualifier, name)` this reference resolves against.
     pub(super) fn target(&self) -> (Option<&str>, &str) {
         if self.kind == EdgeKind::Calls {
             split_call_target(&self.src_file, &self.target_name)
@@ -724,9 +804,9 @@ impl RawReference {
     }
 }
 
-/// Stored reference target names that may resolve to the definition `name` in `file`.
-fn reference_names(file: &str, name: &str) -> impl Iterator<Item = String> {
-    std::iter::once(name.to_owned()).chain(package_call_target(file, name))
+/// Stored reference target names that may resolve to the definition `(file, qualified_name, name)`.
+fn reference_names(file: &str, qualified_name: &str, name: &str) -> impl Iterator<Item = String> {
+    std::iter::once(name.to_owned()).chain(qualified_call_targets(file, qualified_name, name))
 }
 
 fn raw_reference_id(
@@ -846,7 +926,36 @@ fn load_reference_facts(
     for row in rows.by_ref() {
         facts.push(reference_from_row(&row)?);
     }
+    let seen: HashSet<String> = facts.iter().map(|fact| fact.id.clone()).collect();
+    facts.extend(
+        qualified_facts_by_leaf(w, rt, names)?
+            .into_iter()
+            .filter(|fact| !seen.contains(&fact.id)),
+    );
     with_call_siblings(w, rt, facts)
+}
+
+/// Rust and Python qualified calls whose leaf name is in `list`. Their
+/// name-only fallback targets definitions the qualifier does not spell, so an
+/// exact target-name lookup misses them.
+fn qualified_facts_by_leaf(
+    w: &Writer,
+    rt: &str,
+    names: &HashSet<String>,
+) -> Result<Vec<RawReference>> {
+    let calls = esc(&EdgeKind::Calls.to_string());
+    let mut rows = w.execute(
+        &format!(
+            "MATCH (ref:{rt}) WHERE ref.kind = '{calls}' \
+             AND ((ref.src_file ENDS WITH '.rs' AND ref.target_name CONTAINS '::') \
+               OR (ref.src_file ENDS WITH '.py' AND ref.target_name CONTAINS '.')) \
+             AND regexp_extract(ref.target_name, '[^.:]+$') IN $names \
+             RETURN ref.id, ref.src_id, ref.src_file, ref.target_name, ref.kind, ref.line"
+        ),
+        vec![("names", str_list(names.iter().map(String::as_str)))],
+        "load qualified reference facts",
+    )?;
+    rows.by_ref().map(|row| reference_from_row(&row)).collect()
 }
 
 fn reference_from_row(row: &[kuzu::Value]) -> Result<RawReference> {
@@ -912,18 +1021,16 @@ fn reconcile_reference_names(
     reconcile_reference_facts(w, nt, et, facts)
 }
 
-/// Reconcile only the references emitted by updated files plus stored
+/// Facts to reconcile: only references emitted by updated files plus stored
 /// references targeting symbols whose definition set `(id, kind, file)`
 /// actually changed. Unchanged callers targeting unchanged definitions are
 /// invariant and do not need global re-reconciliation.
-fn reconcile_incremental_references(
+fn incremental_reference_facts(
     w: &Writer,
-    nt: &str,
-    et: &str,
     rt: &str,
     new_facts: &[RawReference],
     changed_def_names: &HashSet<String>,
-) -> Result<()> {
+) -> Result<Vec<RawReference>> {
     let mut facts = load_reference_facts(w, rt, changed_def_names)?;
     let mut seen: HashSet<String> = facts.iter().map(|fact| fact.id.clone()).collect();
     for fact in new_facts {
@@ -931,51 +1038,109 @@ fn reconcile_incremental_references(
             facts.push(fact.clone());
         }
     }
-    reconcile_reference_facts(w, nt, et, facts)
+    Ok(facts)
 }
 
-/// Delete edges a fact set will re-resolve: same source, kind and target name;
-/// a package-qualified call only clears targets inside that package, so a
-/// same-named parser-direct local call survives.
-fn clear_resolved_references(w: &Writer, nt: &str, et: &str, facts: &[RawReference]) -> Result<()> {
-    let mut seen: HashSet<(String, String, String, Option<String>)> = HashSet::new();
-    let mut by_name = Vec::new();
-    let mut by_package = Vec::new();
-    for fact in facts {
-        let kind = fact.kind.to_string();
-        let (package, name) = fact.target();
-        if !seen.insert((
-            fact.src_id.clone(),
-            name.to_owned(),
-            kind.clone(),
-            package.map(str::to_owned),
-        )) {
-            continue;
-        }
-        let mut row = vec![s(&fact.src_id), s(name), s(kind)];
-        if let Some(package) = package {
-            row.push(s(package));
-            by_package.push(row);
-        } else {
-            by_name.push(row);
+struct TargetDefinition {
+    file: String,
+    qualified_name: String,
+    name: String,
+}
+
+/// Definitions at the far end of `diff`'s new edges, for edges whose source has
+/// a fact in `facts`. Targets already in the store are looked up there.
+fn edge_target_definitions(
+    w: &Writer,
+    nt: &str,
+    diff: &GraphDiff,
+    facts: &[RawReference],
+) -> Result<HashMap<String, TargetDefinition>> {
+    let mut targets: HashMap<String, TargetDefinition> = diff
+        .added_nodes
+        .iter()
+        .map(|node| {
+            let target = TargetDefinition {
+                file: node.file.to_string_lossy().into_owned(),
+                qualified_name: node.qualified_name.clone(),
+                name: node.name.clone(),
+            };
+            (node.id.as_str(), target)
+        })
+        .collect();
+    let sources: HashSet<&str> = facts.iter().map(|fact| fact.src_id.as_str()).collect();
+    let stored: Vec<String> = diff
+        .added_edges
+        .iter()
+        .filter(|edge| sources.contains(edge.src.as_str().as_str()))
+        .map(|edge| edge.dst.as_str())
+        .filter(|id| !targets.contains_key(id))
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    for chunk in stored.chunks(DEFERRED_CHUNK) {
+        let mut rows = w.execute(
+            &format!(
+                "MATCH (n:{nt}) WHERE n.id IN $ids \
+                 RETURN n.id, n.file, n.qualified_name, n.name"
+            ),
+            vec![("ids", str_list(chunk.iter().map(String::as_str)))],
+            "load edge targets",
+        )?;
+        for row in rows.by_ref() {
+            targets.insert(
+                str_val(&row[0])?,
+                TargetDefinition {
+                    file: str_val(&row[1])?,
+                    qualified_name: str_val(&row[2])?,
+                    name: str_val(&row[3])?,
+                },
+            );
         }
     }
-    let name_fields = [
+    Ok(targets)
+}
+
+/// Delete stored edges a fact set will re-resolve; see [`ReferenceClears`].
+fn clear_resolved_references(w: &Writer, nt: &str, et: &str, facts: &[RawReference]) -> Result<()> {
+    let clears = ReferenceClears::new(facts);
+    let mut by_name: HashSet<(String, String, String)> = HashSet::new();
+    let mut by_package: HashSet<(String, String, String)> = HashSet::new();
+    for fact in facts {
+        let (package, name) = fact.target();
+        let key = (fact.src_id.clone(), name.to_owned(), fact.kind.to_string());
+        if package.is_some() {
+            by_package.insert(key);
+        } else {
+            by_name.insert(key);
+        }
+    }
+    let to_row = |(src, name, kind): &(String, String, String)| vec![s(src), s(name), s(kind)];
+    // Where both fact types share a leaf, use the full ownership predicate so
+    // the qualified fact still gets to clear the edges in its own scope.
+    let by_name: Vec<Vec<Value>> = by_name.difference(&by_package).map(to_row).collect();
+    let by_package: Vec<Vec<Value>> = by_package.iter().map(to_row).collect();
+    let key_fields = [
         ("s", LogicalType::String),
         ("t", LogicalType::String),
         ("k", LogicalType::String),
     ];
+    let owned_by_bare_name = "(r.k <> 'calls' \
+         OR coalesce(src.file, '') = '' \
+         OR coalesce(src.file, '') <> coalesce(dst.file, '') \
+         OR coalesce(e.confidence, '') IN ['resolved', 'inferred'])";
     for chunk in chunked(by_name, EDGE_INSERT_CHUNK) {
         if let [row] = chunk.as_slice() {
-            let params = name_fields
+            // Scalar IDs let Kuzu use primary-key lookups.
+            let params = key_fields
                 .iter()
                 .map(|(name, _)| *name)
                 .zip(row.iter().cloned())
                 .collect();
+            let predicate = owned_by_bare_name.replace("r.k", "$k");
             w.execute(
                 &format!(
                     "MATCH (src:{nt} {{id: $s}})-[e:{et}]->(dst:{nt}) \
-                     WHERE dst.name = $t AND e.kind = $k DELETE e"
+                     WHERE dst.name = $t AND e.kind = $k AND {predicate} DELETE e"
                 ),
                 params,
                 "clear resolved references",
@@ -985,19 +1150,13 @@ fn clear_resolved_references(w: &Writer, nt: &str, et: &str, facts: &[RawReferen
                 &format!(
                     "UNWIND $rows AS r \
                      MATCH (src:{nt} {{id: r.s}})-[e:{et}]->(dst:{nt}) \
-                     WHERE dst.name = r.t AND e.kind = r.k DELETE e"
+                     WHERE dst.name = r.t AND e.kind = r.k AND {owned_by_bare_name} DELETE e"
                 ),
-                vec![("rows", struct_rows(&name_fields, chunk))],
+                vec![("rows", struct_rows(&key_fields, chunk))],
                 "clear resolved references",
             )?;
         }
     }
-    let package_fields = [
-        ("s", LogicalType::String),
-        ("t", LogicalType::String),
-        ("k", LogicalType::String),
-        ("p", LogicalType::String),
-    ];
     let mut doomed = Vec::new();
     for chunk in chunked(by_package, EDGE_INSERT_CHUNK) {
         let mut found = w.execute(
@@ -1005,17 +1164,32 @@ fn clear_resolved_references(w: &Writer, nt: &str, et: &str, facts: &[RawReferen
                 "UNWIND $rows AS r \
                  MATCH (src:{nt} {{id: r.s}})-[e:{et}]->(dst:{nt}) \
                  WHERE dst.name = r.t AND e.kind = r.k \
-                 RETURN DISTINCT src.id, dst.id, e.kind, dst.file, r.p"
+                 RETURN DISTINCT src.id, dst.id, e.kind, dst.file, dst.qualified_name, \
+                                 dst.name, coalesce(e.line, -1), coalesce(e.confidence, '')"
             ),
-            vec![("rows", struct_rows(&package_fields, chunk))],
+            vec![("rows", struct_rows(&key_fields, chunk))],
             "find qualified references",
         )?;
         for row in found.by_ref() {
-            if file_in_package_dir(&str_val(&row[3])?, &str_val(&row[4])?) {
+            let src_id = str_val(&row[0])?;
+            let kind = str_val(&row[2])?;
+            let line = i64_val(&row[6])?;
+            let confidence = str_val(&row[7])?;
+            if clears.clears(&EdgeView {
+                src_id: &src_id,
+                kind: &edge_kind_from_str(&kind),
+                dst_file: &str_val(&row[3])?,
+                dst_qualified_name: &str_val(&row[4])?,
+                dst_name: &str_val(&row[5])?,
+                line,
+                confidence: EdgeConfidence::from_label(&confidence),
+            }) {
                 doomed.push(vec![
-                    s(str_val(&row[0])?),
+                    s(src_id),
                     s(str_val(&row[1])?),
-                    s(str_val(&row[2])?),
+                    s(kind),
+                    Value::Int64(line),
+                    s(confidence),
                 ]);
             }
         }
@@ -1024,19 +1198,27 @@ fn clear_resolved_references(w: &Writer, nt: &str, et: &str, facts: &[RawReferen
         ("s", LogicalType::String),
         ("d", LogicalType::String),
         ("k", LogicalType::String),
+        ("ln", LogicalType::Int64),
+        ("cf", LogicalType::String),
     ];
     for chunk in chunked(doomed, EDGE_INSERT_CHUNK) {
         w.execute(
             &format!(
                 "UNWIND $rows AS r \
                  MATCH (src:{nt} {{id: r.s}})-[e:{et}]->(dst:{nt} {{id: r.d}}) \
-                 WHERE e.kind = r.k DELETE e"
+                 WHERE e.kind = r.k AND coalesce(e.line, -1) = r.ln \
+                   AND coalesce(e.confidence, '') = r.cf DELETE e"
             ),
             vec![("rows", struct_rows(&doomed_fields, chunk))],
             "clear qualified references",
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_RECONCILE_AFTER_CLEAR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn reconcile_reference_facts(
@@ -1050,6 +1232,10 @@ fn reconcile_reference_facts(
     }
 
     clear_resolved_references(w, nt, et, &facts)?;
+    #[cfg(test)]
+    if FAIL_RECONCILE_AFTER_CLEAR.with(std::cell::Cell::get) {
+        return Err(GitCortexError::Store("injected reconcile failure".into()));
+    }
 
     let caller_file = facts
         .iter()
@@ -1138,13 +1324,13 @@ fn apply_incremental(
         .iter()
         .map(|file| file.to_string_lossy().into_owned())
         .collect();
-    let mut before_defs: HashSet<(String, String, String, String)> = HashSet::new();
+    let mut before_defs: HashSet<(String, String, String, String, String)> = HashSet::new();
     let mut before_file_ids: HashSet<String> = HashSet::new();
     if !replaced_files.is_empty() {
         let mut rows = w.execute(
             &format!(
                 "MATCH (node:{nt}) WHERE node.file IN $files AND node.kind <> 'folder' \
-                 RETURN node.id, node.name, node.kind, node.file"
+                 RETURN node.id, node.name, node.kind, node.file, node.qualified_name"
             ),
             vec![("files", str_list(replaced_files.iter().map(String::as_str)))],
             "capture replaced defs",
@@ -1152,7 +1338,13 @@ fn apply_incremental(
         for row in rows.by_ref() {
             let id = str_val(&row[0])?;
             before_file_ids.insert(id.clone());
-            before_defs.insert((id, str_val(&row[1])?, str_val(&row[2])?, str_val(&row[3])?));
+            before_defs.insert((
+                id,
+                str_val(&row[1])?,
+                str_val(&row[2])?,
+                str_val(&row[3])?,
+                str_val(&row[4])?,
+            ));
         }
     }
     let explicit_removed_ids: HashSet<String> =
@@ -1161,7 +1353,7 @@ fn apply_incremental(
         let mut rows = w.execute(
             &format!(
                 "MATCH (node:{nt}) WHERE node.id IN $ids AND node.kind <> 'folder' \
-                 RETURN node.id, node.name, node.kind, node.file"
+                 RETURN node.id, node.name, node.kind, node.file, node.qualified_name"
             ),
             vec![(
                 "ids",
@@ -1175,10 +1367,11 @@ fn apply_incremental(
                 str_val(&row[1])?,
                 str_val(&row[2])?,
                 str_val(&row[3])?,
+                str_val(&row[4])?,
             ));
         }
     }
-    let mut after_defs: HashSet<(String, String, String, String)> = HashSet::new();
+    let mut after_defs: HashSet<(String, String, String, String, String)> = HashSet::new();
     let mut added_non_folder_ids: HashSet<String> = HashSet::new();
     let mut added_qname_counts: HashMap<(String, String, String), usize> = HashMap::new();
     for node in &diff.added_nodes {
@@ -1198,7 +1391,13 @@ fn apply_incremental(
                 kind_str.clone(),
             ))
             .or_default() += 1;
-        after_defs.insert((id, node.name.clone(), kind_str, file_str));
+        after_defs.insert((
+            id,
+            node.name.clone(),
+            kind_str,
+            file_str,
+            node.qualified_name.clone(),
+        ));
     }
 
     // Nodes in `replaced_files` whose stable NodeId still appears in
@@ -1220,7 +1419,7 @@ fn apply_incremental(
 
     let mut changed_def_names: HashSet<String> = before_defs
         .symmetric_difference(&after_defs)
-        .flat_map(|(_, name, _, file)| reference_names(file, name))
+        .flat_map(|(_, name, _, file, qname)| reference_names(file, qname, name))
         .collect();
     // If any replaced file has duplicate (file, qualified_name, kind) nodes,
     // `restore_incoming_edges` skips them; include their names so reconciliation
@@ -1235,7 +1434,7 @@ fn apply_incremental(
             node.kind.to_string(),
         );
         if added_qname_counts.get(&key).copied().unwrap_or(0) > 1 {
-            changed_def_names.extend(reference_names(&key.0, &node.name));
+            changed_def_names.extend(reference_names(&key.0, &node.qualified_name, &node.name));
         }
     }
 
@@ -1490,6 +1689,24 @@ fn apply_incremental(
     // Transaction 3: insert edges and resolve deferred references.
     w.begin("begin edge transaction")?;
 
+    // Persist raw name references and gather references emitted by the
+    // updated files plus unchanged callers whose target definitions changed.
+    let facts = if skip_reference_work {
+        Vec::new()
+    } else {
+        persist_reference_facts(w, rt, new_reference_facts)?;
+        incremental_reference_facts(w, rt, new_reference_facts, &changed_def_names)?
+    };
+    // KuzuDB 0.11.3 can miss edges created earlier in the same transaction
+    // when `UNWIND … DELETE` clears several callers, so edges the
+    // reconciliation below would clear are never inserted.
+    let clears = ReferenceClears::new(&facts);
+    let edge_targets = if facts.is_empty() {
+        HashMap::new()
+    } else {
+        edge_target_definitions(w, nt, diff, &facts)?
+    };
+
     // 4. Insert new edges. Deduplicate by (src,dst,kind) to avoid creating
     //    parallel edges. Remap folder IDs to existing DB nodes where applicable.
     //    MATCH yields nothing for missing endpoints → skip silently.
@@ -1517,6 +1734,19 @@ fn apply_incremental(
                 resolved(e.dst.as_str()),
                 e.kind.to_string(),
             ))
+        })
+        .filter(|e| {
+            edge_targets.get(&e.dst.as_str()).map_or(true, |dst| {
+                !clears.clears(&EdgeView {
+                    src_id: &e.src.as_str(),
+                    kind: &e.kind,
+                    dst_file: &dst.file,
+                    dst_qualified_name: &dst.qualified_name,
+                    dst_name: &dst.name,
+                    line: e.line.map_or(-1, i64::from),
+                    confidence: e.confidence,
+                })
+            })
         })
         .filter(|e| {
             let key = (
@@ -1587,15 +1817,11 @@ fn apply_incremental(
         et,
         &incoming_edges,
         &diff.added_nodes,
+        &clears,
         &mut seen_edges,
     )?;
 
-    // Persist raw name references and reconcile references emitted by the
-    // updated files plus unchanged callers whose target definitions changed.
-    if !skip_reference_work {
-        persist_reference_facts(w, rt, new_reference_facts)?;
-        reconcile_incremental_references(w, nt, et, rt, new_reference_facts, &changed_def_names)?;
-    }
+    reconcile_reference_facts(w, nt, et, facts)?;
 
     w.commit("commit edges")
 }
@@ -2066,7 +2292,13 @@ impl GraphStore for KuzuGraphStore {
                 let affected_names = diff
                     .added_nodes
                     .iter()
-                    .flat_map(|node| reference_names(&node.file.to_string_lossy(), &node.name))
+                    .flat_map(|node| {
+                        reference_names(
+                            &node.file.to_string_lossy(),
+                            &node.qualified_name,
+                            &node.name,
+                        )
+                    })
                     .chain(
                         new_reference_facts
                             .iter()
