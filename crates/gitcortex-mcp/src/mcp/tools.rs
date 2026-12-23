@@ -384,6 +384,7 @@ impl GitCortexServer {
                 "find_callers",
                 "pre_edit_impact",
                 "blast_radius",
+                "review_cross_branch",
                 "symbol_context",
                 "list_definitions",
                 "branch_diff_graph",
@@ -885,6 +886,35 @@ impl GitCortexServer {
         report["base_index"] = json!(base_index);
         report["head_index"] = json!(head_index);
         CallToolResult::structured(report)
+    }
+
+    #[tool(
+        description = "Use when two branches share a merge base and you need to know whether B adds calls to declarations A changed. Experimental: joins base→head_a changes with base→head_b call edges from a partial index (unresolved calls and ignored, oversized or unsupported files are missing), can include weak name-only matches, and compiles nothing. Requires all three commits indexed by full SHA; stop active MCP sessions before indexing them with the CLI. An empty result or zero unresolved_references is not a safety verdict."
+    )]
+    async fn review_cross_branch(
+        &self,
+        Parameters(p): Parameters<super::cross_branch::surface::ReviewCrossBranchParams>,
+    ) -> CallToolResult {
+        let server = self.clone();
+        match tokio::task::spawn_blocking(move || server.review_cross_branch_inner(&p)).await {
+            Ok(result) => result,
+            Err(_) => {
+                CallToolResult::error(vec![Content::text("Cross-branch review task failed.")])
+            }
+        }
+    }
+
+    fn review_cross_branch_inner(
+        &self,
+        p: &super::cross_branch::surface::ReviewCrossBranchParams,
+    ) -> CallToolResult {
+        let Ok(store) = self.store.lock() else {
+            return CallToolResult::error(vec![Content::text("Graph store unavailable.")]);
+        };
+        match super::cross_branch::surface::review_cross_branch(&self.repo_root, &*store, p) {
+            Ok(payload) => CallToolResult::structured(payload),
+            Err(err) => CallToolResult::error(vec![Content::text(err.to_string())]),
+        }
     }
 
     /// Detect which indexed symbols are affected by current staged (or HEAD) changes.
@@ -1820,6 +1850,14 @@ impl GitCortexServer {
                 };
                 self.blast_radius(Parameters(params)).await
             }
+            "review_cross_branch" => match serde_json::from_value(json!(p.params)) {
+                Ok(params) => self.review_cross_branch(Parameters(params)).await,
+                Err(err) => {
+                    return CallToolResult::error(vec![Content::text(format!(
+                    "review_cross_branch requires string base, head_a and head_b revisions: {err}"
+                ))])
+                }
+            },
             "pre_edit_impact" => self.pre_edit_impact(Parameters(FindCallersParams {
                 function_name: str_field!("function_name"),
                 depth: p
@@ -2175,7 +2213,11 @@ impl GitCortexServer {
         } else {
             request.name.to_string()
         };
-        if matches!(action.as_str(), "plan_query" | "blast_radius") || action.is_empty() {
+        if matches!(
+            action.as_str(),
+            "plan_query" | "blast_radius" | "review_cross_branch"
+        ) || action.is_empty()
+        {
             let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
             return self.active_tool_router().call(tcc).await;
         }

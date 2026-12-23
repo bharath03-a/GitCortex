@@ -7,6 +7,7 @@ pub mod hook;
 pub mod hook_context;
 pub mod init;
 pub mod query;
+pub mod review;
 pub mod serve;
 pub mod serve_lock;
 pub mod serve_start;

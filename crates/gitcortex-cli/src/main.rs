@@ -56,7 +56,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Index a local branch from committed git objects.
+    /// Index a local branch, or a commit by full SHA, from committed git objects.
     Index(cmd::index::IndexArgs),
     /// Install git hooks and run the initial index for this repo.
     Init {
@@ -150,6 +150,9 @@ enum Commands {
         #[arg(long, default_value = "text", value_enum)]
         format: BlastFormat,
     },
+    /// Experimental: review evidence across revisions (`gcx review cross-branch`).
+    #[command(subcommand)]
+    Review(cmd::review::ReviewCmd),
     /// Export the knowledge graph as a Markdown map, versioned graph JSON, DOT/SVG/GraphML/Cypher/HTML, or a CLAUDE.md symbol block.
     Export {
         /// Branch to export (defaults to current branch).
@@ -411,6 +414,7 @@ fn main() {
             depth,
             format,
         } => cmd::blast_radius::run(base, head, depth, format),
+        Commands::Review(r) => cmd::review::run(r),
         Commands::Export {
             branch,
             format,

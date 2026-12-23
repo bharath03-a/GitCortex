@@ -16,6 +16,7 @@ Complete reference for the `gcx` CLI, MCP server tools, configuration, and graph
   - [gcx hook](#gcx-hook)
   - [gcx query](#gcx-query)
   - [gcx blast-radius](#gcx-blast-radius)
+  - [gcx review cross-branch](#gcx-review-cross-branch)
   - [gcx viz](#gcx-viz)
   - [gcx export](#gcx-export)
   - [gcx status](#gcx-status)
@@ -198,7 +199,13 @@ gcx serve --full   # compact dispatch plus all individual tools
 
 ```bash
 gcx index --branch <name>
+gcx index --commit <rev>
 ```
+
+`--commit` indexes one commit's tree under its full 40-hex SHA, the key that
+exact-revision reviews (`gcx review cross-branch`, MCP `review_cross_branch`
+and `blast_radius` by SHA) read. `<rev>` goes through the same resolver as
+blast-radius, so an ambiguous name exits 2.
 
 Synchronously index a local branch from committed git objects without checking
 it out. Prints the branch's total node and edge counts, marked `unchanged` when
@@ -540,6 +547,107 @@ gcx blast-radius --base main --head HEAD --format text
 gcx blast-radius --base main --head feat/auth
 gcx blast-radius --base main --head HEAD --format json | jq '{risk, coverage}'
 gcx blast-radius --base main --head HEAD --format github-comment > /tmp/comment.md
+```
+
+### gcx review cross-branch
+
+> **Experimental.** Output and behavior may change. Known limits:
+>
+> - Only indexed call edges are joined. Calls the indexer cannot resolve produce
+>   no edge and are not reported.
+> - Indexing is partial: ignored, oversized (over 512 KiB), binary and
+>   unsupported files contribute no definitions or calls.
+> - `identified` is an indexed candidate that still needs source verification;
+>   some same-file or import matches are name-only.
+> - `potential` matches are weak (name-only, ambiguous, moved or edit-hidden).
+> - Nothing is compiled or type-checked, so no result proves or rules out a break.
+> - Accuracy on production repositories has not been established.
+
+Join the declarations branch A changed with the call sites branch B added, both
+measured against their pinned merge base. Neither branch's own comparison can
+see this interaction: A's blast radius predates B's caller, and B's predates A's
+change. The MCP tool `review_cross_branch` runs the same code and returns the
+same JSON for the same inputs.
+
+```
+gcx review cross-branch --base <REV> --head-a <REV> --head-b <REV> [OPTIONS]
+```
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--base <REV>` | required | The unique merge base of the two heads. A different base, or a criss-cross history with several merge bases, exits 2. |
+| `--head-a <REV>` | required | Head whose changed declarations are joined |
+| `--head-b <REV>` | required | Head whose new call sites are joined |
+| `--worktree-a <PATH>` / `--worktree-b <PATH>` | none | Worktrees of this repository checked out at each head. Given together; enable freshness. Any other path exits 2. |
+| `--depth <N>` | `2` | Caller hops per comparison, at most `5` |
+| `--max-interactions <N>` | `50` | Interactions and unverified declarations listed, `1`–`200`; counts stay exact |
+| `--schema gcx.evidence.v1` | none | Opt-in envelope (below); other values exit 2 |
+| `--format <FORMAT>` | `text` | `text` or `json` |
+
+Revisions are resolved once to full commit IDs; full 40-hex IDs are always
+exact, and names that could mean more than one commit (a ref that collides
+with a short ID, a branch and a tag) are rejected rather than guessed. All three
+commits must be indexed under their full SHA (`gcx index --commit <rev>`). That
+command and `gcx review cross-branch` each need exclusive ownership of the graph
+store: stop active editor MCP sessions and `gcx viz`, and wait for any busy owner
+(such as a hook) to exit. After indexing, either rerun the CLI review before
+reconnecting, or reconnect and retry the MCP tool.
+
+Every JSON reply, raw or enveloped and ready or not, carries top-level
+`stability: "experimental"`.
+
+**Exit codes** (as `gcx blast-radius`): `0` ready; `2` invalid, ambiguous or
+unauthorized input; `3` a snapshot is not indexed (with `--format json` the
+`not_ready` payload is still printed to stdout); `1` other failures.
+
+**Output (`state = "ready"`):** `base`, `head_a`, `head_b` (full IDs);
+`interactions[]` each with `label`, `change` (`removed`, `moved`, `signature`,
+`body`), `reason` (`new_call`, `existing_caller_modified`), `confidence`,
+`language`, `line`, `declaration`, `caller`; exact `interaction_count`,
+`changed_a_count`, `changed_b_count`; and the honesty fields:
+
+- `label`: `identified` is an indexed candidate that still needs source
+  verification: the graph links B's call to the declaration A changed (unique
+  qualified identity, path and language), but some same-file or import links are
+  name-only. No arity or type check is made: not a verified break. `potential`
+  covers name-only, ambiguous, moved or edit-hidden evidence. `label_meaning` repeats
+  this in every response.
+- `freshness.state`: `unknown` without worktrees; `current` when both worktrees
+  sit at their heads with clean tracked files; `expired` (with `side`,
+  `expected`, `actual`) once either HEAD moves; `dirty` while tracked files
+  differ. Untracked files are ignored.
+- `truncated` and `truncation` (`interactions`, `unverified`, `depth_a`,
+  `depth_b`, `unverified_callers`): any `true` means the evidence is incomplete.
+- `unresolved_references`, `unverified_callers`, `unverified_count` /
+  `unverified[]`: calls whose endpoints are missing from B's graph, existing
+  callers whose empty or capture-limited text hides B's edits, and declarations
+  whose captured text cannot show whether A changed them.
+  `unresolved_references` counts only stored edges. Calls that never became
+  edges are not counted, and indexing drops edges with a missing endpoint, so
+  **zero does not mean indexing is complete** or that every call was resolved.
+- `note`: unresolved calls produce no edge, so **an empty `interactions` list is
+  not a safety verdict**; build the combined checkout. Folder, File, Module and
+  Section changes are not tracked.
+
+**Output (`state = "not_ready"`):** `missing` lists the unindexed commits,
+`index.{base,head_a,head_b}` carries each snapshot's readiness (`missing`,
+`stale`, `unverified`, `unavailable`), and `next_action` says to stop active
+sessions, index them from the CLI, then rerun the CLI review or reconnect and
+retry the MCP tool. The `next_action` of each snapshot that is not ready points
+to those steps.
+No interactions are returned; an absent snapshot is never reported as empty.
+
+**`gcx.evidence.v1` envelope:** `{schema, kind: "cross_branch_review",
+stability: "experimental", state, base_oid, head_a_oid, head_b_oid, overlay_generation: null, coverage
+("partial" when ready, "none" otherwise), limitations[], truncated,
+verification: "not_run", evidence}` where `evidence` is the payload above.
+Graph evidence is always partial coverage, and nothing is compiled or run.
+
+```bash
+# Stop editor MCP sessions and gcx viz first, and reconnect only after the review:
+# both commands need exclusive ownership of the graph store.
+gcx index --commit "$BASE"; gcx index --commit agent-a; gcx index --commit agent-b
+gcx review cross-branch --base "$BASE" --head-a agent-a --head-b agent-b --format json
 ```
 
 ---
@@ -896,6 +1004,32 @@ The compact server exposes only this tool. Use it to keep per-turn schema overhe
   "params": { "function_name": "apply_diff", "depth": 2 }
 }
 ```
+
+---
+
+#### `review_cross_branch`
+
+**Experimental.** Cross-branch review evidence; the MCP form of
+[`gcx review cross-branch`](#gcx-review-cross-branch), sharing its code path,
+JSON and limits. Listed as an individual tool under `gcx serve --full`; in compact mode call
+it through `gcx` with `action: "review_cross_branch"`.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `base` | `string` | yes | Unique merge base of the heads (full 40-hex ID or unambiguous ref) |
+| `head_a` | `string` | yes | Head whose changed declarations are joined |
+| `head_b` | `string` | yes | Head whose new call sites are joined |
+| `worktree_a`, `worktree_b` | `string` | no | Absolute paths of worktrees of the served repository, given together; enable freshness. Other paths are refused. |
+| `depth` | `integer` | no | Caller hops, default `2`, at most `5` |
+| `max_interactions` | `integer` | no | Listed items, default `50`, `1`–`200`; counts stay exact |
+| `schema` | `string` | no | `"gcx.evidence.v1"` opts into the envelope |
+
+Invalid, ambiguous or unauthorized input returns a tool error with no evidence.
+An unindexed snapshot returns `state: "not_ready"` with `missing`, never an empty
+result. A connected session owns the graph store, so stop active sessions and wait
+for busy owners to exit before running `gcx index --commit`, then reconnect and
+retry. A ready result carries `label`, `freshness`, `truncation` and `note`;
+an empty `interactions` list does not mean the branches are safe to combine.
 
 ---
 
