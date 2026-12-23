@@ -131,9 +131,14 @@ fn writer_rolls_back_open_transaction_and_stays_usable() {
                 "rename",
             )
             .expect("write inside transaction");
+        let cached = writer.cached_statements();
         writer.recover_after_error();
         assert!(!writer.is_broken());
-        assert_eq!(writer.cached_statements(), 0);
+        assert_eq!(
+            writer.cached_statements(),
+            cached,
+            "recovery keeps prepared statements"
+        );
     });
 
     assert_eq!(

@@ -1,7 +1,10 @@
 //! Write-side Kuzu connection that caches prepared statements by query text.
 //!
 //! Kuzu caches a prepared statement's parse in the connection that prepared
-//! it, so reuse only pays off on a connection that outlives one `apply_diff`.
+//! it and re-binds and re-plans on every execute, so a cached statement never
+//! goes stale after DDL; reuse only pays off on a connection that outlives one
+//! `apply_diff`. Kuzu never frees a connection's prepared statements, so the
+//! cache is kept for the connection's life and dropped only by replacing it.
 //! The store keeps one [`Writer`] in a [`WriterCell`] next to its `Database`;
 //! reads keep fresh connections so they never see an open write transaction.
 
@@ -94,9 +97,12 @@ impl<'db> Writer<'db> {
     }
 
     pub(super) fn begin(&self, ctx: &str) -> Result<()> {
-        self.conn
-            .query("BEGIN TRANSACTION")
-            .map_err(|e| GitCortexError::Store(format!("{ctx}: {e}")))?;
+        // Kuzu enters manual mode before starting the transaction and does not
+        // reset it when the start fails, so the connection is unusable after.
+        self.conn.query("BEGIN TRANSACTION").map_err(|e| {
+            self.broken.store(true, Ordering::Relaxed);
+            GitCortexError::Store(format!("{ctx}: {e}"))
+        })?;
         self.in_txn.store(true, Ordering::Relaxed);
         Ok(())
     }
@@ -114,7 +120,6 @@ impl<'db> Writer<'db> {
     /// active transaction" counts as success; any other ROLLBACK failure
     /// marks the writer for replacement.
     pub(super) fn recover_after_error(&self) {
-        self.stmts().clear();
         if !self.in_txn.swap(false, Ordering::Relaxed) {
             return;
         }
@@ -129,14 +134,6 @@ impl<'db> Writer<'db> {
 
     pub(super) fn is_broken(&self) -> bool {
         self.broken.load(Ordering::Relaxed)
-    }
-
-    /// Forget every prepared statement, e.g. after tables were dropped.
-    pub(super) fn clear_statements(&mut self) {
-        self.stmts
-            .get_mut()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
     }
 
     #[cfg(test)]

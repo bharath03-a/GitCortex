@@ -2014,10 +2014,12 @@ impl KuzuGraphStore {
         keep: &dyn Fn(&crate::meta::BranchEntry) -> bool,
     ) -> Result<BranchGcReport> {
         let entries = crate::meta::read_branch_registry(&self.repo_id)?;
-        // Cleared up front so even a partial drop leaves no statement bound to
-        // a table whose recreation gets a new catalog entry.
-        self.db
-            .with_dependent_mut(|_, writer| writer.clear_statements());
+        // A fresh writer frees Kuzu's prepared statements for dropped tables and
+        // replaces a writer left broken by a failed rollback before any DDL.
+        self.db.with_dependent_mut(|db, writer| -> Result<()> {
+            *writer = Writer::persistent(db)?;
+            Ok(())
+        })?;
         let registered_keys: HashSet<&str> = entries.iter().map(|e| e.key.as_str()).collect();
         let mut conn = self.conn()?;
         let table_keys = db_schema::list_branch_table_keys(&conn)?;
@@ -2170,6 +2172,16 @@ impl KuzuGraphStore {
 
     // ── Private helpers ──────────────────────────────────────────────────────
 
+    fn replace_broken_writer(&mut self) -> Result<()> {
+        if self.db.with_dependent(|_, writer| writer.is_broken()) {
+            self.db.with_dependent_mut(|db, writer| -> Result<()> {
+                *writer = Writer::persistent(db)?;
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
     fn conn(&self) -> Result<Connection<'_>> {
         Connection::new(self.db.borrow_owner())
             .map_err(|e| GitCortexError::Store(format!("open connection: {e}")))
@@ -2205,6 +2217,15 @@ impl KuzuGraphStore {
     }
 }
 
+/// Rolls back the writer if `apply_incremental` unwinds mid-transaction.
+struct RecoverOnUnwind<'a, 'db>(&'a Writer<'db>);
+
+impl Drop for RecoverOnUnwind<'_, '_> {
+    fn drop(&mut self) {
+        self.0.recover_after_error();
+    }
+}
+
 // ── GraphStore impl ───────────────────────────────────────────────────────────
 
 impl GraphStore for KuzuGraphStore {
@@ -2215,6 +2236,9 @@ impl GraphStore for KuzuGraphStore {
             return Ok(());
         }
 
+        // A broken writer may still hold Kuzu's single write transaction, which
+        // would block the DDL in ensure_branch.
+        self.replace_broken_writer()?;
         self.ensure_branch(branch)?;
         let nt = db_schema::node_table(branch);
         let et = db_schema::edge_table(branch);
@@ -2237,13 +2261,6 @@ impl GraphStore for KuzuGraphStore {
             self.reference_tables_empty
                 .insert(reference_table_key.clone(), false);
         }
-        if self.db.with_dependent(|_, writer| writer.is_broken()) {
-            self.db.with_dependent_mut(|db, writer| -> Result<()> {
-                *writer = Writer::persistent(db)?;
-                Ok(())
-            })?;
-        }
-
         // ── Fast path: bulk COPY load for a fresh full index ───────────────────
         // When the branch's node table is empty this is a first full index.
         // Stage the nodes/edges as CSV and `COPY` them in — ~100× faster than
@@ -2325,7 +2342,8 @@ impl GraphStore for KuzuGraphStore {
         }
 
         let skip_reference_work = refs_empty && !has_new_facts;
-        self.db.with_dependent(|_, writer| {
+        let applied = self.db.with_dependent(|_, writer| {
+            let guard = RecoverOnUnwind(writer);
             let result = apply_incremental(
                 writer,
                 bulk::BranchTables {
@@ -2337,11 +2355,16 @@ impl GraphStore for KuzuGraphStore {
                 skip_reference_work,
                 &new_reference_facts,
             );
+            std::mem::forget(guard);
             if result.is_err() {
                 writer.recover_after_error();
             }
             result
-        })?;
+        });
+        if applied.is_err() {
+            self.replace_broken_writer()?;
+        }
+        applied?;
 
         branch::bump_mutation_epoch(&self.repo_id, branch)?;
         if known_empty.is_none() && !has_new_facts {

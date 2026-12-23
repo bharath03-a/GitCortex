@@ -784,6 +784,8 @@ fn head_key(root: &Path) -> Option<HeadKey> {
 
 /// HEAD fingerprint plus the files whose unchanged stat proves it unchanged:
 /// the checkout's `.git`, HEAD, the loose branch ref, and the namespace files.
+const MAX_SYMREF_HOPS: usize = 5;
+
 fn probe_head(root: &Path) -> Option<(HeadKey, Vec<PathBuf>)> {
     // `discover` mirrors git's upward search and resolves a linked worktree's
     // `.git` file to its per-worktree HEAD.
@@ -800,11 +802,20 @@ fn probe_head(root: &Path) -> Option<(HeadKey, Vec<PathBuf>)> {
         .and_then(|target| namespace_files(&repo, target));
     let namespace = namespace_files.as_deref().map(stamps);
     let mut watched = vec![root.join(".git"), repo.path().join("HEAD")];
-    if let Some(target) = symbolic.as_deref() {
-        let target = Path::new(std::ffi::OsStr::from_bytes(target));
-        watched.push(repo.path().join(target));
-        watched.push(repo.commondir().join(target));
+    if symbolic.is_some() {
         watched.push(repo.commondir().join("packed-refs"));
+    }
+    // Every hop of a chained symbolic ref can move the resolved commit.
+    let mut next = symbolic.clone();
+    for _ in 0..MAX_SYMREF_HOPS {
+        let Some(target) = next.take() else { break };
+        let path = Path::new(std::ffi::OsStr::from_bytes(&target));
+        watched.push(repo.path().join(path));
+        watched.push(repo.commondir().join(path));
+        next = std::str::from_utf8(&target)
+            .ok()
+            .and_then(|name| repo.find_reference(name).ok())
+            .and_then(|r| r.symbolic_target_bytes().map(<[u8]>::to_vec));
     }
     watched.extend(namespace_files.unwrap_or_default());
     (symbolic.is_some() || head.is_some()).then_some((
@@ -2197,6 +2208,27 @@ mod tests {
         git_ok(root, &["switch", "-q", "-c", "other"]);
         assert!(!proof.holds(root));
         assert!(!checkout_unchanged(root, "main", &second, Some(&proof)));
+    }
+
+    #[test]
+    fn head_probe_sees_commit_through_chained_symbolic_ref() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path();
+        let repo = init_repo(root, "main");
+        commit(&repo);
+        git_ok(
+            root,
+            &["symbolic-ref", "refs/heads/alias", "refs/heads/main"],
+        );
+        git_ok(root, &["symbolic-ref", "HEAD", "refs/heads/alias"]);
+        let mut probe = HeadProbe::default();
+        let seeded = probe.key(root).expect("seed");
+        assert!(probe.last.is_some(), "quiet checkout is cached");
+
+        commit(&repo);
+        let moved = probe.key(root).expect("moved");
+        assert_ne!(moved.head, seeded.head, "a commit on the final ref is seen");
+        assert_eq!(head_key(root), Some(moved));
     }
 
     #[test]
