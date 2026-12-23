@@ -1842,7 +1842,7 @@ pub struct BranchGcReport {
 ///
 /// One database file per repo (`graph.kuzu`), with per-branch node/edge tables
 /// inside it. Reads open a fresh `Connection` per operation; incremental writes
-/// reuse one persistent [`Writer`] so its prepared statements survive between
+/// reuse one persistent `Writer` so its prepared statements survive between
 /// `apply_diff` calls.
 pub struct KuzuGraphStore {
     db: WriterCell,
