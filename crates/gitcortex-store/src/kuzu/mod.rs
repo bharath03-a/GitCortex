@@ -26,6 +26,8 @@ mod conv;
 mod escape;
 mod queries;
 mod reclaim;
+#[cfg(test)]
+mod schema_cache_tests;
 mod values;
 
 pub(crate) use compact::verify_live_matches_backup;
@@ -1062,6 +1064,10 @@ pub struct KuzuGraphStore {
     /// Cache of sanitized branch keys already persisted in `branches.json` so
     /// read queries do not rewrite the registry on every `ensure_branch` call.
     registered_branches: std::sync::RwLock<HashSet<String>>,
+    /// Lowercased branch keys whose tables this handle has created or verified
+    /// (Kuzu table names are case-insensitive). The repository lock makes this
+    /// handle the only writer, so only its own drops can invalidate an entry.
+    schema_ensured: std::sync::RwLock<HashSet<String>>,
     /// Whether a reference table is proven empty on this exclusive store handle.
     /// A false entry means facts may exist and lookups must go to Kuzu.
     reference_tables_empty: HashMap<String, bool>,
@@ -1246,6 +1252,9 @@ impl KuzuGraphStore {
                 continue;
             }
             remove_if_exists(&dir.join(format!("{}.sha", entry.key)))?;
+            if let Ok(mut set) = self.schema_ensured.write() {
+                set.remove(&entry.key.to_ascii_lowercase());
+            }
             db_schema::drop_branch(&mut conn, &entry.key)?;
             dropped_reference_tables
                 .push(db_schema::reference_table(&entry.key).to_ascii_lowercase());
@@ -1332,6 +1341,7 @@ impl KuzuGraphStore {
             db,
             repo_id,
             registered_branches: std::sync::RwLock::new(registered),
+            schema_ensured: std::sync::RwLock::new(HashSet::new()),
             reference_tables_empty: HashMap::new(),
             _repository_lock: repository_lock,
         })
@@ -1375,9 +1385,20 @@ impl KuzuGraphStore {
     }
 
     fn ensure_branch(&self, branch: &str) -> Result<()> {
-        let mut conn = self.conn()?;
-        db_schema::ensure_branch(&mut conn, branch)?;
         let key = branch::sanitize(branch);
+        let schema_key = key.to_ascii_lowercase();
+        let ensured = self
+            .schema_ensured
+            .read()
+            .map(|set| set.contains(&schema_key))
+            .unwrap_or(false);
+        if !ensured {
+            let mut conn = self.conn()?;
+            db_schema::ensure_branch(&mut conn, branch)?;
+            if let Ok(mut set) = self.schema_ensured.write() {
+                set.insert(schema_key);
+            }
+        }
         let already_registered = self
             .registered_branches
             .read()
