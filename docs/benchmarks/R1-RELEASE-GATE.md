@@ -30,6 +30,26 @@ The list above illustrates required lanes; each lane needs a separate result.
 Document unavailable optional clients explicitly in the release report. Do not
 remove required lanes merely to make the gate pass.
 
+### Lane substitution
+
+When Codex CLI is unavailable, the manifest may replace `codex-graph-cli` with
+`agy-mcp` (Antigravity CLI, forced MCP). This is the only accepted substitution,
+and the manifest must declare it with a reason:
+
+```json
+"lane_substitutions": {
+  "codex-graph-cli": {"lane": "agy-mcp", "reason": "Codex CLI unavailable for this release"}
+},
+"required_lanes": ["retrieval", "agy-mcp", "claude-code-mcp", "graphify", "codegraph"]
+```
+
+The `agy-mcp` result must report `client: "agy"` and its actual model, and it
+meets the same rules as other native lanes: at least three rounds, every pinned
+task, and checksummed raw traces. An `agy-mcp` result without the declaration
+does not satisfy the Codex requirement. The lanes differ in transport (MCP
+rather than CLI), so the release report must name the substitution and keep the
+results apart from earlier `codex-graph-cli` numbers.
+
 ## Normalized result format
 
 ```json
@@ -53,7 +73,8 @@ remove required lanes merely to make the gate pass.
 
 The examples abbreviate the full task list. Every result must account for the
 exact pinned suite's task IDs and repository commits, with one sample per task
-per round. Native-client and competitor lanes require at least three rounds (at
+per round. Native-client (`codex-graph-cli`, `claude-code-mcp`, or a declared
+`agy-mcp` substitute) and competitor lanes require at least three rounds (at
 most 100 are accepted). Retrieval
 requires one complete deterministic run, valid tasks, non-inferior evidence,
 and passing relevance. Summaries must be derived from retained harness traces;
