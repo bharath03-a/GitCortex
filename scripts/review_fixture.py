@@ -4,7 +4,6 @@ Optionally supply a gcx executable to check exact CLI and compact MCP evidence.
 All branches, GCX stores and hooks belong to a disposable Git repository.
 """
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,6 +11,7 @@ import subprocess
 import tempfile
 
 from idle_replay import request
+from replay_provenance import provenance
 
 
 def exercise(root, binary):
@@ -79,6 +79,7 @@ def exercise(root, binary):
         build()
     result = dict(refs=refs, compiler=run("go", "version").stdout.strip(),
                   clean_merge_break="new.go:3", repaired=True, negative_control=True)
+    result["provenance"] = provenance(binary, tools=[("go", ["go", "version"])], env=env)
     if not binary:
         return result
 
@@ -113,7 +114,7 @@ def exercise(root, binary):
                 raise RuntimeError(f"evidence mismatch for {branch}: {report}")
         result["transport"] = "compact MCP + CLI"
         result["evidence"] = cli
-        result["binary_sha256"] = hashlib.sha256(binary.read_bytes()).hexdigest()
+        result["binary_sha256"] = result["provenance"]["binary_sha256"]
     finally:
         child.stdin.close()
         child.wait(timeout=15)

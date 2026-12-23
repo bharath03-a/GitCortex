@@ -2,12 +2,47 @@
 
 Run from the repository root with a trusted debug or release binary. Set GCX_BIN to the executable to verify. The scripts require Python 3 and Git. Each creates disposable repositories and sets isolated store and cache roots.
 
+Keep scratch data and evidence in a private directory you own, never in `/tmp` or another shared temporary directory. Point `TMPDIR` and `GCX_STORE_PATH` there so disposable repositories, stores and caches never mix with a personal store:
+
+```sh
+EVIDENCE="$PRIVATE_EVIDENCE_DIR/replay-$(date +%Y%m%d-%H%M%S)"
+mkdir -p "$EVIDENCE/tmp" && chmod 700 "$PRIVATE_EVIDENCE_DIR"
+export TMPDIR="$EVIDENCE/tmp" GCX_STORE_PATH="$EVIDENCE/store"
+```
+
+The scripts override `GCX_STORE_PATH` for their own children. The export only guards against stray manual commands. Then run:
+
 ```sh
 python3 scripts/idle_replay.py "$GCX_BIN" --worktrees 3 --files 100 --seconds 35
-python3 scripts/daemon_gc_replay.py "$GCX_BIN"
+python3 scripts/idle_replay.py "$GCX_BIN" --worktrees 3 --files 100 --seconds 20 --verify > "$EVIDENCE/idle.json"
+python3 scripts/daemon_gc_replay.py "$GCX_BIN" [--timeout 60] > "$EVIDENCE/gc.json"
 python3 scripts/review_fixture.py
 python3 scripts/review_fixture.py --gcx "$GCX_BIN"
 python3 scripts/opencode_smoke.py "$GCX_BIN"
+```
+
+## Provenance and privacy
+
+Each script prints one JSON object. The idle, GC and review scripts include a `provenance` block with the scripts' commit (suffixed `-dirty` when `scripts/` has local changes), platform, Python and Git versions, and, when a binary is given, its `--version` output and SHA-256. The review fixture also records `go version`. The block records digests and versions, never absolute paths. Before you share evidence, still check it for usernames, home directories and private repository names. Never run the replays against a personal store or a private repository.
+
+## Freshness verification
+
+`idle_replay.py --verify` runs before the idle window. It edits `f0.rs` in every checkout, twice. Each MCP session must return its own edit through `search_code` and must not return another checkout's. While an edit is pending, the readiness report must not claim `state: ready` with `working_tree_verified: true`. A verified-ready reply without the edit fails the run. An edit must reach a verified-ready reply within 25 seconds. The `freshness` block reports the slowest view and counts the pending and visible-but-unverified polls. Release 0.8.x runs one daemon per checkout, so the replay requires one serve-lock owner per worktree and reports `daemon_owners`. `git_starts_per_worktree_minute` normalizes Trace2 process starts across window lengths and worktree counts. After verification the replay waits a few seconds before the idle window, so watcher work triggered by the edits is not counted as idle cost.
+
+The check trusts the server's `working_tree_verified` flag. It detects a server that claims verification without serving the edit. It cannot prove the server compared every working-tree file, and a server that never sets the flag fails as not fresh.
+
+`daemon_gc_replay.py` connects one MCP client, disconnects it, and then waits up to `--timeout` seconds (default 60) for the branch GC that runs when the daemon shuts down gracefully. Periodic cleanup during a session waits minutes, so the replay does not depend on it. A build without shutdown GC fails and reports the remaining inventory and the GC-marker state.
+
+## Self-tests
+
+```sh
+python3 -m unittest discover -s scripts
+```
+
+The tests use `scripts/fake_gcx.py`, a minimal stand-in, and need no network. The review fixture test runs offline when Go is installed. Real-binary runs are opt-in:
+
+```sh
+GCX_RUN_REPLAY_TESTS=1 GCX_TEST_BINARY="$GCX_BIN" python3 -m unittest discover -s scripts
 ```
 
 ## Resource interpretation

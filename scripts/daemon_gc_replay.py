@@ -1,16 +1,17 @@
 """Verify automatic GC with an MCP owner and no branch-switch hooks."""
+import argparse
 import json
 import os
 from pathlib import Path
 import subprocess
-import sys
 import tempfile
 import time
 
 from idle_replay import request
+from replay_provenance import provenance
 
 
-def check(binary, root):
+def check(binary, root, timeout=60):
     repo = root / "repo"
     repo.mkdir()
     data = root / "data"
@@ -56,14 +57,23 @@ def check(binary, root):
         client.stdin.close()
         client.wait(timeout=15)
     # Periodic cleanup waits minutes; a short session gets it on daemon shutdown.
-    while not marker.exists() and time.monotonic() - started < 60:
+    while not marker.exists() and time.monotonic() - started < timeout:
         time.sleep(0.5)
     after = names()
     if not marker.exists() or after != ["deadbeef", "main"]:
-        raise RuntimeError(f"unexpected final inventory: {after}")
-    print(json.dumps(dict(before=before, after=after, elapsed=time.monotonic() - started)))
+        raise RuntimeError(f"unexpected final inventory after {timeout}s: {after}, "
+                           f"gc_marker={marker.exists()}")
+    return dict(before=before, after=after, elapsed=time.monotonic() - started,
+                provenance=provenance(binary, env=env))
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("--timeout", type=int, default=60,
+                        help="seconds to wait for branch GC after the daemon shuts down")
+    args = parser.parse_args()
+    if args.timeout < 1:
+        parser.error("timeout must be positive")
     with tempfile.TemporaryDirectory() as folder:
-        check(str(Path(sys.argv[1]).absolute()), Path(folder).resolve())
+        print(json.dumps(check(str(args.binary.absolute()), Path(folder).resolve(), args.timeout)))
