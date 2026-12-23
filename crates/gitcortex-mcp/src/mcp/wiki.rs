@@ -156,7 +156,7 @@ fn strip_doc_markers(doc: &str) -> String {
 }
 
 /// Best-effort language hint from a file path, for fenced code-block tagging.
-fn file_lang(path: &str) -> &'static str {
+pub(crate) fn file_lang(path: &str) -> &'static str {
     let ext = path.rsplit('.').next().unwrap_or("");
     match ext {
         "rs" => "rust",
