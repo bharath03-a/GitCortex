@@ -38,7 +38,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-from bench import load_suite, sha256  # noqa: E402
+from bench import BenchError, load_suite, sha256  # noqa: E402
+import competitor_rounds  # noqa: E402
 from agent_run import (  # noqa: E402
     ArmResult,
     question,
@@ -127,8 +128,19 @@ def codegraph_command(task) -> list[str]:
     name = short_name(task.query or "")
     if task.action == "callers":
         return ["codegraph", "callers", name]
-    # default: "search"
+    if task.action == "tour":
+        return ["codegraph", "files"]
+    if task.action == "subgraph":
+        return ["codegraph", "node", name]
+    if task.action in {"impact", "refactor"}:
+        return ["codegraph", "impact", name]
+    if task.action == "architecture":
+        return ["codegraph", "explore", name]
     return ["codegraph", "query", name]
+
+
+def codegraph_index_command(target: Path) -> list[str]:
+    return ["codegraph", "index", "."] if (target / ".codegraph").exists() else ["codegraph", "init", "."]
 
 
 def load_existing_arms(path: Path) -> dict[str, dict[str, ArmResult]]:
@@ -453,6 +465,41 @@ Question: {q}"""
     return parsed
 
 
+def run_suite_rounds(args: argparse.Namespace) -> int:
+    if args.client != "claude":
+        raise BenchError("pinned-suite rounds support --client claude only")
+    if not args.baseline_trace or args.out is None:
+        raise BenchError("--suite requires --baseline-trace and --out")
+    _, repos, _ = load_suite(args.suite)
+    index_seconds = {}
+    if args.prepare_from is not None:
+        index_seconds = competitor_rounds.prepare_worktrees(repos, args.prepare_from, args.repos_dir, codegraph_index_command)
+    report = competitor_rounds.run_rounds(
+        tool="codegraph",
+        suite_path=args.suite,
+        baseline_sources=args.baseline_trace,
+        gcx_sha=sha256(args.gcx),
+        repos_dir=args.repos_dir,
+        output=args.out,
+        rounds=competitor_rounds.parse_rounds(args.rounds, args.round),
+        task_filter=args.task,
+        command_for=codegraph_command,
+        run_arm=lambda task, repo_dir, log_path: run_codegraph_arm(args.client, task, repo_dir, log_path),
+        meta={
+            "lane": "codegraph",
+            "client": args.client,
+            "client_version": competitor_rounds.tool_version([args.client, "--version"]),
+            # run_codegraph_arm_claude pins its own model.
+            "model": "haiku",
+            "reasoning": "low",
+            "tool_version": competitor_rounds.tool_version(["codegraph", "--version"]),
+            "index_seconds": index_seconds,
+        },
+    )
+    print(json.dumps(report, indent=2))
+    return 0 if report["invalid"] == 0 else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--client", choices=["claude", "codex", "agy"], default="claude")
@@ -462,7 +509,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--model", default=None)
     parser.add_argument("--reasoning", default="low")
     parser.add_argument("--repos-dir", type=Path, default=REPOS_DIR)
+    r1 = parser.add_argument_group("pinned-suite rounds (R1)")
+    r1.add_argument("--suite", type=Path, help="run every task of this pinned suite instead of the legacy big-repos subset")
+    r1.add_argument("--baseline-trace", type=Path, action="append", help="agent_run.py trace(s) with baseline/gcx arms per round; later files win")
+    r1.add_argument("--rounds", type=int, default=1)
+    r1.add_argument("--round", type=int, action="append", help="only rerun these round numbers")
+    r1.add_argument("--task", action="append", help="only run these task ids")
+    r1.add_argument("--prepare-from", type=Path, help="create detached worktrees in --repos-dir from these pinned checkouts and index them")
     args = parser.parse_args(argv)
+    if args.suite is not None:
+        try:
+            return run_suite_rounds(args)
+        except (BenchError, subprocess.CalledProcessError) as error:
+            print(f"codegraph-compare: {error}", file=sys.stderr)
+            return 2
 
     _, _, tasks = load_suite(SUITE_PATH)
     by_id = {t.id: t for t in tasks}

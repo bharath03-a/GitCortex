@@ -120,6 +120,26 @@ python3 tools/agent-bench/agent_run.py --client agy \
 This lane is reported as `agy-mcp` and scores the same required
 final-answer evidence as the Codex and Claude Code lanes.
 
+## Competitor lanes (R1)
+
+`graphify_compare.py` and `codegraph_compare.py` run every task of a pinned
+suite for N rounds when given `--suite`. The competitor arm runs fresh per
+(task, round); the baseline and gcx arms come from the same round of the
+Claude Code lane's `agent_run.py` traces, so only the retrieval tool changes.
+`--prepare-from` makes detached worktrees at the pinned commits (one set per
+tool) and indexes them (`graphify update .`, `codegraph init .`):
+
+```bash
+python3 tools/agent-bench/graphify_compare.py --suite tools/agent-bench/suite.toml \
+  --baseline-trace results/<claude-code-mcp>.agent.jsonl --gcx target/release/gcx \
+  --prepare-from <gcx work>/repos --repos-dir <graphify worktrees> \
+  --rounds 3 --out results/r1-graphify.jsonl
+```
+
+Each sample is appended as it finishes. A competitor arm that errors is kept
+as an invalid sample; rerun it with `--round N --task ID` into a new file.
+Pins live in `competitors.toml`.
+
 ## Unforced lane (do agents choose gcx?)
 
 The lanes above force exactly one gcx call, which proves value *when used*. The
