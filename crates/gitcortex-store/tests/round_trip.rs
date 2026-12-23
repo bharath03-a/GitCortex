@@ -1196,3 +1196,212 @@ fn bare_fact_reconcile_keeps_qualified_sibling_edges() {
         branch::wipe_repo_data(&repo_id).expect("clean test data");
     }
 }
+type EdgeTuple = (String, String, String, Option<u32>, String);
+
+fn sorted_graph(store: &KuzuGraphStore) -> (Vec<Node>, Vec<EdgeTuple>) {
+    let mut nodes = store.list_all_nodes("main").expect("list nodes");
+    nodes.sort_by_key(|n| n.id.as_str());
+    let mut edges = store
+        .list_all_edges("main")
+        .expect("list edges")
+        .into_iter()
+        .map(|e| {
+            (
+                e.src.as_str(),
+                e.dst.as_str(),
+                e.kind.to_string(),
+                e.line,
+                e.confidence.to_string(),
+            )
+        })
+        .collect::<Vec<_>>();
+    edges.sort();
+    (nodes, edges)
+}
+
+#[test]
+fn incremental_rename_matches_fresh_full_index() {
+    let dir_incr = tempfile::tempdir().expect("incr tempdir");
+    let dir_full = tempfile::tempdir().expect("full tempdir");
+    let incr_repo_id = branch::repo_id(dir_incr.path());
+    let full_repo_id = branch::repo_id(dir_full.path());
+    let mut store_incr = KuzuGraphStore::open(dir_incr.path()).expect("open incr");
+    let mut store_full = KuzuGraphStore::open(dir_full.path()).expect("open full");
+
+    let src = make_node("src", NodeKind::Folder, "src", 1);
+    let gone = make_node("gone", NodeKind::Folder, "src/gone", 1);
+    let gone_file = make_node("x.rs", NodeKind::File, "src/gone/x.rs", 1);
+    let file_a = make_node("a.rs", NodeKind::File, "src/a.rs", 1);
+    let file_b = make_node("b.rs", NodeKind::File, "src/b.rs", 1);
+    let old_fn = make_node("old_name", NodeKind::Function, "src/a.rs", 2);
+    let caller = make_node("caller", NodeKind::Function, "src/b.rs", 2);
+    let widget = make_node("Widget", NodeKind::Struct, "src/b.rs", 20);
+    let mut new_fn = make_node("new_name", NodeKind::Function, "src/a.rs", 2);
+    new_fn.metadata.definition.signature = "fn new_name(s: &str)".into();
+    new_fn.metadata.definition.body = "fn new_name(s: &str) {\n\tlet q = 'x'; // \\ \"\n}".into();
+    new_fn.metadata.generic_bounds = vec!["T: Clone".into(), "U: 'static".into()];
+    let contains = |p: &Node, c: &Node| Edge::new(p.id.clone(), c.id.clone(), EdgeKind::Contains);
+
+    store_incr
+        .apply_diff(
+            "main",
+            &GraphDiff {
+                added_nodes: vec![
+                    src.clone(),
+                    gone.clone(),
+                    gone_file.clone(),
+                    file_a.clone(),
+                    file_b.clone(),
+                    old_fn.clone(),
+                    caller.clone(),
+                    widget.clone(),
+                ],
+                added_edges: vec![
+                    contains(&src, &gone),
+                    contains(&gone, &gone_file),
+                    contains(&src, &file_a),
+                    contains(&src, &file_b),
+                    contains(&file_a, &old_fn),
+                    contains(&file_b, &caller),
+                    contains(&file_b, &widget),
+                    Edge::new(caller.id.clone(), widget.id.clone(), EdgeKind::Uses),
+                ],
+                deferred_calls: vec![(caller.id.clone(), "old_name".into(), 3)],
+                ..Default::default()
+            },
+        )
+        .expect("seed");
+
+    // Re-index src/a.rs with `old_name` renamed to `new_name`, delete
+    // src/gone/x.rs, and drop one explicit edge. The re-emitted folder carries
+    // a fresh ID that must remap onto the stored one.
+    let src_reemitted = make_node("src", NodeKind::Folder, "src", 1);
+    store_incr
+        .apply_diff(
+            "main",
+            &GraphDiff {
+                removed_files: vec![PathBuf::from("src/a.rs"), PathBuf::from("src/gone/x.rs")],
+                removed_edges: vec![
+                    (caller.id.clone(), widget.id.clone(), EdgeKind::Uses),
+                    (file_a.id.clone(), old_fn.id.clone(), EdgeKind::Contains),
+                ],
+                added_nodes: vec![src_reemitted.clone(), file_a.clone(), new_fn.clone()],
+                added_edges: vec![
+                    contains(&src_reemitted, &file_a),
+                    contains(&file_a, &new_fn),
+                ],
+                deferred_calls: vec![(new_fn.id.clone(), "caller".into(), 4)],
+                ..Default::default()
+            },
+        )
+        .expect("incremental rename");
+
+    store_full
+        .apply_diff(
+            "main",
+            &GraphDiff {
+                added_nodes: vec![
+                    src.clone(),
+                    file_a.clone(),
+                    file_b.clone(),
+                    new_fn.clone(),
+                    caller.clone(),
+                    widget.clone(),
+                ],
+                added_edges: vec![
+                    contains(&src, &file_a),
+                    contains(&src, &file_b),
+                    contains(&file_a, &new_fn),
+                    contains(&file_b, &caller),
+                    contains(&file_b, &widget),
+                ],
+                deferred_calls: vec![
+                    (caller.id.clone(), "old_name".into(), 3),
+                    (new_fn.id.clone(), "caller".into(), 4),
+                ],
+                ..Default::default()
+            },
+        )
+        .expect("full index");
+
+    let (incr_nodes, incr_edges) = sorted_graph(&store_incr);
+    let (full_nodes, full_edges) = sorted_graph(&store_full);
+    assert_eq!(incr_nodes, full_nodes);
+    assert_eq!(incr_edges, full_edges);
+    let stored_new = incr_nodes
+        .iter()
+        .find(|n| n.id == new_fn.id)
+        .expect("renamed node stored");
+    assert_eq!(
+        stored_new.metadata.definition.body,
+        new_fn.metadata.definition.body
+    );
+    assert!(incr_edges.iter().any(|(s, d, k, ln, _)| {
+        s == &new_fn.id.as_str() && d == &caller.id.as_str() && k == "calls" && *ln == Some(4)
+    }));
+
+    drop(store_incr);
+    drop(store_full);
+    branch::wipe_repo_data(&incr_repo_id).expect("clean incr test data");
+    branch::wipe_repo_data(&full_repo_id).expect("clean full test data");
+}
+
+#[test]
+fn failed_mid_transaction_apply_leaves_store_writable() {
+    let (mut store, dir) = tmp_store();
+    let repo_id = branch::repo_id(dir.path());
+    let existing = make_node("existing", NodeKind::Function, "src/a.rs", 1);
+    let anchor = make_node("anchor", NodeKind::Function, "src/b.rs", 1);
+    store
+        .apply_diff(
+            "main",
+            &GraphDiff {
+                added_nodes: vec![existing.clone(), anchor.clone()],
+                ..Default::default()
+            },
+        )
+        .expect("seed");
+
+    // Re-adding a stored id without replacing its file violates the primary
+    // key inside the node transaction, after the delete transaction commits.
+    let orphan = make_node("orphan", NodeKind::Function, "src/c.rs", 1);
+    store
+        .apply_diff(
+            "main",
+            &GraphDiff {
+                added_nodes: vec![orphan.clone(), existing.clone()],
+                ..Default::default()
+            },
+        )
+        .expect_err("duplicate primary key must fail");
+    assert!(store
+        .lookup_symbol("main", "orphan", false)
+        .expect("read after failure")
+        .is_empty());
+
+    for round in 0..2 {
+        let name = format!("after_failure_{round}");
+        let added = make_node(&name, NodeKind::Function, "src/d.rs", round + 1);
+        store
+            .apply_diff(
+                "main",
+                &GraphDiff {
+                    added_nodes: vec![added.clone()],
+                    added_edges: vec![Edge::new(
+                        added.id.clone(),
+                        anchor.id.clone(),
+                        EdgeKind::Calls,
+                    )],
+                    ..Default::default()
+                },
+            )
+            .expect("apply after a failed apply");
+        assert_eq!(
+            store.find_callers("main", "anchor").expect("callers").len(),
+            round as usize + 1
+        );
+    }
+
+    drop(store);
+    branch::wipe_repo_data(&repo_id).expect("clean test data");
+}

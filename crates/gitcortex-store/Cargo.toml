@@ -14,7 +14,7 @@ categories = ["development-tools", "database"]
 # enables KuzuGraphStore. Disable it (--no-default-features) only when
 # building with the in-memory stub backend for fast unit tests.
 default = ["kuzu-backend"]
-kuzu-backend = ["dep:kuzu"]
+kuzu-backend = ["dep:kuzu", "dep:self_cell"]
 # Stub in-memory backend — no KuzuDB link needed. Useful for CI unit tests
 # that don't need persistence and for future remote-backend experiments.
 memory = []
@@ -25,6 +25,7 @@ directories.workspace = true
 fs2.workspace = true
 gitcortex-core.workspace = true
 kuzu = { workspace = true, optional = true }
+self_cell = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true

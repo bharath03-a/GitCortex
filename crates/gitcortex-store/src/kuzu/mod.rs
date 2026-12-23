@@ -16,7 +16,7 @@ use gitcortex_core::{
         TypeHierarchy,
     },
 };
-use kuzu::{Connection, Database, SystemConfig};
+use kuzu::{Connection, Database, LogicalType, SystemConfig, Value};
 
 use crate::{branch, schema as db_schema};
 
@@ -29,18 +29,20 @@ mod reclaim;
 #[cfg(test)]
 mod schema_cache_tests;
 mod values;
+mod writer;
 
 pub(crate) use compact::verify_live_matches_backup;
 pub use compact::{CompactPhase, CompactReport};
 pub use reclaim::{ReclaimOutcome, ReclaimSkip};
 
 use conv::{edge_kind_from_str, kind_from_str, lang_scope_clause, vis_str};
-use escape::{esc, esc_multiline};
+use escape::esc;
 use queries::{row_to_node, rows_to_nodes, NODE_COLS, NODE_COL_COUNT, SYMBOL_RANK};
 use values::{i64_val, str_val};
+use writer::{s, str_list, struct_rows, Writer, WriterCell};
 
-// Batch sizes for `UNWIND`-based inserts. Nodes carry a (≤16 KB) def_body, so
-// their chunk is kept small to bound query-string size; edges are three ids
+// Batch sizes for `UNWIND $rows` writes. Nodes carry a (≤16 KB) def_body, so
+// their chunk is kept small to bound parameter size; edges are three ids
 // each, so they batch much larger.
 const NODE_INSERT_CHUNK: usize = 128;
 const EDGE_INSERT_CHUNK: usize = 1000;
@@ -60,7 +62,7 @@ struct IncomingEdgeFact {
 /// nodes are detached. The target's source identity lets us reconnect the edge
 /// after the changed file has been parsed into fresh node IDs.
 fn incoming_edges_to_node_ids(
-    conn: &Connection,
+    w: &Writer,
     nt: &str,
     et: &str,
     target_ids: &HashSet<String>,
@@ -73,25 +75,25 @@ fn incoming_edges_to_node_ids(
     let all_ids: Vec<&String> = target_ids.iter().collect();
     let mut preserved = Vec::new();
     for chunk in all_ids.chunks(DEFERRED_CHUNK) {
-        let target_filter = if let [id] = chunk {
-            // Kuzu can look up a literal primary-key equality directly.
-            format!("dst.id = '{}'", esc(id))
+        // Kuzu can look up a primary-key equality directly.
+        let (target_filter, param) = if let [id] = chunk {
+            ("dst.id = $id", ("id", s(id.as_str())))
         } else {
-            let ids = chunk
-                .iter()
-                .map(|id| format!("'{}'", esc(id)))
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("dst.id IN [{ids}]")
+            (
+                "dst.id IN $ids",
+                ("ids", str_list(chunk.iter().map(|id| id.as_str()))),
+            )
         };
-        let mut rows = conn
-            .query(&format!(
+        let mut rows = w.execute(
+            &format!(
                 "MATCH (src:{nt})-[e:{et}]->(dst:{nt}) \
                  WHERE {target_filter} AND dst.kind <> 'folder' \
                  RETURN src.id, src.file, dst.file, dst.qualified_name, dst.kind, \
                         e.kind, e.line, e.confidence"
-            ))
-            .map_err(|e| GitCortexError::Store(format!("capture incoming edges: {e}")))?;
+            ),
+            vec![param],
+            "capture incoming edges",
+        )?;
 
         for row in rows.by_ref() {
             let src_file = str_val(&row[1])?;
@@ -117,7 +119,7 @@ fn incoming_edges_to_node_ids(
 }
 
 fn folder_edges(
-    conn: &Connection,
+    w: &Writer,
     nt: &str,
     et: &str,
     include_folder_to_folder: bool,
@@ -125,13 +127,15 @@ fn folder_edges(
 ) -> Result<HashSet<(String, String, String)>> {
     let mut edges = HashSet::new();
     if include_folder_to_folder {
-        let mut rows = conn
-            .query(&format!(
+        let mut rows = w.execute(
+            &format!(
                 "MATCH (s:{nt})-[e:{et}]->(d:{nt}) \
                  WHERE s.kind = 'folder' AND d.kind = 'folder' \
                  RETURN s.id, d.id, e.kind"
-            ))
-            .map_err(|e| GitCortexError::Store(format!("read folder edges: {e}")))?;
+            ),
+            Vec::new(),
+            "read folder edges",
+        )?;
         for row in rows.by_ref() {
             edges.insert((str_val(&row[0])?, str_val(&row[1])?, str_val(&row[2])?));
         }
@@ -139,18 +143,16 @@ fn folder_edges(
     if !surviving_ids.is_empty() {
         let all_ids: Vec<&String> = surviving_ids.iter().collect();
         for chunk in all_ids.chunks(DEFERRED_CHUNK) {
-            let ids = chunk
-                .iter()
-                .map(|id| format!("'{}'", esc(id)))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let mut rows = conn
-                .query(&format!(
+            let ids = str_list(chunk.iter().map(|id| id.as_str()));
+            let mut rows = w.execute(
+                &format!(
                     "MATCH (s:{nt})-[e:{et}]->(d:{nt}) \
-                     WHERE s.kind = 'folder' AND d.id IN [{ids}] \
+                     WHERE s.kind = 'folder' AND d.id IN $ids \
                      RETURN s.id, d.id, e.kind"
-                ))
-                .map_err(|e| GitCortexError::Store(format!("read surviving folder edges: {e}")))?;
+                ),
+                vec![("ids", ids)],
+                "read surviving folder edges",
+            )?;
             for row in rows.by_ref() {
                 edges.insert((str_val(&row[0])?, str_val(&row[1])?, str_val(&row[2])?));
             }
@@ -160,7 +162,7 @@ fn folder_edges(
 }
 
 fn restore_incoming_edges(
-    conn: &Connection,
+    w: &Writer,
     nt: &str,
     et: &str,
     incoming: &[IncomingEdgeFact],
@@ -185,7 +187,7 @@ fn restore_incoming_edges(
 
     let prior_seen = seen_edges.clone();
     for chunk in incoming.chunks(EDGE_INSERT_CHUNK) {
-        let facts = chunk
+        let facts: Vec<Vec<Value>> = chunk
             .iter()
             .filter_map(|fact| {
                 let key = (
@@ -211,81 +213,108 @@ fn restore_incoming_edges(
                 } else if !seen_edges.insert(edge_key) {
                     return None;
                 }
-                format!(
-                    "{{s:'{}',d:'{}',ek:'{}',ln:{},cf:'{}'}}",
-                    esc(&fact.src_id),
-                    esc(target_id),
-                    esc(&fact.edge_kind),
-                    fact.line,
-                    esc(&fact.confidence),
-                )
-                .into()
+                Some(vec![
+                    s(&fact.src_id),
+                    s(target_id),
+                    s(&fact.edge_kind),
+                    Value::Int64(fact.line),
+                    s(&fact.confidence),
+                ])
             })
-            .collect::<Vec<_>>()
-            .join(", ");
+            .collect();
         if facts.is_empty() {
             continue;
         }
-        conn.query(&format!(
-            "UNWIND [{facts}] AS r \
-             MATCH (src:{nt} {{id: r.s}}), (dst:{nt} {{id: r.d}}) \
-             CREATE (src)-[:{et} {{kind: r.ek, line: r.ln, confidence: r.cf}}]->(dst)"
-        ))
-        .map_err(|e| GitCortexError::Store(format!("restore incoming edges: {e}")))?;
+        let rows = struct_rows(
+            &[
+                ("s", LogicalType::String),
+                ("d", LogicalType::String),
+                ("ek", LogicalType::String),
+                ("ln", LogicalType::Int64),
+                ("cf", LogicalType::String),
+            ],
+            facts,
+        );
+        w.execute(
+            &format!(
+                "UNWIND $rows AS r \
+                 MATCH (src:{nt} {{id: r.s}}), (dst:{nt} {{id: r.d}}) \
+                 CREATE (src)-[:{et} {{kind: r.ek, line: r.ln, confidence: r.cf}}]->(dst)"
+            ),
+            vec![("rows", rows)],
+            "restore incoming edges",
+        )?;
     }
     Ok(())
 }
 
-/// Render a `Node` as a Cypher struct literal `{id:'…', kind:'…', …}` for use
-/// inside an `UNWIND [...] AS r CREATE` batch. String fields are escaped and
-/// single-quoted; bools/ints are emitted bare.
-fn node_struct_literal(node: &Node) -> String {
-    let id = esc(&node.id.as_str());
-    let kind = esc(&node.kind.to_string());
-    let name = esc(&node.name);
-    let qname = esc(&node.qualified_name);
-    let file = esc(node.file.to_string_lossy().as_ref());
-    let sl = node.span.start_line as i64;
-    let el = node.span.end_line as i64;
-    let loc = node.metadata.loc as i64;
-    let vis = esc(&vis_str(&node.metadata.visibility));
-    let m = &node.metadata;
-    let generic_bounds = esc(&m.generic_bounds.join("|"));
-    let annotations = esc(&m.annotations.join("|"));
-    let def_sig = esc_multiline(&m.definition.signature);
-    let def_body = esc_multiline(&m.definition.body);
-    let def_doc = esc_multiline(m.definition.doc_comment.as_deref().unwrap_or(""));
-    let def_start_byte = m.definition.start_byte as i64;
-    let def_end_byte = m.definition.end_byte as i64;
-    let complexity = match m.lld.complexity {
-        Some(c) => c as i64,
-        None => -1i64,
-    };
+const NODE_ROW_FIELDS: [(&str, LogicalType); 25] = [
+    ("id", LogicalType::String),
+    ("kind", LogicalType::String),
+    ("name", LogicalType::String),
+    ("qualified_name", LogicalType::String),
+    ("file", LogicalType::String),
+    ("start_line", LogicalType::Int64),
+    ("end_line", LogicalType::Int64),
+    ("loc", LogicalType::Int64),
+    ("visibility", LogicalType::String),
+    ("is_async", LogicalType::Bool),
+    ("is_unsafe", LogicalType::Bool),
+    ("is_static", LogicalType::Bool),
+    ("is_abstract", LogicalType::Bool),
+    ("is_final", LogicalType::Bool),
+    ("is_property", LogicalType::Bool),
+    ("is_generator", LogicalType::Bool),
+    ("is_const", LogicalType::Bool),
+    ("generic_bounds", LogicalType::String),
+    ("def_signature", LogicalType::String),
+    ("def_body", LogicalType::String),
+    ("def_doc", LogicalType::String),
+    ("def_start_byte", LogicalType::Int64),
+    ("def_end_byte", LogicalType::Int64),
+    ("complexity", LogicalType::Int64),
+    ("annotations", LogicalType::String),
+];
 
-    format!(
-        "{{id:'{id}', kind:'{kind}', name:'{name}', qualified_name:'{qname}', file:'{file}', \
-         start_line:{sl}, end_line:{el}, loc:{loc}, visibility:'{vis}', \
-         is_async:{ia}, is_unsafe:{iu}, is_static:{ist}, is_abstract:{iab}, is_final:{ifi}, \
-         is_property:{ip}, is_generator:{ig}, is_const:{ic}, generic_bounds:'{generic_bounds}', \
-         def_signature:'{def_sig}', def_body:'{def_body}', def_doc:'{def_doc}', \
-         def_start_byte:{def_start_byte}, def_end_byte:{def_end_byte}, \
-         complexity:{complexity}, annotations:'{annotations}'}}",
-        ia = m.is_async,
-        iu = m.is_unsafe,
-        ist = m.is_static,
-        iab = m.is_abstract,
-        ifi = m.is_final,
-        ip = m.is_property,
-        ig = m.is_generator,
-        ic = m.is_const,
-    )
+/// One `UNWIND $rows` struct row for a node, in [`NODE_ROW_FIELDS`] order.
+fn node_row(node: &Node) -> Vec<Value> {
+    let m = &node.metadata;
+    vec![
+        s(node.id.as_str()),
+        s(node.kind.to_string()),
+        s(&node.name),
+        s(&node.qualified_name),
+        s(node.file.to_string_lossy()),
+        Value::Int64(node.span.start_line as i64),
+        Value::Int64(node.span.end_line as i64),
+        Value::Int64(m.loc as i64),
+        s(vis_str(&m.visibility)),
+        Value::Bool(m.is_async),
+        Value::Bool(m.is_unsafe),
+        Value::Bool(m.is_static),
+        Value::Bool(m.is_abstract),
+        Value::Bool(m.is_final),
+        Value::Bool(m.is_property),
+        Value::Bool(m.is_generator),
+        Value::Bool(m.is_const),
+        s(m.generic_bounds.join("|")),
+        s(&m.definition.signature),
+        s(&m.definition.body),
+        s(m.definition.doc_comment.as_deref().unwrap_or("")),
+        Value::Int64(m.definition.start_byte as i64),
+        Value::Int64(m.definition.end_byte as i64),
+        Value::Int64(m.lld.complexity.map(|c| c as i64).unwrap_or(-1)),
+        s(m.annotations.join("|")),
+    ]
 }
 
 /// True when the branch's node table has zero rows (fresh / never indexed).
-fn node_table_is_empty(conn: &Connection, nt: &str) -> Result<bool> {
-    let mut r = conn
-        .query(&format!("MATCH (n:{nt}) RETURN count(n) AS c LIMIT 1"))
-        .map_err(|e| GitCortexError::Store(format!("count nodes: {e}")))?;
+fn node_table_is_empty(w: &Writer, nt: &str) -> Result<bool> {
+    let mut r = w.execute(
+        &format!("MATCH (n:{nt}) RETURN count(n) AS c LIMIT 1"),
+        Vec::new(),
+        "count nodes",
+    )?;
     match r.by_ref().next() {
         Some(row) => match &row[0] {
             kuzu::Value::Int64(n) => Ok(*n == 0),
@@ -296,10 +325,12 @@ fn node_table_is_empty(conn: &Connection, nt: &str) -> Result<bool> {
 }
 
 /// True when the branch's reference-fact table has zero rows.
-fn reference_table_is_empty(conn: &Connection, rt: &str) -> Result<bool> {
-    let mut r = conn
-        .query(&format!("MATCH (ref:{rt}) RETURN count(ref) AS c LIMIT 1"))
-        .map_err(|e| GitCortexError::Store(format!("count refs: {e}")))?;
+fn reference_table_is_empty(w: &Writer, rt: &str) -> Result<bool> {
+    let mut r = w.execute(
+        &format!("MATCH (ref:{rt}) RETURN count(ref) AS c LIMIT 1"),
+        Vec::new(),
+        "count refs",
+    )?;
     match r.by_ref().next() {
         Some(row) => match &row[0] {
             kuzu::Value::Int64(n) => Ok(*n == 0),
@@ -384,14 +415,14 @@ fn bulk_apply(
 const DEFERRED_CHUNK: usize = 500;
 
 fn resolvable_target_ids(
-    conn: &Connection,
+    w: &Writer,
     nt: &str,
     names: &HashSet<String>,
     edge_kind: &EdgeKind,
     scope_clause: &str,
 ) -> Result<HashMap<String, Vec<String>>> {
     let mut by_name: HashMap<String, Vec<String>> =
-        target_candidates(conn, nt, names, edge_kind, scope_clause)?
+        target_candidates(w, nt, names, edge_kind, scope_clause)?
             .into_iter()
             .map(|(name, found)| (name, found.into_iter().map(|(id, _, _)| id).collect()))
             .collect();
@@ -404,7 +435,7 @@ type Candidate = (String, String, NodeKind);
 
 /// Every definition named in `names`, before fan-out limits.
 fn target_candidates(
-    conn: &Connection,
+    w: &Writer,
     nt: &str,
     names: &HashSet<String>,
     edge_kind: &EdgeKind,
@@ -426,18 +457,16 @@ fn target_candidates(
     let all_names: Vec<&String> = names.iter().collect();
     let mut by_name: HashMap<String, Vec<Candidate>> = HashMap::new();
     for chunk in all_names.chunks(DEFERRED_CHUNK) {
-        let name_list = chunk
-            .iter()
-            .map(|name| format!("'{}'", esc(name)))
-            .collect::<Vec<_>>()
-            .join(",");
-        let mut rows = conn
-            .query(&format!(
+        let names = str_list(chunk.iter().map(|name| name.as_str()));
+        let mut rows = w.execute(
+            &format!(
                 "MATCH (tgt:{nt}) \
-                 WHERE tgt.name IN [{name_list}]{kind_and}{scope_clause} \
+                 WHERE tgt.name IN $names{kind_and}{scope_clause} \
                  RETURN tgt.name, tgt.id, tgt.file, tgt.kind"
-            ))
-            .map_err(|e| GitCortexError::Store(format!("resolve deferred candidates: {e}")))?;
+            ),
+            vec![("names", names)],
+            "resolve deferred candidates",
+        )?;
         for row in rows.by_ref() {
             by_name.entry(str_val(&row[0])?).or_default().push((
                 str_val(&row[1])?,
@@ -450,7 +479,7 @@ fn target_candidates(
 }
 
 fn imported_target_names_by_file(
-    conn: &Connection,
+    w: &Writer,
     nt: &str,
     et: &str,
     files: &HashSet<String>,
@@ -461,18 +490,16 @@ fn imported_target_names_by_file(
     let all_files: Vec<&String> = files.iter().collect();
     let mut by_file: HashMap<String, HashSet<String>> = HashMap::new();
     for chunk in all_files.chunks(DEFERRED_CHUNK) {
-        let file_list = chunk
-            .iter()
-            .map(|file| format!("'{}'", esc(file)))
-            .collect::<Vec<_>>()
-            .join(",");
-        let mut rows = conn
-            .query(&format!(
+        let files = str_list(chunk.iter().map(|file| file.as_str()));
+        let mut rows = w.execute(
+            &format!(
                 "MATCH (imp:{nt})-[:{et} {{kind:'imports'}}]->(tgt:{nt}) \
-                 WHERE imp.file IN [{file_list}] \
+                 WHERE imp.file IN $files \
                  RETURN DISTINCT imp.file, tgt.name"
-            ))
-            .map_err(|e| GitCortexError::Store(format!("load file imports: {e}")))?;
+            ),
+            vec![("files", files)],
+            "load file imports",
+        )?;
         for row in rows.by_ref() {
             by_file
                 .entry(str_val(&row[0])?)
@@ -483,10 +510,19 @@ fn imported_target_names_by_file(
     Ok(by_file)
 }
 
+/// Split owned rows into `size`-row batches without cloning them.
+fn chunked<T>(rows: Vec<T>, size: usize) -> impl Iterator<Item = Vec<T>> {
+    let mut rows = rows.into_iter().peekable();
+    std::iter::from_fn(move || {
+        rows.peek()?;
+        Some(rows.by_ref().take(size).collect())
+    })
+}
+
 /// Resolve a batch of deferred cross-file edges via bounded lookup queries and
 /// primary-key edge inserts instead of quadratic Cypher name/import joins.
 fn resolve_deferred_batch(
-    conn: &Connection,
+    w: &Writer,
     nt: &str,
     et: &str,
     pairs: &[(NodeId, String)],
@@ -512,7 +548,7 @@ fn resolve_deferred_batch(
     }
     for (scope_clause, group) in &by_scope {
         let names: HashSet<String> = group.iter().map(|(_, name)| name.clone()).collect();
-        let targets = resolvable_target_ids(conn, nt, &names, &edge_kind, scope_clause)?;
+        let targets = resolvable_target_ids(w, nt, &names, &edge_kind, scope_clause)?;
         if targets.is_empty() {
             continue;
         }
@@ -536,21 +572,22 @@ fn resolve_deferred_batch(
                     .is_some_and(|names| names.contains(tgt_name));
             let conf = if verified { "resolved" } else { "inferred" };
             for tgt_id in tgt_ids {
-                rows.push(format!(
-                    "{{s:'{}',t:'{}',cf:'{conf}'}}",
-                    esc(src),
-                    esc(tgt_id)
-                ));
+                rows.push(vec![s(src), s(tgt_id), s(conf)]);
             }
         }
-        for chunk in rows.chunks(EDGE_INSERT_CHUNK) {
-            let list = chunk.join(",");
-            conn.query(&format!(
-                "UNWIND [{list}] AS r \
-                 MATCH (src:{nt} {{id: r.s}}), (tgt:{nt} {{id: r.t}}) \
-                 CREATE (src)-[:{et} {{kind: '{edge_label}', line: -1, confidence: r.cf}}]->(tgt)"
-            ))
-            .map_err(|e| GitCortexError::Store(format!("batch deferred {edge_label}: {e}")))?;
+        let ctx = format!("batch deferred {edge_label}");
+        let query = format!(
+            "UNWIND $rows AS r \
+             MATCH (src:{nt} {{id: r.s}}), (tgt:{nt} {{id: r.t}}) \
+             CREATE (src)-[:{et} {{kind: '{edge_label}', line: -1, confidence: r.cf}}]->(tgt)"
+        );
+        let fields = [
+            ("s", LogicalType::String),
+            ("t", LogicalType::String),
+            ("cf", LogicalType::String),
+        ];
+        for chunk in chunked(rows, EDGE_INSERT_CHUNK) {
+            w.execute(&query, vec![("rows", struct_rows(&fields, chunk))], &ctx)?;
         }
     }
     Ok(())
@@ -559,7 +596,7 @@ fn resolve_deferred_batch(
 /// Like [`resolve_deferred_batch`] but for `Calls` edges, carrying each call's
 /// source line onto the created edge. Tuples are `(caller_id, callee_name, line)`.
 fn resolve_calls_batch(
-    conn: &Connection,
+    w: &Writer,
     nt: &str,
     et: &str,
     triples: &[(NodeId, String, u32)],
@@ -591,7 +628,7 @@ fn resolve_calls_batch(
             .iter()
             .map(|(src, name, _)| targets_of(src, name).1)
             .collect();
-        let candidates = target_candidates(conn, nt, &names, &EdgeKind::Calls, scope_clause)?;
+        let candidates = target_candidates(w, nt, &names, &EdgeKind::Calls, scope_clause)?;
         if candidates.is_empty() {
             continue;
         }
@@ -620,32 +657,47 @@ fn resolve_calls_batch(
                     .is_some_and(|names| names.contains(&name));
             let conf = if verified { "resolved" } else { "inferred" };
             for tgt_id in tgt_ids {
-                rows.push((esc(src), esc(tgt_id), *line, conf));
+                rows.push(vec![
+                    s(src.as_str()),
+                    s(tgt_id.as_str()),
+                    Value::Int64(i64::from(*line)),
+                    s(conf),
+                ]);
             }
         }
-        for chunk in rows.chunks(EDGE_INSERT_CHUNK) {
-            let query = if let [(src, tgt, line, conf)] = chunk {
-                // Literal IDs let Kuzu use primary-key lookups.
-                format!(
-                    "MATCH (src:{nt} {{id: '{src}'}}), (tgt:{nt} {{id: '{tgt}'}}) \
-                     CREATE (src)-[:{et} {{kind: 'calls', line: {line}, confidence: '{conf}'}}]->(tgt)"
-                )
-            } else {
-                let list = chunk
+        let fields = [
+            ("s", LogicalType::String),
+            ("t", LogicalType::String),
+            ("ln", LogicalType::Int64),
+            ("cf", LogicalType::String),
+        ];
+        for chunk in chunked(rows, EDGE_INSERT_CHUNK) {
+            if let [row] = chunk.as_slice() {
+                // Scalar IDs let Kuzu use primary-key lookups.
+                let params = fields
                     .iter()
-                    .map(|(src, tgt, line, conf)| {
-                        format!("{{s:'{src}',t:'{tgt}',ln:{line},cf:'{conf}'}}")
-                    })
-                    .collect::<Vec<_>>()
-                    .join(",");
-                format!(
-                    "UNWIND [{list}] AS r \
-                     MATCH (src:{nt} {{id: r.s}}), (tgt:{nt} {{id: r.t}}) \
-                     CREATE (src)-[:{et} {{kind: 'calls', line: r.ln, confidence: r.cf}}]->(tgt)"
-                )
-            };
-            conn.query(&query)
-                .map_err(|e| GitCortexError::Store(format!("batch calls: {e}")))?;
+                    .map(|(name, _)| *name)
+                    .zip(row.iter().cloned())
+                    .collect();
+                w.execute(
+                    &format!(
+                        "MATCH (src:{nt} {{id: $s}}), (tgt:{nt} {{id: $t}}) \
+                         CREATE (src)-[:{et} {{kind: 'calls', line: $ln, confidence: $cf}}]->(tgt)"
+                    ),
+                    params,
+                    "batch calls",
+                )?;
+            } else {
+                w.execute(
+                    &format!(
+                        "UNWIND $rows AS r \
+                         MATCH (src:{nt} {{id: r.s}}), (tgt:{nt} {{id: r.t}}) \
+                         CREATE (src)-[:{et} {{kind: 'calls', line: r.ln, confidence: r.cf}}]->(tgt)"
+                    ),
+                    vec![("rows", struct_rows(&fields, chunk))],
+                    "batch calls",
+                )?;
+            }
         }
     }
     Ok(())
@@ -728,70 +780,73 @@ fn reference_facts(diff: &GraphDiff, caller_file: &HashMap<String, String>) -> V
     facts
 }
 
-fn persist_reference_facts(conn: &Connection, rt: &str, facts: &[RawReference]) -> Result<()> {
+fn persist_reference_facts(w: &Writer, rt: &str, facts: &[RawReference]) -> Result<()> {
     let mut seen = HashSet::new();
     let unique = facts
         .iter()
         .filter(|fact| seen.insert(fact.id.clone()))
         .collect::<Vec<_>>();
+    let fields = [
+        ("id", LogicalType::String),
+        ("s", LogicalType::String),
+        ("f", LogicalType::String),
+        ("t", LogicalType::String),
+        ("k", LogicalType::String),
+        ("ln", LogicalType::Int64),
+    ];
     for chunk in unique.chunks(EDGE_INSERT_CHUNK) {
-        let ids = chunk
-            .iter()
-            .map(|fact| format!("'{}'", esc(&fact.id)))
-            .collect::<Vec<_>>()
-            .join(",");
-        conn.query(&format!(
-            "MATCH (ref:{rt}) WHERE ref.id IN [{ids}] DELETE ref"
-        ))
-        .map_err(|e| GitCortexError::Store(format!("replace reference facts: {e}")))?;
+        let ids = str_list(chunk.iter().map(|fact| fact.id.as_str()));
+        w.execute(
+            &format!("MATCH (ref:{rt}) WHERE ref.id IN $ids DELETE ref"),
+            vec![("ids", ids)],
+            "replace reference facts",
+        )?;
         let rows = chunk
             .iter()
             .map(|fact| {
-                format!(
-                    "{{id:'{}',s:'{}',f:'{}',t:'{}',k:'{}',ln:{}}}",
-                    esc(&fact.id),
-                    esc(&fact.src_id),
-                    esc(&fact.src_file),
-                    esc(&fact.target_name),
-                    esc(&fact.kind.to_string()),
-                    fact.line,
-                )
+                vec![
+                    s(&fact.id),
+                    s(&fact.src_id),
+                    s(&fact.src_file),
+                    s(&fact.target_name),
+                    s(fact.kind.to_string()),
+                    Value::Int64(fact.line),
+                ]
             })
-            .collect::<Vec<_>>()
-            .join(",");
-        conn.query(&format!(
-            "UNWIND [{rows}] AS r CREATE (:{rt} {{\
-             id:r.id, src_id:r.s, src_file:r.f, target_name:r.t, kind:r.k, line:r.ln}})"
-        ))
-        .map_err(|e| GitCortexError::Store(format!("insert reference facts: {e}")))?;
+            .collect();
+        w.execute(
+            &format!(
+                "UNWIND $rows AS r CREATE (:{rt} {{\
+                 id:r.id, src_id:r.s, src_file:r.f, target_name:r.t, kind:r.k, line:r.ln}})"
+            ),
+            vec![("rows", struct_rows(&fields, rows))],
+            "insert reference facts",
+        )?;
     }
     Ok(())
 }
 
 fn load_reference_facts(
-    conn: &Connection,
+    w: &Writer,
     rt: &str,
     names: &HashSet<String>,
 ) -> Result<Vec<RawReference>> {
     if names.is_empty() {
         return Ok(Vec::new());
     }
-    let list = names
-        .iter()
-        .map(|name| format!("'{}'", esc(name)))
-        .collect::<Vec<_>>()
-        .join(",");
-    let mut rows = conn
-        .query(&format!(
-            "MATCH (ref:{rt}) WHERE ref.target_name IN [{list}] \
+    let mut rows = w.execute(
+        &format!(
+            "MATCH (ref:{rt}) WHERE ref.target_name IN $names \
              RETURN ref.id, ref.src_id, ref.src_file, ref.target_name, ref.kind, ref.line"
-        ))
-        .map_err(|e| GitCortexError::Store(format!("load reference facts: {e}")))?;
+        ),
+        vec![("names", str_list(names.iter().map(String::as_str)))],
+        "load reference facts",
+    )?;
     let mut facts = Vec::new();
     for row in rows.by_ref() {
         facts.push(reference_from_row(&row)?);
     }
-    with_call_siblings(conn, rt, facts)
+    with_call_siblings(w, rt, facts)
 }
 
 fn reference_from_row(row: &[kuzu::Value]) -> Result<RawReference> {
@@ -809,7 +864,7 @@ fn reference_from_row(row: &[kuzu::Value]) -> Result<RawReference> {
 /// a loaded call fact (`Validate` / `auth.Validate`): clearing one deletes
 /// edges the other owns, so both must re-resolve together.
 fn with_call_siblings(
-    conn: &Connection,
+    w: &Writer,
     rt: &str,
     mut facts: Vec<RawReference>,
 ) -> Result<Vec<RawReference>> {
@@ -818,22 +873,23 @@ fn with_call_siblings(
         .filter(|fact| fact.kind == EdgeKind::Calls)
         .map(|fact| (fact.src_id.clone(), fact.target().1.to_owned()))
         .collect();
-    let sources: Vec<String> = leaves
+    let sources: Vec<&str> = leaves
         .iter()
-        .map(|(src, _)| format!("'{}'", esc(src)))
+        .map(|(src, _)| src.as_str())
         .collect::<HashSet<_>>()
         .into_iter()
         .collect();
     let mut seen: HashSet<String> = facts.iter().map(|fact| fact.id.clone()).collect();
     let calls = esc(&EdgeKind::Calls.to_string());
     for chunk in sources.chunks(DEFERRED_CHUNK) {
-        let list = chunk.join(",");
-        let mut rows = conn
-            .query(&format!(
-                "MATCH (ref:{rt}) WHERE ref.src_id IN [{list}] AND ref.kind = '{calls}' \
+        let mut rows = w.execute(
+            &format!(
+                "MATCH (ref:{rt}) WHERE ref.src_id IN $ids AND ref.kind = '{calls}' \
                  RETURN ref.id, ref.src_id, ref.src_file, ref.target_name, ref.kind, ref.line"
-            ))
-            .map_err(|e| GitCortexError::Store(format!("load sibling reference facts: {e}")))?;
+            ),
+            vec![("ids", str_list(chunk.iter().copied()))],
+            "load sibling reference facts",
+        )?;
         for row in rows.by_ref() {
             let fact = reference_from_row(&row)?;
             let sibling = leaves.contains(&(fact.src_id.clone(), fact.target().1.to_owned()));
@@ -846,14 +902,14 @@ fn with_call_siblings(
 }
 
 fn reconcile_reference_names(
-    conn: &Connection,
+    w: &Writer,
     nt: &str,
     et: &str,
     rt: &str,
     names: &HashSet<String>,
 ) -> Result<()> {
-    let facts = load_reference_facts(conn, rt, names)?;
-    reconcile_reference_facts(conn, nt, et, facts)
+    let facts = load_reference_facts(w, rt, names)?;
+    reconcile_reference_facts(w, nt, et, facts)
 }
 
 /// Reconcile only the references emitted by updated files plus stored
@@ -861,32 +917,27 @@ fn reconcile_reference_names(
 /// actually changed. Unchanged callers targeting unchanged definitions are
 /// invariant and do not need global re-reconciliation.
 fn reconcile_incremental_references(
-    conn: &Connection,
+    w: &Writer,
     nt: &str,
     et: &str,
     rt: &str,
     new_facts: &[RawReference],
     changed_def_names: &HashSet<String>,
 ) -> Result<()> {
-    let mut facts = load_reference_facts(conn, rt, changed_def_names)?;
+    let mut facts = load_reference_facts(w, rt, changed_def_names)?;
     let mut seen: HashSet<String> = facts.iter().map(|fact| fact.id.clone()).collect();
     for fact in new_facts {
         if seen.insert(fact.id.clone()) {
             facts.push(fact.clone());
         }
     }
-    reconcile_reference_facts(conn, nt, et, facts)
+    reconcile_reference_facts(w, nt, et, facts)
 }
 
 /// Delete edges a fact set will re-resolve: same source, kind and target name;
 /// a package-qualified call only clears targets inside that package, so a
 /// same-named parser-direct local call survives.
-fn clear_resolved_references(
-    conn: &Connection,
-    nt: &str,
-    et: &str,
-    facts: &[RawReference],
-) -> Result<()> {
+fn clear_resolved_references(w: &Writer, nt: &str, et: &str, facts: &[RawReference]) -> Result<()> {
     let mut seen: HashSet<(String, String, String, Option<String>)> = HashSet::new();
     let mut by_name = Vec::new();
     let mut by_package = Vec::new();
@@ -901,73 +952,95 @@ fn clear_resolved_references(
         )) {
             continue;
         }
-        let src = esc(&fact.src_id);
-        let name = esc(name);
-        let kind = esc(&kind);
+        let mut row = vec![s(&fact.src_id), s(name), s(kind)];
         if let Some(package) = package {
-            let package = esc(package);
-            by_package.push(format!("{{s:'{src}',t:'{name}',k:'{kind}',p:'{package}'}}"));
+            row.push(s(package));
+            by_package.push(row);
         } else {
-            by_name.push((src, name, kind));
+            by_name.push(row);
         }
     }
-    for chunk in by_name.chunks(EDGE_INSERT_CHUNK) {
-        let query = if let [(src, name, kind)] = chunk {
-            format!(
-                "MATCH (src:{nt} {{id: '{src}'}})-[e:{et}]->(dst:{nt}) \
-                 WHERE dst.name = '{name}' AND e.kind = '{kind}' DELETE e"
-            )
-        } else {
-            let rows = chunk
+    let name_fields = [
+        ("s", LogicalType::String),
+        ("t", LogicalType::String),
+        ("k", LogicalType::String),
+    ];
+    for chunk in chunked(by_name, EDGE_INSERT_CHUNK) {
+        if let [row] = chunk.as_slice() {
+            let params = name_fields
                 .iter()
-                .map(|(src, name, kind)| format!("{{s:'{src}',t:'{name}',k:'{kind}'}}"))
-                .collect::<Vec<_>>()
-                .join(",");
-            format!(
-                "UNWIND [{rows}] AS r \
-                 MATCH (src:{nt} {{id: r.s}})-[e:{et}]->(dst:{nt}) \
-                 WHERE dst.name = r.t AND e.kind = r.k DELETE e"
-            )
-        };
-        conn.query(&query)
-            .map_err(|e| GitCortexError::Store(format!("clear resolved references: {e}")))?;
+                .map(|(name, _)| *name)
+                .zip(row.iter().cloned())
+                .collect();
+            w.execute(
+                &format!(
+                    "MATCH (src:{nt} {{id: $s}})-[e:{et}]->(dst:{nt}) \
+                     WHERE dst.name = $t AND e.kind = $k DELETE e"
+                ),
+                params,
+                "clear resolved references",
+            )?;
+        } else {
+            w.execute(
+                &format!(
+                    "UNWIND $rows AS r \
+                     MATCH (src:{nt} {{id: r.s}})-[e:{et}]->(dst:{nt}) \
+                     WHERE dst.name = r.t AND e.kind = r.k DELETE e"
+                ),
+                vec![("rows", struct_rows(&name_fields, chunk))],
+                "clear resolved references",
+            )?;
+        }
     }
+    let package_fields = [
+        ("s", LogicalType::String),
+        ("t", LogicalType::String),
+        ("k", LogicalType::String),
+        ("p", LogicalType::String),
+    ];
     let mut doomed = Vec::new();
-    for chunk in by_package.chunks(EDGE_INSERT_CHUNK) {
-        let rows = chunk.join(",");
-        let mut found = conn
-            .query(&format!(
-                "UNWIND [{rows}] AS r \
+    for chunk in chunked(by_package, EDGE_INSERT_CHUNK) {
+        let mut found = w.execute(
+            &format!(
+                "UNWIND $rows AS r \
                  MATCH (src:{nt} {{id: r.s}})-[e:{et}]->(dst:{nt}) \
                  WHERE dst.name = r.t AND e.kind = r.k \
                  RETURN DISTINCT src.id, dst.id, e.kind, dst.file, r.p"
-            ))
-            .map_err(|e| GitCortexError::Store(format!("find qualified references: {e}")))?;
+            ),
+            vec![("rows", struct_rows(&package_fields, chunk))],
+            "find qualified references",
+        )?;
         for row in found.by_ref() {
             if file_in_package_dir(&str_val(&row[3])?, &str_val(&row[4])?) {
-                doomed.push(format!(
-                    "{{s:'{}',d:'{}',k:'{}'}}",
-                    esc(&str_val(&row[0])?),
-                    esc(&str_val(&row[1])?),
-                    esc(&str_val(&row[2])?),
-                ));
+                doomed.push(vec![
+                    s(str_val(&row[0])?),
+                    s(str_val(&row[1])?),
+                    s(str_val(&row[2])?),
+                ]);
             }
         }
     }
-    for chunk in doomed.chunks(EDGE_INSERT_CHUNK) {
-        let rows = chunk.join(",");
-        conn.query(&format!(
-            "UNWIND [{rows}] AS r \
-             MATCH (src:{nt} {{id: r.s}})-[e:{et}]->(dst:{nt} {{id: r.d}}) \
-             WHERE e.kind = r.k DELETE e"
-        ))
-        .map_err(|e| GitCortexError::Store(format!("clear qualified references: {e}")))?;
+    let doomed_fields = [
+        ("s", LogicalType::String),
+        ("d", LogicalType::String),
+        ("k", LogicalType::String),
+    ];
+    for chunk in chunked(doomed, EDGE_INSERT_CHUNK) {
+        w.execute(
+            &format!(
+                "UNWIND $rows AS r \
+                 MATCH (src:{nt} {{id: r.s}})-[e:{et}]->(dst:{nt} {{id: r.d}}) \
+                 WHERE e.kind = r.k DELETE e"
+            ),
+            vec![("rows", struct_rows(&doomed_fields, chunk))],
+            "clear qualified references",
+        )?;
     }
     Ok(())
 }
 
 fn reconcile_reference_facts(
-    conn: &Connection,
+    w: &Writer,
     nt: &str,
     et: &str,
     facts: Vec<RawReference>,
@@ -976,7 +1049,7 @@ fn reconcile_reference_facts(
         return Ok(());
     }
 
-    clear_resolved_references(conn, nt, et, &facts)?;
+    clear_resolved_references(w, nt, et, &facts)?;
 
     let caller_file = facts
         .iter()
@@ -999,7 +1072,7 @@ fn reconcile_reference_facts(
     }
 
     let caller_files: HashSet<String> = caller_file.values().cloned().collect();
-    let mut imported_by_file = imported_target_names_by_file(conn, nt, et, &caller_files)?;
+    let mut imported_by_file = imported_target_names_by_file(w, nt, et, &caller_files)?;
 
     // Imports must exist before other relationships are classified as
     // import-verified (`Resolved`). Newly resolved imports are merged into
@@ -1007,7 +1080,7 @@ fn reconcile_reference_facts(
     // intra-transaction edge visibility.
     if let Some(imports) = by_kind.remove(&EdgeKind::Imports) {
         resolve_deferred_batch(
-            conn,
+            w,
             nt,
             et,
             &imports,
@@ -1016,7 +1089,7 @@ fn reconcile_reference_facts(
             &mut imported_by_file,
         )?;
     }
-    resolve_calls_batch(conn, nt, et, &calls, &caller_file, &imported_by_file)?;
+    resolve_calls_batch(w, nt, et, &calls, &caller_file, &imported_by_file)?;
     for kind in [
         EdgeKind::Uses,
         EdgeKind::Implements,
@@ -1027,18 +1100,480 @@ fn reconcile_reference_facts(
         EdgeKind::HandledBy,
     ] {
         if let Some(pairs) = by_kind.remove(&kind) {
-            resolve_deferred_batch(
-                conn,
-                nt,
-                et,
-                &pairs,
-                &caller_file,
-                kind,
-                &mut imported_by_file,
-            )?;
+            resolve_deferred_batch(w, nt, et, &pairs, &caller_file, kind, &mut imported_by_file)?;
         }
     }
     Ok(())
+}
+
+/// `n.id` filter for one chunk: a scalar equality keeps Kuzu's primary-key
+/// lookup for the common single-id case.
+fn id_filter<'a>(
+    mut ids: impl ExactSizeIterator<Item = &'a str>,
+) -> (&'static str, (&'static str, Value)) {
+    if ids.len() == 1 {
+        if let Some(id) = ids.next() {
+            return ("n.id = $id", ("id", s(id)));
+        }
+    }
+    ("n.id IN $ids", ("ids", str_list(ids)))
+}
+
+/// Incremental `apply_diff` against a non-empty branch, on the persistent
+/// writer. Callers must call [`Writer::recover_after_error`] on failure.
+fn apply_incremental(
+    w: &Writer,
+    tables: bulk::BranchTables<'_>,
+    diff: &GraphDiff,
+    skip_reference_work: bool,
+    new_reference_facts: &[RawReference],
+) -> Result<()> {
+    let bulk::BranchTables {
+        nodes: nt,
+        edges: et,
+        refs: rt,
+    } = tables;
+    let replaced_files: HashSet<String> = diff
+        .removed_files
+        .iter()
+        .map(|file| file.to_string_lossy().into_owned())
+        .collect();
+    let mut before_defs: HashSet<(String, String, String, String)> = HashSet::new();
+    let mut before_file_ids: HashSet<String> = HashSet::new();
+    if !replaced_files.is_empty() {
+        let mut rows = w.execute(
+            &format!(
+                "MATCH (node:{nt}) WHERE node.file IN $files AND node.kind <> 'folder' \
+                 RETURN node.id, node.name, node.kind, node.file"
+            ),
+            vec![("files", str_list(replaced_files.iter().map(String::as_str)))],
+            "capture replaced defs",
+        )?;
+        for row in rows.by_ref() {
+            let id = str_val(&row[0])?;
+            before_file_ids.insert(id.clone());
+            before_defs.insert((id, str_val(&row[1])?, str_val(&row[2])?, str_val(&row[3])?));
+        }
+    }
+    let explicit_removed_ids: HashSet<String> =
+        diff.removed_node_ids.iter().map(NodeId::as_str).collect();
+    if !skip_reference_work && !diff.removed_node_ids.is_empty() {
+        let mut rows = w.execute(
+            &format!(
+                "MATCH (node:{nt}) WHERE node.id IN $ids AND node.kind <> 'folder' \
+                 RETURN node.id, node.name, node.kind, node.file"
+            ),
+            vec![(
+                "ids",
+                str_list(diff.removed_node_ids.iter().map(NodeId::as_str)),
+            )],
+            "capture removed defs",
+        )?;
+        for row in rows.by_ref() {
+            before_defs.insert((
+                str_val(&row[0])?,
+                str_val(&row[1])?,
+                str_val(&row[2])?,
+                str_val(&row[3])?,
+            ));
+        }
+    }
+    let mut after_defs: HashSet<(String, String, String, String)> = HashSet::new();
+    let mut added_non_folder_ids: HashSet<String> = HashSet::new();
+    let mut added_qname_counts: HashMap<(String, String, String), usize> = HashMap::new();
+    for node in &diff.added_nodes {
+        if node.kind == NodeKind::Folder {
+            continue;
+        }
+        let id = node.id.as_str();
+        if !added_non_folder_ids.insert(id.clone()) {
+            continue;
+        }
+        let file_str = node.file.to_string_lossy().into_owned();
+        let kind_str = node.kind.to_string();
+        *added_qname_counts
+            .entry((
+                file_str.clone(),
+                node.qualified_name.clone(),
+                kind_str.clone(),
+            ))
+            .or_default() += 1;
+        after_defs.insert((id, node.name.clone(), kind_str, file_str));
+    }
+
+    // Nodes in `replaced_files` whose stable NodeId still appears in
+    // `diff.added_nodes` are updated in-place instead of deleted and
+    // recreated. That keeps all incoming edges from unchanged files intact
+    // in O(1) work instead of deleting and re-inserting thousands of hub edges.
+    let surviving_ids: HashSet<String> = before_file_ids
+        .iter()
+        .filter(|id| added_non_folder_ids.contains(*id) && !explicit_removed_ids.contains(*id))
+        .cloned()
+        .collect();
+    let removed_file_node_ids: HashSet<String> = before_file_ids
+        .iter()
+        .filter(|id| !surviving_ids.contains(*id))
+        .cloned()
+        .collect();
+    let incoming_edges =
+        incoming_edges_to_node_ids(w, nt, et, &removed_file_node_ids, &replaced_files)?;
+
+    let mut changed_def_names: HashSet<String> = before_defs
+        .symmetric_difference(&after_defs)
+        .flat_map(|(_, name, _, file)| reference_names(file, name))
+        .collect();
+    // If any replaced file has duplicate (file, qualified_name, kind) nodes,
+    // `restore_incoming_edges` skips them; include their names so reconciliation
+    // re-evaluates unchanged callers from stored reference facts.
+    for node in &diff.added_nodes {
+        if node.kind == NodeKind::Folder {
+            continue;
+        }
+        let key = (
+            node.file.to_string_lossy().into_owned(),
+            node.qualified_name.clone(),
+            node.kind.to_string(),
+        );
+        if added_qname_counts.get(&key).copied().unwrap_or(0) > 1 {
+            changed_def_names.extend(reference_names(&key.0, &node.name));
+        }
+    }
+
+    // Transaction 1: commit all deletes first.
+    // KuzuDB has a quirk where DELETE + CREATE in the same transaction
+    // can produce NULL for the last STRING column in newly created nodes.
+    // Splitting into separate transactions avoids this.
+    w.begin("begin delete transaction")?;
+
+    if !skip_reference_work {
+        for chunk in replaced_files
+            .iter()
+            .collect::<Vec<_>>()
+            .chunks(DEFERRED_CHUNK)
+        {
+            w.execute(
+                &format!("MATCH (ref:{rt}) WHERE ref.src_file IN $files DELETE ref"),
+                vec![("files", str_list(chunk.iter().map(|file| file.as_str())))],
+                "delete stale reference facts",
+            )?;
+        }
+        for chunk in diff.removed_node_ids.chunks(DEFERRED_CHUNK) {
+            w.execute(
+                &format!("MATCH (ref:{rt}) WHERE ref.src_id IN $ids DELETE ref"),
+                vec![("ids", str_list(chunk.iter().map(NodeId::as_str)))],
+                "delete removed-source references",
+            )?;
+        }
+    }
+
+    // 1. Every non-folder source in a replaced file was captured above.
+    // Delete its outgoing edges together with those of explicitly
+    // removed nodes so we visit each source only once.
+    let mut outgoing_ids: Vec<_> = before_file_ids.union(&explicit_removed_ids).collect();
+    outgoing_ids.sort_unstable();
+    for chunk in outgoing_ids.chunks(DEFERRED_CHUNK) {
+        let (source_filter, param) = id_filter(chunk.iter().map(|id| id.as_str()));
+        w.execute(
+            &format!("MATCH (n:{nt})-[e:{et}]->(:{nt}) WHERE {source_filter} DELETE e"),
+            vec![param],
+            "delete outgoing edges",
+        )?;
+    }
+
+    // 2. Delete actually-removed nodes (deleted symbols/files plus explicit
+    //    `removed_node_ids`). Delete incident edges explicitly before
+    //    deleting the nodes to avoid KuzuDB 0.11.3's `DETACH DELETE`
+    //    `deleted == reverseDeleted` assertion on dense graphs.
+    let mut nodes_to_delete: Vec<String> = removed_file_node_ids
+        .union(&explicit_removed_ids)
+        .cloned()
+        .collect();
+    nodes_to_delete.sort();
+    for chunk in nodes_to_delete.chunks(DEFERRED_CHUNK) {
+        let (target_filter, param) = id_filter(chunk.iter().map(String::as_str));
+        w.execute(
+            &format!("MATCH (:{nt})-[e:{et}]->(n:{nt}) WHERE {target_filter} DELETE e"),
+            vec![param.clone()],
+            "delete node incoming edges",
+        )?;
+        w.execute(
+            &format!("MATCH (n:{nt}) WHERE {target_filter} DELETE n"),
+            vec![param],
+            "delete nodes",
+        )?;
+    }
+
+    // 2b. Prune ancestor Folder nodes of removed files that have no remaining
+    //     child file or live subfolder via Contains (bottom-up).
+    let mut candidate_folders: Vec<String> = diff
+        .removed_files
+        .iter()
+        .flat_map(|file| file.ancestors().skip(1))
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| dir.to_string_lossy().into_owned())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    candidate_folders.sort_by_key(|dir| std::cmp::Reverse(dir.len()));
+    for dir in &candidate_folders {
+        let mut rows = w.execute(
+            &format!(
+                "MATCH (f:{nt}) WHERE f.file = $dir AND f.kind = 'folder' \
+                 AND NOT EXISTS {{ \
+                     MATCH (f)-[:{et} {{kind: 'contains'}}]->(child:{nt}) \
+                     WHERE child.kind = 'file' OR child.kind = 'folder' \
+                 }} \
+                 RETURN f.id"
+            ),
+            vec![("dir", s(dir.as_str()))],
+            "find empty folder",
+        )?;
+        let mut empty_ids = Vec::new();
+        for row in rows.by_ref() {
+            empty_ids.push(str_val(&row[0])?);
+        }
+        for id in empty_ids {
+            w.execute(
+                &format!("MATCH (f:{nt}) WHERE f.id = $id DETACH DELETE f"),
+                vec![("id", s(id))],
+                "delete empty folder",
+            )?;
+        }
+    }
+
+    // 3. Remove explicit edges.
+    for (src, dst, kind) in &diff.removed_edges {
+        w.execute(
+            &format!(
+                "MATCH (s:{nt})-[e:{et}]->(d:{nt}) \
+                 WHERE s.id = $s AND d.id = $d AND e.kind = $k \
+                 DELETE e"
+            ),
+            vec![
+                ("s", s(src.as_str())),
+                ("d", s(dst.as_str())),
+                ("k", s(kind.to_string())),
+            ],
+            "delete edge",
+        )?;
+    }
+
+    w.commit("commit deletes")?;
+
+    // Build a remap table: for each Folder node in the diff, if a folder at
+    // that path already exists in the DB, reuse its ID so that existing
+    // Contains edges to sibling files are preserved.
+    // One batch query instead of one query per folder.
+    let mut id_remap: HashMap<String, String> = HashMap::new();
+    let folder_nodes: Vec<&Node> = diff
+        .added_nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::Folder)
+        .collect();
+    if !folder_nodes.is_empty() {
+        let paths = str_list(folder_nodes.iter().map(|n| n.file.to_string_lossy()));
+        let mut rows = w.execute(
+            &format!(
+                "MATCH (n:{nt}) WHERE n.file IN $paths AND n.kind = 'folder' \
+                 RETURN n.file, n.id"
+            ),
+            vec![("paths", paths)],
+            "find existing folders",
+        )?;
+        let mut existing_by_path: HashMap<String, String> = HashMap::new();
+        for row in rows.by_ref() {
+            if let (Ok(file), Ok(id)) = (str_val(&row[0]), str_val(&row[1])) {
+                existing_by_path.insert(file, id);
+            }
+        }
+        for node in &folder_nodes {
+            let path_str = node.file.to_string_lossy().into_owned();
+            if let Some(existing_id) = existing_by_path.get(&path_str) {
+                tracing::debug!("folder remap: {} → {}", node.file.display(), existing_id);
+                id_remap.insert(node.id.as_str().to_owned(), existing_id.clone());
+            }
+        }
+    }
+
+    // Transaction 2: insert genuinely new nodes and update surviving nodes
+    // in-place. Deduplicate by ID first so a rename delta (or any other case
+    // producing the same NodeId twice) never hits a PK violation.
+    w.begin("begin node insert transaction")?;
+
+    let mut seen_node_ids: HashSet<String> = HashSet::new();
+    let mut create_rows: Vec<Vec<Value>> = Vec::new();
+    let mut update_rows: Vec<Vec<Value>> = Vec::new();
+    for node in &diff.added_nodes {
+        let id = node.id.as_str();
+        if !seen_node_ids.insert(id.clone()) || id_remap.contains_key(&id) {
+            continue;
+        }
+        if surviving_ids.contains(&id) {
+            update_rows.push(node_row(node));
+        } else {
+            create_rows.push(node_row(node));
+        }
+    }
+
+    let insert_nodes = format!(
+        "UNWIND $rows AS r \
+             CREATE (:{nt} {{\
+                id: r.id, kind: r.kind, name: r.name, \
+                qualified_name: r.qualified_name, file: r.file, \
+                start_line: r.start_line, end_line: r.end_line, loc: r.loc, \
+                visibility: r.visibility, is_async: r.is_async, is_unsafe: r.is_unsafe, \
+                is_static: r.is_static, is_abstract: r.is_abstract, is_final: r.is_final, \
+                is_property: r.is_property, is_generator: r.is_generator, is_const: r.is_const, \
+                generic_bounds: r.generic_bounds, \
+                def_signature: r.def_signature, def_body: r.def_body, def_doc: r.def_doc, \
+                def_start_byte: r.def_start_byte, def_end_byte: r.def_end_byte, \
+                complexity: r.complexity, annotations: r.annotations\
+             }})"
+    );
+    for chunk in chunked(create_rows, NODE_INSERT_CHUNK) {
+        w.execute(
+            &insert_nodes,
+            vec![("rows", struct_rows(&NODE_ROW_FIELDS, chunk))],
+            "batch insert nodes",
+        )?;
+    }
+
+    let update_nodes = format!(
+            "UNWIND $rows AS r \
+             MATCH (n:{nt} {{id: r.id}}) \
+             SET n.kind = r.kind, n.name = r.name, \
+                 n.qualified_name = r.qualified_name, n.file = r.file, \
+                 n.start_line = r.start_line, n.end_line = r.end_line, n.loc = r.loc, \
+                 n.visibility = r.visibility, n.is_async = r.is_async, n.is_unsafe = r.is_unsafe, \
+                 n.is_static = r.is_static, n.is_abstract = r.is_abstract, n.is_final = r.is_final, \
+                 n.is_property = r.is_property, n.is_generator = r.is_generator, n.is_const = r.is_const, \
+                 n.generic_bounds = r.generic_bounds, \
+                 n.def_signature = r.def_signature, n.def_body = r.def_body, n.def_doc = r.def_doc, \
+                 n.def_start_byte = r.def_start_byte, n.def_end_byte = r.def_end_byte, \
+                 n.complexity = r.complexity, n.annotations = r.annotations"
+        );
+    for chunk in chunked(update_rows, NODE_INSERT_CHUNK) {
+        w.execute(
+            &update_nodes,
+            vec![("rows", struct_rows(&NODE_ROW_FIELDS, chunk))],
+            "batch update nodes",
+        )?;
+    }
+
+    // Commit node inserts/updates so the edge MATCH queries in step 3 see them.
+    w.commit("commit nodes")?;
+
+    // Transaction 3: insert edges and resolve deferred references.
+    w.begin("begin edge transaction")?;
+
+    // 4. Insert new edges. Deduplicate by (src,dst,kind) to avoid creating
+    //    parallel edges. Remap folder IDs to existing DB nodes where applicable.
+    //    MATCH yields nothing for missing endpoints → skip silently.
+    let mut seen_edges: HashSet<(String, String, String)> = HashSet::new();
+    let needs_surviving_folder_edges = !surviving_ids.is_empty()
+        && diff.added_edges.iter().any(|edge| {
+            surviving_ids.contains(&edge.dst.as_str())
+                // With no folder writes, a source just written by this batch
+                // cannot have the folder kind read by folder_edges.
+                && (!folder_nodes.is_empty() || !seen_node_ids.contains(&edge.src.as_str()))
+        });
+    let stored_folder_edges = if !id_remap.is_empty() || needs_surviving_folder_edges {
+        folder_edges(w, nt, et, !id_remap.is_empty(), &surviving_ids)?
+    } else {
+        HashSet::new()
+    };
+    let resolved = |id: String| id_remap.get(&id).cloned().unwrap_or(id);
+    let edge_rows = diff
+        .added_edges
+        .iter()
+        .filter(|e| {
+            // Folders outlive updates, so their edges to each other can too.
+            !stored_folder_edges.contains(&(
+                resolved(e.src.as_str()),
+                resolved(e.dst.as_str()),
+                e.kind.to_string(),
+            ))
+        })
+        .filter(|e| {
+            let key = (
+                e.src.as_str().to_owned(),
+                e.dst.as_str().to_owned(),
+                e.kind.to_string(),
+            );
+            if e.kind == EdgeKind::Calls {
+                seen_edges.insert(key);
+                true
+            } else {
+                seen_edges.insert(key)
+            }
+        })
+        .map(|edge| {
+            let line = edge.line.map(|l| l as i64).unwrap_or(-1);
+            vec![
+                s(resolved(edge.src.as_str())),
+                s(resolved(edge.dst.as_str())),
+                s(edge.kind.to_string()),
+                Value::Int64(line),
+                s(edge.confidence.to_string()),
+            ]
+        })
+        .collect::<Vec<_>>();
+
+    let edge_fields = [
+        ("s", LogicalType::String),
+        ("d", LogicalType::String),
+        ("k", LogicalType::String),
+        ("ln", LogicalType::Int64),
+        ("cf", LogicalType::String),
+    ];
+    if let [row] = edge_rows.as_slice() {
+        // Scalar IDs let Kuzu use primary-key lookups for both endpoints.
+        let params = edge_fields
+            .iter()
+            .map(|(name, _)| *name)
+            .zip(row.iter().cloned())
+            .collect();
+        w.execute(
+            &format!(
+                "MATCH (s:{nt} {{id: $s}}), (d:{nt} {{id: $d}}) \
+                 CREATE (s)-[:{et} {{kind: $k, line: $ln, confidence: $cf}}]->(d)"
+            ),
+            params,
+            "insert edge",
+        )?;
+    } else {
+        // Both forms skip edges if either endpoint produces no MATCH row.
+        let query = format!(
+            "UNWIND $rows AS r \
+             MATCH (s:{nt} {{id: r.s}}), (d:{nt} {{id: r.d}}) \
+             CREATE (s)-[:{et} {{kind: r.k, line: r.ln, confidence: r.cf}}]->(d)"
+        );
+        for chunk in chunked(edge_rows, EDGE_INSERT_CHUNK) {
+            w.execute(
+                &query,
+                vec![("rows", struct_rows(&edge_fields, chunk))],
+                "batch insert edges",
+            )?;
+        }
+    }
+
+    restore_incoming_edges(
+        w,
+        nt,
+        et,
+        &incoming_edges,
+        &diff.added_nodes,
+        &mut seen_edges,
+    )?;
+
+    // Persist raw name references and reconcile references emitted by the
+    // updated files plus unchanged callers whose target definitions changed.
+    if !skip_reference_work {
+        persist_reference_facts(w, rt, new_reference_facts)?;
+        reconcile_incremental_references(w, nt, et, rt, new_reference_facts, &changed_def_names)?;
+    }
+
+    w.commit("commit edges")
 }
 
 // ── KuzuGraphStore ────────────────────────────────────────────────────────────
@@ -1056,10 +1591,11 @@ pub struct BranchGcReport {
 /// Local KuzuDB-backed implementation of [`GraphStore`].
 ///
 /// One database file per repo (`graph.kuzu`), with per-branch node/edge tables
-/// inside it. A fresh `Connection` is created for each operation so we avoid
-/// the self-referential lifetime that `Mutex<Connection<'db>>` would require.
+/// inside it. Reads open a fresh `Connection` per operation; incremental writes
+/// reuse one persistent [`Writer`] so its prepared statements survive between
+/// `apply_diff` calls.
 pub struct KuzuGraphStore {
-    db: Database,
+    db: WriterCell,
     repo_id: String,
     /// Cache of sanitized branch keys already persisted in `branches.json` so
     /// read queries do not rewrite the registry on every `ensure_branch` call.
@@ -1228,6 +1764,10 @@ impl KuzuGraphStore {
         keep: &dyn Fn(&crate::meta::BranchEntry) -> bool,
     ) -> Result<BranchGcReport> {
         let entries = crate::meta::read_branch_registry(&self.repo_id)?;
+        // Cleared up front so even a partial drop leaves no statement bound to
+        // a table whose recreation gets a new catalog entry.
+        self.db
+            .with_dependent_mut(|_, writer| writer.clear_statements());
         let registered_keys: HashSet<&str> = entries.iter().map(|e| e.key.as_str()).collect();
         let mut conn = self.conn()?;
         let table_keys = db_schema::list_branch_table_keys(&conn)?;
@@ -1337,6 +1877,7 @@ impl KuzuGraphStore {
             .map(|entry| entry.key)
             .collect();
 
+        let db = WriterCell::try_new(db, |db| Writer::persistent(db))?;
         Ok(Self {
             db,
             repo_id,
@@ -1380,7 +1921,7 @@ impl KuzuGraphStore {
     // ── Private helpers ──────────────────────────────────────────────────────
 
     fn conn(&self) -> Result<Connection<'_>> {
-        Connection::new(&self.db)
+        Connection::new(self.db.borrow_owner())
             .map_err(|e| GitCortexError::Store(format!("open connection: {e}")))
     }
 
@@ -1446,7 +1987,12 @@ impl GraphStore for KuzuGraphStore {
             self.reference_tables_empty
                 .insert(reference_table_key.clone(), false);
         }
-        let mut conn = self.conn()?;
+        if self.db.with_dependent(|_, writer| writer.is_broken()) {
+            self.db.with_dependent_mut(|db, writer| -> Result<()> {
+                *writer = Writer::persistent(db)?;
+                Ok(())
+            })?;
+        }
 
         // ── Fast path: bulk COPY load for a fresh full index ───────────────────
         // When the branch's node table is empty this is a first full index.
@@ -1460,13 +2006,18 @@ impl GraphStore for KuzuGraphStore {
         // resolution is likewise skipped — on a full index every in-repo name
         // is already in `added_edges`; the only `deferred_*` left are external
         // (stdlib) names the store couldn't resolve anyway.
-        let empty = node_table_is_empty(&conn, &nt)?;
-        let refs_empty = if empty || (!has_new_facts && known_empty.is_none()) {
-            reference_table_is_empty(&conn, &rt)?
-        } else {
-            !has_new_facts && known_empty == Some(true)
-        };
+        let (empty, refs_empty) = self.db.with_dependent(|_, writer| -> Result<_> {
+            let empty = node_table_is_empty(writer, &nt)?;
+            let refs_empty = if empty || (!has_new_facts && known_empty.is_none()) {
+                reference_table_is_empty(writer, &rt)?
+            } else {
+                !has_new_facts && known_empty == Some(true)
+            };
+            Ok((empty, refs_empty))
+        })?;
         if empty {
+            // The bulk path keeps a fresh multi-threaded connection.
+            let fresh = Writer::new(self.conn()?);
             if refs_empty {
                 let mut seen_ref_ids = HashSet::with_capacity(new_reference_facts.len());
                 let unique_refs: Vec<RawReference> = new_reference_facts
@@ -1479,7 +2030,7 @@ impl GraphStore for KuzuGraphStore {
                     &unique_refs,
                 );
                 bulk_apply(
-                    &conn,
+                    fresh.conn(),
                     &nt,
                     &et,
                     &rt,
@@ -1499,7 +2050,7 @@ impl GraphStore for KuzuGraphStore {
                     )
                     .collect::<HashSet<_>>();
                 bulk_apply(
-                    &conn,
+                    fresh.conn(),
                     &nt,
                     &et,
                     &rt,
@@ -1507,495 +2058,37 @@ impl GraphStore for KuzuGraphStore {
                     &diff.added_edges,
                     &[],
                 )?;
-                persist_reference_facts(&conn, &rt, &new_reference_facts)?;
-                reconcile_reference_names(&conn, &nt, &et, &rt, &affected_names)?;
+                persist_reference_facts(&fresh, &rt, &new_reference_facts)?;
+                reconcile_reference_names(&fresh, &nt, &et, &rt, &affected_names)?;
             }
             branch::bump_mutation_epoch(&self.repo_id, branch)?;
-            drop(conn);
+            drop(fresh);
             self.reference_tables_empty
                 .insert(reference_table_key, refs_empty && !has_new_facts);
             return Ok(());
         }
 
-        // Incremental batches are small; Kuzu's default all-core pool costs
-        // more CPU in scheduling than it saves in wall time here.
-        conn.set_max_num_threads_for_exec(1);
         let skip_reference_work = refs_empty && !has_new_facts;
-        let replaced_files: HashSet<String> = diff
-            .removed_files
-            .iter()
-            .map(|file| file.to_string_lossy().into_owned())
-            .collect();
-        let mut before_defs: HashSet<(String, String, String, String)> = HashSet::new();
-        let mut before_file_ids: HashSet<String> = HashSet::new();
-        if !replaced_files.is_empty() {
-            let files = replaced_files
-                .iter()
-                .map(|file| format!("'{}'", esc(file)))
-                .collect::<Vec<_>>()
-                .join(",");
-            let mut rows = conn
-                .query(&format!(
-                    "MATCH (node:{nt}) WHERE node.file IN [{files}] AND node.kind <> 'folder' \
-                     RETURN node.id, node.name, node.kind, node.file"
-                ))
-                .map_err(|e| GitCortexError::Store(format!("capture replaced defs: {e}")))?;
-            for row in rows.by_ref() {
-                let id = str_val(&row[0])?;
-                before_file_ids.insert(id.clone());
-                before_defs.insert((id, str_val(&row[1])?, str_val(&row[2])?, str_val(&row[3])?));
-            }
-        }
-        let explicit_removed_ids: HashSet<String> =
-            diff.removed_node_ids.iter().map(NodeId::as_str).collect();
-        if !skip_reference_work && !diff.removed_node_ids.is_empty() {
-            let ids = diff
-                .removed_node_ids
-                .iter()
-                .map(|id| format!("'{}'", esc(&id.as_str())))
-                .collect::<Vec<_>>()
-                .join(",");
-            let mut rows = conn
-                .query(&format!(
-                    "MATCH (node:{nt}) WHERE node.id IN [{ids}] AND node.kind <> 'folder' \
-                     RETURN node.id, node.name, node.kind, node.file"
-                ))
-                .map_err(|e| GitCortexError::Store(format!("capture removed defs: {e}")))?;
-            for row in rows.by_ref() {
-                before_defs.insert((
-                    str_val(&row[0])?,
-                    str_val(&row[1])?,
-                    str_val(&row[2])?,
-                    str_val(&row[3])?,
-                ));
-            }
-        }
-        let mut after_defs: HashSet<(String, String, String, String)> = HashSet::new();
-        let mut added_non_folder_ids: HashSet<String> = HashSet::new();
-        let mut added_qname_counts: HashMap<(String, String, String), usize> = HashMap::new();
-        for node in &diff.added_nodes {
-            if node.kind == NodeKind::Folder {
-                continue;
-            }
-            let id = node.id.as_str();
-            if !added_non_folder_ids.insert(id.clone()) {
-                continue;
-            }
-            let file_str = node.file.to_string_lossy().into_owned();
-            let kind_str = node.kind.to_string();
-            *added_qname_counts
-                .entry((
-                    file_str.clone(),
-                    node.qualified_name.clone(),
-                    kind_str.clone(),
-                ))
-                .or_default() += 1;
-            after_defs.insert((id, node.name.clone(), kind_str, file_str));
-        }
-
-        // Nodes in `replaced_files` whose stable NodeId still appears in
-        // `diff.added_nodes` are updated in-place instead of deleted and
-        // recreated. That keeps all incoming edges from unchanged files intact
-        // in O(1) work instead of deleting and re-inserting thousands of hub edges.
-        let surviving_ids: HashSet<String> = before_file_ids
-            .iter()
-            .filter(|id| added_non_folder_ids.contains(*id) && !explicit_removed_ids.contains(*id))
-            .cloned()
-            .collect();
-        let removed_file_node_ids: HashSet<String> = before_file_ids
-            .iter()
-            .filter(|id| !surviving_ids.contains(*id))
-            .cloned()
-            .collect();
-        let incoming_edges =
-            incoming_edges_to_node_ids(&conn, &nt, &et, &removed_file_node_ids, &replaced_files)?;
-
-        let mut changed_def_names: HashSet<String> = before_defs
-            .symmetric_difference(&after_defs)
-            .flat_map(|(_, name, _, file)| reference_names(file, name))
-            .collect();
-        // If any replaced file has duplicate (file, qualified_name, kind) nodes,
-        // `restore_incoming_edges` skips them; include their names so reconciliation
-        // re-evaluates unchanged callers from stored reference facts.
-        for node in &diff.added_nodes {
-            if node.kind == NodeKind::Folder {
-                continue;
-            }
-            let key = (
-                node.file.to_string_lossy().into_owned(),
-                node.qualified_name.clone(),
-                node.kind.to_string(),
-            );
-            if added_qname_counts.get(&key).copied().unwrap_or(0) > 1 {
-                changed_def_names.extend(reference_names(&key.0, &node.name));
-            }
-        }
-
-        // Transaction 1: commit all deletes first.
-        // KuzuDB has a quirk where DELETE + CREATE in the same transaction
-        // can produce NULL for the last STRING column in newly created nodes.
-        // Splitting into separate transactions avoids this.
-        conn.query("BEGIN TRANSACTION")
-            .map_err(|e| GitCortexError::Store(format!("begin delete transaction: {e}")))?;
-
-        if !skip_reference_work {
-            for chunk in replaced_files
-                .iter()
-                .collect::<Vec<_>>()
-                .chunks(DEFERRED_CHUNK)
-            {
-                let files = chunk
-                    .iter()
-                    .map(|file| format!("'{}'", esc(file)))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                conn.query(&format!(
-                    "MATCH (ref:{rt}) WHERE ref.src_file IN [{files}] DELETE ref"
-                ))
-                .map_err(|e| GitCortexError::Store(format!("delete stale reference facts: {e}")))?;
-            }
-            for chunk in diff.removed_node_ids.chunks(DEFERRED_CHUNK) {
-                let ids = chunk
-                    .iter()
-                    .map(|id| format!("'{}'", esc(&id.as_str())))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                conn.query(&format!(
-                    "MATCH (ref:{rt}) WHERE ref.src_id IN [{ids}] DELETE ref"
-                ))
-                .map_err(|e| {
-                    GitCortexError::Store(format!("delete removed-source references: {e}"))
-                })?;
-            }
-        }
-
-        // 1. Every non-folder source in a replaced file was captured above.
-        // Delete its outgoing edges together with those of explicitly
-        // removed nodes so we visit each source only once.
-        let mut outgoing_ids: Vec<_> = before_file_ids.union(&explicit_removed_ids).collect();
-        outgoing_ids.sort_unstable();
-        for chunk in outgoing_ids.chunks(DEFERRED_CHUNK) {
-            let source_filter = if let [id] = chunk {
-                format!("n.id = '{}'", esc(id))
-            } else {
-                let ids = chunk
-                    .iter()
-                    .map(|id| format!("'{}'", esc(id)))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                format!("n.id IN [{ids}]")
-            };
-            conn.query(&format!(
-                "MATCH (n:{nt})-[e:{et}]->(:{nt}) WHERE {source_filter} DELETE e"
-            ))
-            .map_err(|e| GitCortexError::Store(format!("delete outgoing edges: {e}")))?;
-        }
-
-        // 2. Delete actually-removed nodes (deleted symbols/files plus explicit
-        //    `removed_node_ids`). Delete incident edges explicitly before
-        //    deleting the nodes to avoid KuzuDB 0.11.3's `DETACH DELETE`
-        //    `deleted == reverseDeleted` assertion on dense graphs.
-        let mut nodes_to_delete: Vec<String> = removed_file_node_ids
-            .union(&explicit_removed_ids)
-            .cloned()
-            .collect();
-        nodes_to_delete.sort();
-        for chunk in nodes_to_delete.chunks(DEFERRED_CHUNK) {
-            let target_filter = if let [id] = chunk {
-                format!("n.id = '{}'", esc(id))
-            } else {
-                let ids = chunk
-                    .iter()
-                    .map(|id| format!("'{}'", esc(id)))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                format!("n.id IN [{ids}]")
-            };
-            conn.query(&format!(
-                "MATCH (:{nt})-[e:{et}]->(n:{nt}) WHERE {target_filter} DELETE e"
-            ))
-            .map_err(|e| GitCortexError::Store(format!("delete node incoming edges: {e}")))?;
-            conn.query(&format!("MATCH (n:{nt}) WHERE {target_filter} DELETE n"))
-                .map_err(|e| GitCortexError::Store(format!("delete nodes: {e}")))?;
-        }
-
-        // 2b. Prune ancestor Folder nodes of removed files that have no remaining
-        //     child file or live subfolder via Contains (bottom-up).
-        let mut candidate_folders: Vec<String> = diff
-            .removed_files
-            .iter()
-            .flat_map(|file| file.ancestors().skip(1))
-            .filter(|dir| !dir.as_os_str().is_empty())
-            .map(|dir| dir.to_string_lossy().into_owned())
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect();
-        candidate_folders.sort_by_key(|dir| std::cmp::Reverse(dir.len()));
-        for dir in &candidate_folders {
-            let dir_str = esc(dir);
-            let mut rows = conn
-                .query(&format!(
-                    "MATCH (f:{nt}) WHERE f.file = '{dir_str}' AND f.kind = 'folder' \
-                     AND NOT EXISTS {{ \
-                         MATCH (f)-[:{et} {{kind: 'contains'}}]->(child:{nt}) \
-                         WHERE child.kind = 'file' OR child.kind = 'folder' \
-                     }} \
-                     RETURN f.id"
-                ))
-                .map_err(|e| GitCortexError::Store(format!("find empty folder: {e}")))?;
-            let mut empty_ids = Vec::new();
-            for row in rows.by_ref() {
-                empty_ids.push(str_val(&row[0])?);
-            }
-            for id in empty_ids {
-                let id_str = esc(&id);
-                conn.query(&format!(
-                    "MATCH (f:{nt}) WHERE f.id = '{id_str}' DETACH DELETE f"
-                ))
-                .map_err(|e| GitCortexError::Store(format!("delete empty folder: {e}")))?;
-            }
-        }
-
-        // 3. Remove explicit edges.
-        for (src, dst, kind) in &diff.removed_edges {
-            let s = esc(&src.as_str());
-            let d = esc(&dst.as_str());
-            let k = esc(&kind.to_string());
-            conn.query(&format!(
-                "MATCH (s:{nt})-[e:{et}]->(d:{nt}) \
-                 WHERE s.id = '{s}' AND d.id = '{d}' AND e.kind = '{k}' \
-                 DELETE e"
-            ))
-            .map_err(|e| GitCortexError::Store(format!("delete edge: {e}")))?;
-        }
-
-        conn.query("COMMIT")
-            .map_err(|e| GitCortexError::Store(format!("commit deletes: {e}")))?;
-
-        // Build a remap table: for each Folder node in the diff, if a folder at
-        // that path already exists in the DB, reuse its ID so that existing
-        // Contains edges to sibling files are preserved.
-        // One batch query instead of one query per folder.
-        let mut id_remap: HashMap<String, String> = HashMap::new();
-        let folder_nodes: Vec<&Node> = diff
-            .added_nodes
-            .iter()
-            .filter(|n| n.kind == NodeKind::Folder)
-            .collect();
-        if !folder_nodes.is_empty() {
-            let path_list = folder_nodes
-                .iter()
-                .map(|n| format!("'{}'", esc(n.file.to_string_lossy().as_ref())))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let mut rows = conn
-                .query(&format!(
-                    "MATCH (n:{nt}) WHERE n.file IN [{path_list}] AND n.kind = 'folder' \
-                     RETURN n.file, n.id"
-                ))
-                .map_err(|e| GitCortexError::Store(e.to_string()))?;
-            let mut existing_by_path: HashMap<String, String> = HashMap::new();
-            for row in rows.by_ref() {
-                if let (Ok(file), Ok(id)) = (str_val(&row[0]), str_val(&row[1])) {
-                    existing_by_path.insert(file, id);
-                }
-            }
-            for node in &folder_nodes {
-                let path_str = node.file.to_string_lossy().into_owned();
-                if let Some(existing_id) = existing_by_path.get(&path_str) {
-                    tracing::debug!("folder remap: {} → {}", node.file.display(), existing_id);
-                    id_remap.insert(node.id.as_str().to_owned(), existing_id.clone());
-                }
-            }
-        }
-
-        // Transaction 2: insert genuinely new nodes and update surviving nodes
-        // in-place. Deduplicate by ID first so a rename delta (or any other case
-        // producing the same NodeId twice) never hits a PK violation.
-        conn.query("BEGIN TRANSACTION")
-            .map_err(|e| GitCortexError::Store(format!("begin node insert transaction: {e}")))?;
-
-        let mut seen_node_ids: HashSet<String> = HashSet::new();
-        let mut create_rows: Vec<String> = Vec::new();
-        let mut update_rows: Vec<String> = Vec::new();
-        for node in &diff.added_nodes {
-            let id = node.id.as_str();
-            if !seen_node_ids.insert(id.clone()) || id_remap.contains_key(&id) {
-                continue;
-            }
-            if surviving_ids.contains(&id) {
-                update_rows.push(node_struct_literal(node));
-            } else {
-                create_rows.push(node_struct_literal(node));
-            }
-        }
-
-        for chunk in create_rows.chunks(NODE_INSERT_CHUNK) {
-            let list = chunk.join(", ");
-            conn.query(&format!(
-                "UNWIND [{list}] AS r \
-                 CREATE (:{nt} {{\
-                    id: r.id, kind: r.kind, name: r.name, \
-                    qualified_name: r.qualified_name, file: r.file, \
-                    start_line: r.start_line, end_line: r.end_line, loc: r.loc, \
-                    visibility: r.visibility, is_async: r.is_async, is_unsafe: r.is_unsafe, \
-                    is_static: r.is_static, is_abstract: r.is_abstract, is_final: r.is_final, \
-                    is_property: r.is_property, is_generator: r.is_generator, is_const: r.is_const, \
-                    generic_bounds: r.generic_bounds, \
-                    def_signature: r.def_signature, def_body: r.def_body, def_doc: r.def_doc, \
-                    def_start_byte: r.def_start_byte, def_end_byte: r.def_end_byte, \
-                    complexity: r.complexity, annotations: r.annotations\
-                 }})"
-            ))
-            .map_err(|e| GitCortexError::Store(format!("batch insert nodes: {e}")))?;
-        }
-
-        for chunk in update_rows.chunks(NODE_INSERT_CHUNK) {
-            let list = chunk.join(", ");
-            conn.query(&format!(
-                "UNWIND [{list}] AS r \
-                 MATCH (n:{nt} {{id: r.id}}) \
-                 SET n.kind = r.kind, n.name = r.name, \
-                     n.qualified_name = r.qualified_name, n.file = r.file, \
-                     n.start_line = r.start_line, n.end_line = r.end_line, n.loc = r.loc, \
-                     n.visibility = r.visibility, n.is_async = r.is_async, n.is_unsafe = r.is_unsafe, \
-                     n.is_static = r.is_static, n.is_abstract = r.is_abstract, n.is_final = r.is_final, \
-                     n.is_property = r.is_property, n.is_generator = r.is_generator, n.is_const = r.is_const, \
-                     n.generic_bounds = r.generic_bounds, \
-                     n.def_signature = r.def_signature, n.def_body = r.def_body, n.def_doc = r.def_doc, \
-                     n.def_start_byte = r.def_start_byte, n.def_end_byte = r.def_end_byte, \
-                     n.complexity = r.complexity, n.annotations = r.annotations"
-            ))
-            .map_err(|e| GitCortexError::Store(format!("batch update nodes: {e}")))?;
-        }
-
-        // Commit node inserts/updates so the edge MATCH queries in step 3 see them.
-        conn.query("COMMIT")
-            .map_err(|e| GitCortexError::Store(format!("commit nodes: {e}")))?;
-
-        // Transaction 3: insert edges and resolve deferred references.
-        conn.query("BEGIN TRANSACTION")
-            .map_err(|e| GitCortexError::Store(format!("begin edge transaction: {e}")))?;
-
-        // 4. Insert new edges. Deduplicate by (src,dst,kind) to avoid creating
-        //    parallel edges. Remap folder IDs to existing DB nodes where applicable.
-        //    MATCH yields nothing for missing endpoints → skip silently.
-        let mut seen_edges: HashSet<(String, String, String)> = HashSet::new();
-        let needs_surviving_folder_edges = !surviving_ids.is_empty()
-            && diff.added_edges.iter().any(|edge| {
-                surviving_ids.contains(&edge.dst.as_str())
-                    // With no folder writes, a source just written by this batch
-                    // cannot have the folder kind read by folder_edges.
-                    && (!folder_nodes.is_empty() || !seen_node_ids.contains(&edge.src.as_str()))
-            });
-        let stored_folder_edges = if !id_remap.is_empty() || needs_surviving_folder_edges {
-            folder_edges(&conn, &nt, &et, !id_remap.is_empty(), &surviving_ids)?
-        } else {
-            HashSet::new()
-        };
-        let resolved = |id: String| id_remap.get(&id).cloned().unwrap_or(id);
-        let mut edge_rows = diff
-            .added_edges
-            .iter()
-            .filter(|e| {
-                // Folders outlive updates, so their edges to each other can too.
-                !stored_folder_edges.contains(&(
-                    resolved(e.src.as_str()),
-                    resolved(e.dst.as_str()),
-                    e.kind.to_string(),
-                ))
-            })
-            .filter(|e| {
-                let key = (
-                    e.src.as_str().to_owned(),
-                    e.dst.as_str().to_owned(),
-                    e.kind.to_string(),
-                );
-                if e.kind == EdgeKind::Calls {
-                    seen_edges.insert(key);
-                    true
-                } else {
-                    seen_edges.insert(key)
-                }
-            })
-            .map(|edge| {
-                let src_raw = edge.src.as_str();
-                let dst_raw = edge.dst.as_str();
-                let s = esc(id_remap
-                    .get(&src_raw)
-                    .map(String::as_str)
-                    .unwrap_or(&src_raw));
-                let d = esc(id_remap
-                    .get(&dst_raw)
-                    .map(String::as_str)
-                    .unwrap_or(&dst_raw));
-                let k = esc(&edge.kind.to_string());
-                let line = edge.line.map(|l| l as i64).unwrap_or(-1);
-                let conf = esc(&edge.confidence.to_string());
-                (s, d, k, line, conf)
-            })
-            .peekable();
-
-        match edge_rows.next() {
-            Some((s, d, k, line, conf)) if edge_rows.peek().is_none() => {
-                // Literal IDs let Kuzu use primary-key lookups for both endpoints.
-                conn.query(&format!(
-                    "MATCH (s:{nt} {{id: '{s}'}}), (d:{nt} {{id: '{d}'}}) \
-                     CREATE (s)-[:{et} {{kind: '{k}', line: {line}, confidence: '{conf}'}}]->(d)"
-                ))
-                .map_err(|e| GitCortexError::Store(format!("insert edge: {e}")))?;
-            }
-            Some(first) => {
-                let rows: Vec<_> = std::iter::once(first)
-                    .chain(edge_rows)
-                    .map(|(s, d, k, line, conf)| {
-                        format!("{{s:'{s}', d:'{d}', k:'{k}', ln:{line}, cf:'{conf}'}}")
-                    })
-                    .collect();
-                // Batches retain the existing UNWIND query. Both forms skip
-                // edges if either endpoint produces no MATCH row.
-                for chunk in rows.chunks(EDGE_INSERT_CHUNK) {
-                    let list = chunk.join(", ");
-                    conn.query(&format!(
-                        "UNWIND [{list}] AS r \
-                         MATCH (s:{nt} {{id: r.s}}), (d:{nt} {{id: r.d}}) \
-                         CREATE (s)-[:{et} {{kind: r.k, line: r.ln, confidence: r.cf}}]->(d)"
-                    ))
-                    .map_err(|e| GitCortexError::Store(format!("batch insert edges: {e}")))?;
-                }
-            }
-            None => {}
-        }
-
-        restore_incoming_edges(
-            &conn,
-            &nt,
-            &et,
-            &incoming_edges,
-            &diff.added_nodes,
-            &mut seen_edges,
-        )?;
-
-        // Persist raw name references and reconcile references emitted by the
-        // updated files plus unchanged callers whose target definitions changed.
-        if !skip_reference_work {
-            persist_reference_facts(&conn, &rt, &new_reference_facts)?;
-            reconcile_incremental_references(
-                &conn,
-                &nt,
-                &et,
-                &rt,
+        self.db.with_dependent(|_, writer| {
+            let result = apply_incremental(
+                writer,
+                bulk::BranchTables {
+                    nodes: &nt,
+                    edges: &et,
+                    refs: &rt,
+                },
+                diff,
+                skip_reference_work,
                 &new_reference_facts,
-                &changed_def_names,
-            )?;
-        }
-
-        conn.query("COMMIT")
-            .map_err(|e| GitCortexError::Store(format!("commit edges: {e}")))?;
+            );
+            if result.is_err() {
+                writer.recover_after_error();
+            }
+            result
+        })?;
 
         branch::bump_mutation_epoch(&self.repo_id, branch)?;
         if known_empty.is_none() && !has_new_facts {
-            drop(conn);
             self.reference_tables_empty
                 .insert(reference_table_key, refs_empty);
         }
