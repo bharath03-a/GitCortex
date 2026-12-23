@@ -233,11 +233,12 @@
     <span class="eyebrow">Benchmarks &middot; v0.8.0 pre-release validation</span>
     <h1>What GitCortex actually delivers &mdash; and where it stays at parity or costs more.</h1>
     <p class="lede">
-      Every figure on this page comes from pinned open-source repositories, real CLI/MCP runs,
-      and self-reported client token accounting (Codex CLI <code>gpt-6.1-sol</code>). We measure
-      retrieval correctness, agent token efficiency, cold indexing, incremental git hooks,
-      multi-branch storage reclaim, unforced adoption, and competitor head-to-heads &mdash; keeping
-      dated historical runs strictly separate.
+      Every figure on this page comes from pinned open-source repositories and self-reported client
+      token accounting. All v0.8.0 agent suites below exercised the <strong>CLI</strong> transport
+      (forced <code>codex-graph-cli</code> and voluntary/unforced Codex CLI on <code>gpt-6.1-sol</code>),
+      kept strictly separate from model-free deterministic CLI retrieval and from
+      <strong>MCP-transport</strong> trials (such as the dated historical Claude Code / Agy MCP
+      sweep below and local MCP discovery checks).
     </p>
     <nav class="jump-links" aria-label="Benchmark sections">
       <a href="#retrieval">45/45 Retrieval</a>
@@ -262,9 +263,9 @@
         <div class="kpi-sub">1.00 MRR &amp; 1.00 file recall across 10 pinned repos (35 core + 10 big).</div>
       </div>
       <div class="card">
-        <div class="kpi-lbl">35-task Codex uncached</div>
+        <div class="kpi-lbl">35-task forced CLI uncached</div>
         <div class="kpi-num">&minus;27.7%</div>
-        <div class="kpi-sub">1.38&times; geomean; quality 0.943 &rarr; 0.986; 35/35 non-inferior.</div>
+        <div class="kpi-sub"><code>codex-graph-cli</code> (not MCP); 1.38&times; geomean; quality 0.943 &rarr; 0.986.</div>
       </div>
       <div class="card">
         <div class="kpi-lbl">1-file commit hook</div>
@@ -327,9 +328,9 @@
 <section id="codex-35">
   <div class="wrap">
     <div class="section-head">
-      <span class="eyebrow">02 &middot; Agent benchmark (Codex CLI &middot; gpt-6.1-sol &middot; low)</span>
+      <span class="eyebrow">02 &middot; Forced CLI agent trial (codex-graph-cli &middot; Codex CLI &middot; gpt-6.1-sol &middot; low &middot; not MCP)</span>
       <h2>Savings concentrate on relationship traversal; plain search stays near grep parity</h2>
-      <p class="note">All 35 core tasks across 5 languages, comparing ordinary grep/read exploration against GitCortex v0.8.0. All 35/35 samples are valid and quality non-inferior (0 invalid, 0 regressions).</p>
+      <p class="note">All 35 core tasks across 5 languages in the forced one-call CLI lane (<code>codex-graph-cli</code>, not MCP and not voluntary adoption), comparing ordinary grep/read exploration against GitCortex v0.8.0 CLI. All 35/35 samples are valid and quality non-inferior (0 invalid, 0 regressions).</p>
     </div>
 
     <div class="chart-frame">
@@ -469,9 +470,9 @@
 <section id="competitors">
   <div class="wrap">
     <div class="section-head">
-      <span class="eyebrow">05 &middot; Competitor head-to-head (Codex CLI &middot; gpt-6.1-sol &middot; low)</span>
-      <h2>GitCortex v0.8.0 vs Graphify 0.9.44 &amp; CodeGraph 1.5.0</h2>
-      <p class="note">Same model, same pinned commits, same evidence contracts. Detailed per-task tables and honest competitor wins live on <a href="compare-graphify.html" style="color:var(--brand); text-decoration:underline;">vs Graphify</a> and <a href="compare-codegraph.html" style="color:var(--brand); text-decoration:underline;">vs CodeGraph</a>.</p>
+      <span class="eyebrow">05 &middot; Forced CLI competitor trials (Codex CLI &middot; gpt-6.1-sol &middot; low &middot; not MCP)</span>
+      <h2>GitCortex v0.8.0 CLI vs Graphify 0.9.44 CLI &amp; CodeGraph 1.5.0 CLI</h2>
+      <p class="note">Forced CLI trials on the same model, same pinned commits, and same evidence contracts (no MCP transport). Detailed per-task tables and honest competitor wins live on <a href="compare-graphify.html" style="color:var(--brand); text-decoration:underline;">vs Graphify</a> and <a href="compare-codegraph.html" style="color:var(--brand); text-decoration:underline;">vs CodeGraph</a>.</p>
     </div>
 
     <div class="chart-frame">
@@ -492,9 +493,9 @@
 <section id="adoption">
   <div class="wrap">
     <div class="section-head">
-      <span class="eyebrow">06 &middot; Unforced adoption &amp; continuous coding episodes</span>
+      <span class="eyebrow">06 &middot; Voluntary (unforced) CLI trials &amp; continuous coding episodes (Codex CLI &middot; not MCP)</span>
       <h2>Does an agent choose GitCortex voluntarily &mdash; and stay restrained on non-graph tasks?</h2>
-      <p class="note">48 runs (16 tasks = 10 graph + 6 restraint &times; 3 arms: <code>baseline</code>, <code>gcx-bare</code>, <code>gcx-guide</code>) plus 2 continuous multi-step coding episodes with hidden behavioral tests (Codex <code>gpt-6.1-sol</code>, medium reasoning).</p>
+      <p class="note">Voluntary CLI trials (separate from forced CLI suites above and separate from MCP adoption): 48 runs (16 tasks = 10 graph + 6 restraint &times; 3 arms: <code>baseline</code>, <code>gcx-bare</code>, <code>gcx-guide</code>) plus 2 continuous multi-step coding episodes with hidden behavioral tests (Codex CLI <code>gpt-6.1-sol</code>, medium reasoning).</p>
     </div>
 
     <div class="chart-frame">
@@ -540,17 +541,17 @@
     </div>
     <div class="grid3">
       <div class="card">
-        <h3>Codex (historical v0.7.6)</h3>
+        <h3>Codex (historical v0.7.6 &middot; forced CLI)</h3>
         <div class="stat-row"><span class="stat-label">Geomean total / uncached</span><span class="stat-value big">3.27&times; / 3.73&times;</span></div>
         <div class="stat-row"><span class="stat-label">Valid / non-inferior</span><span class="stat-value">13/15 &middot; 14/15</span></div>
       </div>
       <div class="card">
-        <h3>Claude Code (historical v0.7.6)</h3>
+        <h3>Claude Code (historical v0.7.6 &middot; forced MCP)</h3>
         <div class="stat-row"><span class="stat-label">Geomean total / uncached</span><span class="stat-value big">3.26&times; / 1.79&times;</span></div>
         <div class="stat-row"><span class="stat-label">Valid / non-inferior</span><span class="stat-value">12/15 &middot; 12/15</span></div>
       </div>
       <div class="card">
-        <h3>Agy (historical v0.7.6)</h3>
+        <h3>Agy (historical v0.7.6 &middot; forced MCP)</h3>
         <div class="stat-row"><span class="stat-label">Geomean total / uncached</span><span class="stat-value big">1.89&times; / 1.33&times;</span></div>
         <div class="stat-row"><span class="stat-label">Valid / non-inferior</span><span class="stat-value">14/15 &middot; 14/15</span></div>
       </div>
@@ -575,6 +576,7 @@
     <div class="callout honest">
       <p style="margin-bottom: 10px;"><strong>Remaining known trade-offs (not hidden):</strong></p>
       <ul class="methodology">
+        <li><strong>CLI vs. MCP separation:</strong> all v0.8.0 agent benchmarks on this page exercised CLI transport (forced <code>codex-graph-cli</code> and voluntary Codex CLI); they do not establish MCP-transport token savings or voluntary MCP adoption, which require separate MCP lanes with <code>tools/list</code> and <code>tools/call</code> traces.</li>
         <li><strong>Plain lexical search</strong> stays near grep parity on Codex (&minus;3.8% uncached, +9.8% total tokens); GitCortex's clear token wins are on relationship queries (<code>subgraph</code>, <code>impact</code>, <code>refactor</code>, <code>callers</code>).</li>
         <li><strong><code>moby</code> cold indexing:</strong> GitCortex indexes vendored Go directories by default (269k nodes, 23.8 s, 298 MiB), whereas CodeGraph skips vendor dirs (36.8k nodes, 6.7 s, 110 MiB).</li>
         <li><strong>Unbudgeted adoption overhead:</strong> when unconstrained, agents equipped with the guide ran 55 CLI calls across 16 tasks (improving accuracy to 16/16 at higher total token usage).</li>

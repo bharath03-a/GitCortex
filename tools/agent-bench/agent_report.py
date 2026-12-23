@@ -23,6 +23,26 @@ def normalized(text: str) -> str:
     return text.replace("\\/", "/").replace("\\\\", "/")
 
 
+LANE_TAXONOMY: dict[str, tuple[str, str]] = {
+    "codex-graph-cli": ("forced", "cli"),
+    "claude-code-mcp": ("forced", "mcp"),
+    "agy-mcp": ("forced", "mcp"),
+    "claude-code-unforced": ("voluntary", "mcp"),
+    "claude-code-continuous": ("voluntary", "mcp"),
+    "codex-unforced": ("voluntary", "cli_or_mcp"),
+    "codex-continuous": ("voluntary", "cli_or_mcp"),
+}
+
+
+def classify_lane(lane: str, meta: dict[str, Any] | None = None) -> tuple[str, str]:
+    default_mode, default_transport = LANE_TAXONOMY.get(lane, ("unknown", "unknown"))
+    if not meta:
+        return default_mode, default_transport
+    trial_mode = str(meta.get("trial_mode") or default_mode)
+    transport = str(meta.get("transport") or default_transport)
+    return trial_mode, transport
+
+
 def load_samples(paths: list[Path], suite_sha: str) -> tuple[list[dict[str, Any]], set[str]]:
     samples: list[dict[str, Any]] = []
     models: set[str] = set()
@@ -38,7 +58,11 @@ def load_samples(paths: list[Path], suite_sha: str) -> tuple[list[dict[str, Any]
             elif row.get("type") == "sample":
                 if meta is None:
                     raise BenchError(f"sample before metadata: {path}")
-                row["_lane"] = meta.get("lane", "unknown")
+                lane = str(meta.get("lane", "unknown"))
+                trial_mode, transport = classify_lane(lane, meta)
+                row["_lane"] = lane
+                row["_trial_mode"] = trial_mode
+                row["_transport"] = transport
                 samples.append(row)
     return samples, models
 
@@ -118,9 +142,18 @@ def markdown(report: dict[str, Any]) -> str:
     lines = [
         "# Native Agent Gate",
         "",
-        "Pinned native agent-loop validation. Lane provenance distinguishes graph CLI from MCP; they are never conflated.",
+        "Pinned native agent-loop validation. Lane provenance separates forced CLI, forced MCP, and voluntary trials; transports are never conflated.",
         "",
+    ]
+    if report.get("mixed_transports"):
+        lines.extend([
+            "> **Warning:** CLI and MCP traces were passed together. Use the separate `By lane` and `By transport` tables below; do not cite the combined aggregate as either CLI or MCP.",
+            "",
+        ])
+    lines.extend([
         f"Lane: `{', '.join(report['lanes'])}`  ",
+        f"Trial mode: `{', '.join(report.get('trial_modes', ['forced']))}`  ",
+        f"Transport: `{', '.join(report.get('transports', ['unknown']))}`  ",
         f"Model: `{', '.join(report['models'])}`  ",
         f"Samples: {overall['samples']} ({overall['valid']} valid)  ",
         f"Total-token geomean: **{overall['token_geomean']:.2f}×**  ",
@@ -128,11 +161,23 @@ def markdown(report: dict[str, Any]) -> str:
         f"Quality non-inferior: **{overall['quality_non_inferior']}/{overall['samples']}**  ",
         f"≤3 verification commands: **{overall['command_budget_met']}/{overall['samples']}**",
         "",
+        "## By lane and transport",
+        "",
+        "| Lane | Trial mode | Transport | Valid | Total | Uncached | Command budget |",
+        "|---|---|---|---:|---:|---:|---:|",
+    ])
+    for lane_name, values in report.get("by_lane", {}).items():
+        mode, transport = classify_lane(lane_name)
+        lines.append(
+            f"| `{lane_name}` | {mode} | {transport} | {values['valid']}/{values['samples']} | {values['token_geomean']:.2f}× | {values['uncached_token_geomean']:.2f}× | {values['command_budget_met']}/{values['samples']} |"
+        )
+    lines.extend([
+        "",
         "## By repository",
         "",
         "| Repo | Valid | Total | Uncached | Command budget |",
         "|---|---:|---:|---:|---:|",
-    ]
+    ])
     for name, values in report["by_repo"].items():
         lines.append(
             f"| {name} | {values['valid']}/{values['samples']} | {values['token_geomean']:.2f}× | {values['uncached_token_geomean']:.2f}× | {values['command_budget_met']}/{values['samples']} |"
@@ -176,21 +221,31 @@ def main() -> int:
         suite_path = args.suite.resolve()
         _, _, task_list = load_suite(suite_path)
         samples, models = load_samples(args.traces, sha256(suite_path))
-        # Later traces replace earlier samples for the same task/round. This
-        # supports targeted reruns without paying to repeat the whole suite.
-        deduped: dict[tuple[str, int], dict[str, Any]] = {}
+        # Later traces replace earlier samples for the same (lane, task, round).
+        # Keying by lane prevents CLI and MCP traces from overwriting each other.
+        deduped: dict[tuple[str, str, int], dict[str, Any]] = {}
         for sample in samples:
-            deduped[(sample["task_id"], sample["round"])] = sample
+            deduped[(sample.get("_lane", "unknown"), sample["task_id"], sample["round"])] = sample
         samples = replay(list(deduped.values()), {task.id: task for task in task_list})
         grouped_repo: dict[str, list[dict[str, Any]]] = defaultdict(list)
         grouped_action: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        grouped_lane: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        grouped_transport: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for sample in samples:
             grouped_repo[sample["repo"]].append(sample)
             grouped_action[sample["action"]].append(sample)
+            grouped_lane[sample.get("_lane", "unknown")].append(sample)
+            grouped_transport[sample.get("_transport", "unknown")].append(sample)
+        transports = sorted(grouped_transport)
         report = {
             "models": sorted(models),
-            "lanes": sorted({sample.get("_lane", "unknown") for sample in samples}),
+            "lanes": sorted(grouped_lane),
+            "trial_modes": sorted({sample.get("_trial_mode", "unknown") for sample in samples}),
+            "transports": transports,
+            "mixed_transports": len([t for t in transports if t in {"cli", "mcp"}]) > 1,
             "overall": summarize(samples),
+            "by_lane": {name: summarize(rows) for name, rows in sorted(grouped_lane.items())},
+            "by_transport": {name: summarize(rows) for name, rows in sorted(grouped_transport.items())},
             "by_repo": {name: summarize(rows) for name, rows in sorted(grouped_repo.items())},
             "by_action": {
                 name: summarize(rows) for name, rows in sorted(grouped_action.items())

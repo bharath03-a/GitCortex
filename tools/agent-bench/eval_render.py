@@ -12,6 +12,8 @@ DIM_TITLES = {
     "client": "By client",
     "model": "By model",
     "lane": "By lane",
+    "trial_mode": "By trial mode",
+    "transport": "By transport",
 }
 
 
@@ -47,12 +49,14 @@ def _each_group(summary: dict[str, Any]):
 
 
 def _provenance(summary: dict[str, Any]) -> list[str]:
-    header = ["Trace", "Lane", "Client", "Model", "gcx", "Suite", "Rounds", "Runs", "Spent", "Harness"]
+    header = ["Trace", "Lane", "Trial mode", "Transport", "Client", "Model", "gcx", "Suite", "Rounds", "Runs", "Spent", "Harness"]
     rows = []
     for t in summary["traces"]:
         harness = t["harness"] or {}
+        transports = ", ".join(t.get("observed_transports") or []) or "n/a"
         rows.append([
-            t["label"], t["lane"], f"{t['client']} {t['client_version'] or ''}".strip(), str(t["model"]),
+            t["label"], t["lane"], str(t.get("trial_mode") or "unknown"), transports,
+            f"{t['client']} {t['client_version'] or ''}".strip(), str(t["model"]),
             f"{t['gcx_version']} `{(t['gcx_sha256'] or '')[:12]}`", f"`{(t['suite_sha256'] or '')[:12]}`",
             str(t["rounds"]), f"{t['completed_runs']}/{t['planned_runs']}",
             "n/a" if t["spent_usd"] is None else f"${t['spent_usd']:.2f}",
@@ -100,7 +104,7 @@ def _paired(summary: dict[str, Any]) -> list[str]:
 
 def _discoverability(summary: dict[str, Any]) -> list[str]:
     out = ["## 4B. Discoverability"]
-    header = ["Group", "Arm", "Adoption", "Right-tool", "Restraint", "1st call pos", "Uncached tok before 1st", "Error rate", "Not-ready ok", "Connected"]
+    header = ["Group", "Arm", "Adoption", "MCP adopt", "CLI adopt", "Right-tool", "Restraint", "1st call pos", "Uncached tok before 1st", "Error rate", "Not-ready ok", "Connected"]
     for title, buckets in _each_group(summary):
         rows = []
         for key, block in buckets.items():
@@ -108,7 +112,8 @@ def _discoverability(summary: dict[str, Any]) -> list[str]:
                 d = m["discoverability"]
                 if d:
                     rows.append([
-                        key, arm, fmt_rate(d["adoption"]), fmt_rate(d["right_tool"]), fmt_rate(d["restraint"]),
+                        key, arm, fmt_rate(d["adoption"]), fmt_rate(d.get("mcp_adoption")), fmt_rate(d.get("cli_adoption")),
+                        fmt_rate(d["right_tool"]), fmt_rate(d["restraint"]),
                         fmt_num(d["first_position_median"]), fmt_num(d["tokens_before_first_uncached_median"], 0),
                         fmt_rate(d["gcx_error_rate"]), fmt_rate(d["not_ready_correct"]), fmt_rate(d["connection_success"]),
                     ])

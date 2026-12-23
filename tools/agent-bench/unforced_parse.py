@@ -57,6 +57,7 @@ class ToolEvent:
     status: str | None
     tokens_total_through: int
     tokens_uncached_through: int
+    transport: str | None = None
 
 
 @dataclass(frozen=True)
@@ -105,10 +106,23 @@ class TranscriptMetrics:
     repeat_reads: int
     repeat_commands: int
     not_ready: dict[str, Any] | None
+    gcx_mcp_calls: int = 0
+    gcx_cli_calls: int = 0
+    gcx_transport: str = "none"
     events: tuple[ToolEvent, ...] = field(default_factory=tuple)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def _classify_gcx_transport(mcp_calls: int, cli_calls: int) -> str:
+    if mcp_calls and cli_calls:
+        return "mixed"
+    if mcp_calls:
+        return "mcp"
+    if cli_calls:
+        return "cli"
+    return "none"
 
 
 def _usage_sides(usage: dict[str, Any]) -> tuple[int, int]:
@@ -377,6 +391,7 @@ def parse_codex_transcript(
                     "status": status_sig,
                     "tokens_total_through": running_total,
                     "tokens_uncached_through": running_uncached,
+                    "transport": "mcp" if is_gcx else None,
                 })
             elif item_type == "command_execution":
                 position += 1
@@ -401,6 +416,7 @@ def parse_codex_transcript(
                     "status": status_sig,
                     "tokens_total_through": running_total,
                     "tokens_uncached_through": running_uncached,
+                    "transport": "cli" if is_gcx_cli else None,
                 })
             elif item_type == "file_change":
                 position += 1
@@ -467,6 +483,8 @@ def parse_codex_transcript(
     uncached = max(raw_input - cache_read, 0) + output
     fresh_input = max(raw_input - cache_read - cache_creation, 0)
     gcx_events = [e for e in events if e.is_gcx]
+    gcx_mcp_calls = sum(e.transport == "mcp" for e in gcx_events)
+    gcx_cli_calls = sum(e.transport == "cli" for e in gcx_events)
     gcx_errors = sum(bool(e.is_error) for e in gcx_events)
     first = gcx_events[0] if gcx_events else None
     handling = _handle_not_ready(events, answer)
@@ -519,6 +537,9 @@ def parse_codex_transcript(
         not_ready=(
             {**asdict(handling), "correct": handling.correct} if handling is not None else None
         ),
+        gcx_mcp_calls=gcx_mcp_calls,
+        gcx_cli_calls=gcx_cli_calls,
+        gcx_transport=_classify_gcx_transport(gcx_mcp_calls, gcx_cli_calls),
         events=tuple(events),
     )
 
@@ -567,16 +588,25 @@ def parse_transcript(
                     continue
                 position += 1
                 tool_id = str(block.get("id", f"anon-tool-{position}"))
+                tool_input = block.get("input") or {}
+                is_mcp_gcx = name.startswith(gcx_prefix)
+                is_cli_gcx = False
+                cli_action: str | None = None
+                if not is_mcp_gcx and name == "Bash" and isinstance(tool_input, dict):
+                    is_cli_gcx, cli_action = _is_gcx_cli_command(str(tool_input.get("command") or ""))
+                is_gcx = is_mcp_gcx or is_cli_gcx
+                transport = "mcp" if is_mcp_gcx else ("cli" if is_cli_gcx else None)
                 pending[tool_id] = {
                     "position": position,
-                    "name": name,
-                    "is_gcx": name.startswith(gcx_prefix),
-                    "target": _target(name, block.get("input") or {}),
+                    "name": "gcx_cli" if is_cli_gcx else name,
+                    "is_gcx": is_gcx,
+                    "target": cli_action if is_cli_gcx else _target(name, tool_input),
                     "is_error": None,
                     "index_state": None,
                     "status": None,
                     "tokens_total_through": through_total,
                     "tokens_uncached_through": through_uncached,
+                    "transport": transport,
                 }
                 ordered.append(tool_id)
         elif kind == "user":
@@ -598,6 +628,8 @@ def parse_transcript(
     usage = (result or {}).get("usage") or {}
     total, uncached = _usage_sides(usage)
     gcx_events = [e for e in events if e.is_gcx]
+    gcx_mcp_calls = sum(e.transport == "mcp" for e in gcx_events)
+    gcx_cli_calls = sum(e.transport == "cli" for e in gcx_events)
     gcx_errors = sum(bool(e.is_error) for e in gcx_events)
     first = gcx_events[0] if gcx_events else None
     status, subtype = _classify(result, answer)
@@ -650,5 +682,8 @@ def parse_transcript(
         not_ready=(
             {**asdict(handling), "correct": handling.correct} if handling is not None else None
         ),
+        gcx_mcp_calls=gcx_mcp_calls,
+        gcx_cli_calls=gcx_cli_calls,
+        gcx_transport=_classify_gcx_transport(gcx_mcp_calls, gcx_cli_calls),
         events=tuple(events),
     )

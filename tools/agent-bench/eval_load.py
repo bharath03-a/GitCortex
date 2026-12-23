@@ -29,6 +29,8 @@ class TraceError(ValueError):
 class Row:
     trace: str
     lane: str
+    trial_mode: str
+    transport: str
     client: str
     model: str
     repo: str
@@ -58,6 +60,8 @@ class Row:
     repeat_reads: int
     patch_lines: int | None
     unrelated_files: int | None
+    gcx_mcp_calls: int = 0
+    gcx_cli_calls: int = 0
 
 
 @dataclass(frozen=True)
@@ -98,10 +102,56 @@ def _model(meta: dict[str, Any], records: list[dict[str, Any]]) -> str:
     return str(meta.get("model_requested", "unknown"))
 
 
+def trial_mode_of_lane(meta: dict[str, Any]) -> str:
+    explicit = meta.get("trial_mode")
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip()
+    lane = str(meta.get("lane", ""))
+    if lane.endswith(("-unforced", "-continuous")):
+        return "voluntary"
+    if lane in {"codex-graph-cli", "claude-code-mcp", "agy-mcp"}:
+        return "forced"
+    return "unknown"
+
+
+def transport_counts(meta: dict[str, Any], metrics: dict[str, Any], connected: bool | None = None) -> tuple[str, int, int]:
+    """Classify observed gcx transport (`mcp`, `cli`, `mixed`, `none`, `cli_or_mcp`, `unknown`)."""
+    mcp_calls = int(metrics.get("gcx_mcp_calls") or 0)
+    cli_calls = int(metrics.get("gcx_cli_calls") or 0)
+    explicit = metrics.get("gcx_transport")
+    if isinstance(explicit, str) and explicit in {"mcp", "cli", "mixed"}:
+        return explicit, mcp_calls, cli_calls
+    if mcp_calls and cli_calls:
+        return "mixed", mcp_calls, cli_calls
+    if mcp_calls:
+        return "mcp", mcp_calls, cli_calls
+    if cli_calls:
+        return "cli", mcp_calls, cli_calls
+    lane = str(meta.get("lane", ""))
+    adopted = bool(metrics.get("adopted"))
+    gcx_calls = int(metrics.get("gcx_calls") or 0)
+    if lane == "codex-graph-cli":
+        return "cli", 0, gcx_calls
+    if lane in {"claude-code-mcp", "agy-mcp", "claude-code-unforced", "claude-code-continuous"}:
+        return "mcp", gcx_calls if adopted else 0, 0
+    if lane in {"codex-unforced", "codex-continuous"}:
+        if not adopted:
+            return "none", 0, 0
+        if connected is True:
+            return "mcp", gcx_calls, 0
+        return "cli_or_mcp", 0, 0
+    meta_transport = meta.get("transport")
+    if isinstance(meta_transport, str) and meta_transport.strip():
+        return meta_transport.strip(), 0, 0
+    return "none" if not adopted else "unknown", 0, 0
+
+
 def _unforced_row(meta: dict[str, Any], model: str, trace: str, r: dict[str, Any]) -> Row:
     m = r["metrics"]
+    transport, mcp_calls, cli_calls = transport_counts(meta, m, m.get("gcx_connected"))
     return Row(
-        trace=trace, lane=meta["lane"], client=meta["client"], model=model,
+        trace=trace, lane=meta["lane"], trial_mode=trial_mode_of_lane(meta), transport=transport,
+        client=meta["client"], model=model,
         repo=r["repo"], language=LANGUAGE_BY_REPO.get(r["repo"], "unknown"),
         workflow=workflow_of_task(r["task_id"], r["kind"]), task=r["task_id"], kind=r["kind"],
         arm=r["arm"], round=r["round"], success=bool(r["success"]), status=r["status"],
@@ -114,6 +164,7 @@ def _unforced_row(meta: dict[str, Any], model: str, trace: str, r: dict[str, Any
         gcx_connected=m["gcx_connected"], not_ready=m["not_ready"],
         false_safe=bool(r["grade"]["claims_no_dependents"]),
         repeat_reads=m["repeat_reads"], patch_lines=None, unrelated_files=None,
+        gcx_mcp_calls=mcp_calls, gcx_cli_calls=cli_calls,
     )
 
 
@@ -121,18 +172,22 @@ def _episode_row(meta: dict[str, Any], model: str, trace: str, r: dict[str, Any]
     m = r["metrics"]
     patch = r["patch"]
     connected = [s["metrics"]["gcx_connected"] for s in r["steps"] if s["metrics"]["gcx_connected"] is not None]
+    gcx_connected = all(connected) if connected else None
+    transport, mcp_calls, cli_calls = transport_counts(meta, m, gcx_connected)
     status = "aborted" if r["aborted"] else "ok"
     return Row(
-        trace=trace, lane=meta["lane"], client=meta["client"], model=model,
+        trace=trace, lane=meta["lane"], trial_mode=trial_mode_of_lane(meta), transport=transport,
+        client=meta["client"], model=model,
         repo=r["repo"], language=r["language"], workflow=r["family"], task=r["episode"], kind="episode",
         arm=r["arm"], round=r["round"], success=bool(r["success"]), status=status,
         cost_usd=m["cost_usd"], total_tokens=m["total_tokens"], uncached_tokens=m["uncached_tokens"],
         wall_ms=m["wall_ms"], turns=m["turns"], tool_calls=m["tool_calls"],
         gcx_calls=m["gcx_calls"], gcx_errors=m["gcx_errors"], adopted=m["adopted"],
         first_gcx_position=m["first_gcx_position"], tokens_before_first_total=None,
-        tokens_before_first_uncached=None, gcx_connected=all(connected) if connected else None,
+        tokens_before_first_uncached=None, gcx_connected=gcx_connected,
         not_ready=None, false_safe=bool(r["false_no_dependents"]), repeat_reads=m["repeat_reads"],
         patch_lines=patch["insertions"] + patch["deletions"], unrelated_files=len(patch["unrelated_files"]),
+        gcx_mcp_calls=mcp_calls, gcx_cli_calls=cli_calls,
     )
 
 
