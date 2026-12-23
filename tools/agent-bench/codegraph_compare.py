@@ -254,7 +254,7 @@ Question: {q}"""
         "--output-format",
         "stream-json",
         "--model",
-        "Gemini 3.6 Flash (Low)",
+        "Gemini Helium (Low)",
         "--mode",
         "accept-edits",
         # Same rationale as agent_run.py's run_agy_arm: read_file only

@@ -720,7 +720,7 @@ def main() -> int:
     model = args.model or {
         "codex": "gpt-5.4-mini",
         "claude": "haiku",
-        "agy": "Gemini 3.6 Flash (Low)",
+        "agy": "Gemini Helium (Low)",
     }[args.client]
 
     try:

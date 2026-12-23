@@ -113,7 +113,7 @@ leaves the user's own `agy` setup altered:
 
 ```bash
 python3 tools/agent-bench/agent_run.py --client agy \
-  --gcx target/release/gcx --model "Gemini 3.6 Flash (Low)" --reasoning low \
+  --gcx target/release/gcx --model "Gemini Helium (Low)" --reasoning low \
   --label agy-smoke --repo cobra --rounds 1
 ```
 
