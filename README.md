@@ -810,7 +810,7 @@ The graph database and metadata are stored locally (one store per worktree path,
 
 # Linux: $XDG_CACHE_HOME/gitcortex; macOS: ~/Library/Caches/gitcortex
 <platform-cache>/gitcortex/models/
-    # fastembed model weights (~23 MB, downloaded once, shared across all repos)
+    # fastembed model weights (~23 MB, downloaded once and only with GCX_ENABLE_SEMANTIC=1, shared across all repos)
 ```
 
 Use `gcx storage list`, `gcx storage prune`, `gcx storage gc`, and `gcx storage compact` to inspect and reclaim local disk space (all maintenance subcommands are dry-run by default until `--apply` is passed).

@@ -25,7 +25,7 @@ pub enum SemanticState {
         embedder: Box<Embedder>,
         index: Box<SemanticIndex>,
     },
-    /// Initialisation failed (no network, disk error, etc.) — text-only forever.
+    /// Not opted in via `GCX_ENABLE_SEMANTIC=1`, or initialisation failed — text-only forever.
     Disabled,
 }
 use rmcp::{
