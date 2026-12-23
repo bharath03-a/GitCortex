@@ -816,7 +816,7 @@ The graph database and metadata are stored locally (one store per worktree path,
 
 # Linux: $XDG_CACHE_HOME/gitcortex; macOS: ~/Library/Caches/gitcortex
 <platform-cache>/gitcortex/models/
-    # fastembed model weights (~23 MB, downloaded once, shared across all repos)
+    # fastembed model weights (~23 MB, downloaded once and only with GCX_ENABLE_SEMANTIC=1, shared across all repos)
 ```
 
 Use `gcx storage list`, `gcx storage prune`, `gcx storage gc`, and `gcx storage compact` to inspect and reclaim local disk space (all maintenance subcommands are dry-run by default until `--apply` is passed).
@@ -880,7 +880,7 @@ GitCortex builds a **syntactic** graph from tree-sitter ASTs. That's deliberate,
 - Pass-2 LLD annotation (SOLID hints, design patterns, code smells, cyclomatic complexity), schema is already in place.
 - Remote `GraphStore` backend for team-shared graphs (the trait boundary exists today).
 - Deeper Java/Go modeling (fields, annotations, structural interface satisfaction).
-- Code-specific embedding model swap (current: AllMiniLM-L6-v2; identifier tokenisation captures most of the gain cheaply in the meantime).
+- Code-specific embedding model swap (current: AllMiniLM-L6-v2, used only for optional background vector prewarming; shipped CLI/MCP search is lexical ranking with identifier tokenisation).
 
 See [open issues](https://github.com/bharath03-a/GitCortex/issues) for the live list.
 

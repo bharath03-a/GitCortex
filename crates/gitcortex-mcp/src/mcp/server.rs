@@ -545,6 +545,11 @@ fn maintain_branches_bounded(
     Ok(report.dropped.len())
 }
 
+// Shipped queries are lexical; vector prewarming costs CPU with no consumer, so it is opt-in.
+fn semantic_prewarm_enabled(enable: Option<&std::ffi::OsStr>, disabled: bool) -> bool {
+    !disabled && enable.is_some_and(|value| value == "1")
+}
+
 fn spawn_background_services(repo_root: &Path, handler: &GitCortexServer, gate: CleanupGate) {
     spawn_branch_maintenance(repo_root, handler, gate);
     // The watcher and semantic indexer run once per repository daemon, not once
@@ -562,11 +567,16 @@ fn spawn_background_services(repo_root: &Path, handler: &GitCortexServer, gate: 
     );
 
     let (sem_arc, store_arc, default_branch) = handler.semantic_context();
-    if std::env::var_os("GCX_DISABLE_SEMANTIC").is_some() {
+    if !semantic_prewarm_enabled(
+        std::env::var_os("GCX_ENABLE_SEMANTIC").as_deref(),
+        std::env::var_os("GCX_DISABLE_SEMANTIC").is_some(),
+    ) {
         if let Ok(mut state) = sem_arc.lock() {
             *state = SemanticState::Disabled;
         }
-        tracing::info!("semantic search disabled by GCX_DISABLE_SEMANTIC");
+        tracing::info!(
+            "semantic vector prewarming off (set GCX_ENABLE_SEMANTIC=1; GCX_DISABLE_SEMANTIC overrides)"
+        );
         return;
     }
     let repo_id = branch::storage_repo_id(repo_root);
@@ -744,6 +754,19 @@ mod tests {
     use tokio::io::AsyncWriteExt;
 
     const DEADLINE: Duration = Duration::from_secs(15);
+
+    #[test]
+    fn semantic_prewarm_is_opt_in_and_disable_overrides() {
+        let one = std::ffi::OsStr::new("1");
+        assert!(!semantic_prewarm_enabled(None, false));
+        assert!(!semantic_prewarm_enabled(
+            Some(std::ffi::OsStr::new("0")),
+            false
+        ));
+        assert!(semantic_prewarm_enabled(Some(one), false));
+        assert!(!semantic_prewarm_enabled(Some(one), true));
+        assert!(!semantic_prewarm_enabled(None, true));
+    }
 
     #[test]
     fn daemon_maintenance_prunes_only_confirmed_stale_branches() {

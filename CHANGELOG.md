@@ -11,6 +11,7 @@ are tag dates.
 
 ### Changed
 - **`gcx blast-radius --format json` and MCP `blast_radius` no longer report unassessed files as safe:** A new `coverage` object lists changed files in which no indexed symbol changed. When only such files changed, `risk` is now `UNKNOWN` instead of `NONE`. Existing keys are unchanged.
+- **Background semantic vector prewarming is now opt-in:** The daemon no longer downloads the embedding model, refreshes graph vectors, or writes vector files unless `GCX_ENABLE_SEMANTIC=1` is set. `GCX_DISABLE_SEMANTIC` still overrides and disables it when present. CLI and MCP search remain lexical (`semantic_available: false`) and their results are unchanged. The setting does not itself remove existing vector files; normal branch cleanup still applies to them.
 
 ### Fixed
 - **Fewer wrong `resolved` Go package calls:** Imports that imply the same package name, `go.work` replacements, and `replace` directives to other modules no longer link to a local namesake as proven. Calls within the Go source tree (`std` and `cmd`) link to their packages.

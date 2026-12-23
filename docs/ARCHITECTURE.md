@@ -45,7 +45,7 @@ GitCortex is a local-first, branch-aware code knowledge graph for Git repositori
 | `gitcortex-core` | Shared types (`Node`, `Edge`, `GraphDiff`) and the `GraphStore` trait | **No** | Zero I/O, zero async, zero dependencies on the rest of the workspace |
 | `gitcortex-indexer` | tree-sitter parsing + git2 differ + producing `GraphDiff` | **No** | CPU-bound, runs synchronously |
 | `gitcortex-store` | `KuzuGraphStore` — local embedded KuzuDB implementation of `GraphStore` | **No** | Blocking calls only; consumers must `spawn_blocking` if invoked from async |
-| `gitcortex-mcp` | MCP handlers, repository daemon (`rmcp`), watcher, and semantic index | **Yes** | Async service boundary; one daemon owns each open repository graph |
+| `gitcortex-mcp` | MCP handlers, repository daemon (`rmcp`), watcher, and opt-in semantic vector prewarming | **Yes** | Async service boundary; one daemon owns each open repository graph |
 | `viz/` (under `gitcortex-mcp`) | React + Vite + Cosmograph frontend, embedded via `include_bytes!` | n/a | Built by `build.rs`; output at `crates/gitcortex-mcp/dist-viz/` |
 
 ### Dependency graph
@@ -124,7 +124,7 @@ The `gcx viz` HTTP server is a parallel surface that exposes the same store data
     daemon.log          # most recent daemon startup diagnostics
 
 <platform-cache>/gitcortex/models/
-    # replaceable semantic-model weights shared across repositories
+    # semantic-model weights (only with GCX_ENABLE_SEMANTIC=1), shared across repositories
 ```
 
 Path lookup is deterministic from a stable BLAKE3 hash of the absolute working-tree path. Linux follows XDG data/cache roots and macOS uses native Application Support/Cache locations. One Git repo has one graph file; branches are table-namespaced within it.

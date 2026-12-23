@@ -1777,6 +1777,7 @@ Branch names are sanitised for use as KuzuDB table prefixes: `/` â†’ `__`, `-` â
 | `TERM=dumb` | Disable colour (same as above). |
 | `GCX_STORE_PATH` | Override the platform data directory used for graph state. |
 | `GCX_CACHE_PATH` | Override the platform cache directory used for model weights. |
-| `GCX_DISABLE_SEMANTIC` | Disable local embedding-model initialization and use text/graph search only. Any set value enables this mode. |
+| `GCX_ENABLE_SEMANTIC` | Set to `1` to opt in to background semantic vector prewarming (embedding-model download, graph vector refreshes, vector file writes). Off by default. CLI/MCP search is lexical either way and its results do not change. Read from the repository daemon's startup environment; stop/restart an already-running daemon for a new setting to apply. |
+| `GCX_DISABLE_SEMANTIC` | Disable local embedding-model initialization and vector prewarming. Any set value enables this mode and overrides `GCX_ENABLE_SEMANTIC`. Read from the repository daemon's startup environment; stop/restart an already-running daemon for a new setting to apply. |
 | `XDG_DATA_HOME` | Linux/XDG durable data root when `GCX_STORE_PATH` is unset. |
 | `XDG_CACHE_HOME` | Linux/XDG cache root when `GCX_CACHE_PATH` is unset. |
