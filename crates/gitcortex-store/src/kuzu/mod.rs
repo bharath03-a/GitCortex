@@ -1425,7 +1425,7 @@ impl GraphStore for KuzuGraphStore {
             self.reference_tables_empty
                 .insert(reference_table_key.clone(), false);
         }
-        let conn = self.conn()?;
+        let mut conn = self.conn()?;
 
         // ── Fast path: bulk COPY load for a fresh full index ───────────────────
         // When the branch's node table is empty this is a first full index.
@@ -1496,6 +1496,9 @@ impl GraphStore for KuzuGraphStore {
             return Ok(());
         }
 
+        // Incremental batches are small; Kuzu's default all-core pool costs
+        // more CPU in scheduling than it saves in wall time here.
+        conn.set_max_num_threads_for_exec(1);
         let skip_reference_work = refs_empty && !has_new_facts;
         let replaced_files: HashSet<String> = diff
             .removed_files
