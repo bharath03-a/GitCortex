@@ -1,14 +1,11 @@
-use std::{
-    collections::HashSet,
-    path::{Path, PathBuf},
-};
+use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use clap::Subcommand;
+use gitcortex_mcp::mcp::branch_gc::{prune_stale_branches, GitKeepState};
 use gitcortex_store::{
-    branch::{self, BranchKind},
-    kuzu::{BranchGcReport, KuzuGraphStore},
-    meta::BranchEntry,
+    branch,
+    kuzu::{CompactReport, KuzuGraphStore, ReclaimOutcome, ReclaimSkip},
     usage::{
         apply_prune, inspect_repo_dir, plan_prune, scan_store_root, PrunePolicy, RepoStatus,
         RepoUsage,
@@ -28,6 +25,8 @@ pub enum StorageCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Report path-free disk totals for all local GitCortex stores as JSON.
+    Summary,
     /// Reclaim orphaned stores, historical backups, or stale unknown stores (dry-run by default).
     Prune {
         /// Select stores whose repository directory was deleted (parent still exists).
@@ -51,6 +50,10 @@ pub enum StorageCmd {
     },
     /// Reclaim unused space inside `graph.kuzu` via atomic payload swap (dry-run by default).
     Compact {
+        /// Replace the graph only if that frees enough disk space, at most once a day.
+        /// Otherwise print why it was skipped and exit successfully.
+        #[arg(long, requires = "apply")]
+        if_needed: bool,
         /// Perform the compaction (without `--apply`, only prints current payload usage).
         #[arg(long)]
         apply: bool,
@@ -60,6 +63,14 @@ pub enum StorageCmd {
 pub fn run(cmd: StorageCmd) -> Result<()> {
     match cmd {
         StorageCmd::List { all, json } => run_list(all, json),
+        StorageCmd::Summary => {
+            let summary = gitcortex_store::usage::summarize_storage_roots(
+                &branch::data_root(),
+                &branch::cache_root(),
+            )?;
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+            Ok(())
+        }
         StorageCmd::Prune {
             orphaned,
             backups,
@@ -67,7 +78,10 @@ pub fn run(cmd: StorageCmd) -> Result<()> {
             apply,
         } => run_prune(orphaned, backups, unknown_older_than, apply),
         StorageCmd::Gc { apply } => run_gc(apply),
-        StorageCmd::Compact { apply } => run_compact(apply),
+        StorageCmd::Compact {
+            if_needed: true, ..
+        } => run_compact_if_needed(),
+        StorageCmd::Compact { apply, .. } => run_compact(apply),
     }
 }
 
@@ -208,6 +222,15 @@ fn run_prune(
             paint(name_style(), &format_bytes(plan.bytes)),
             plan.items.len(),
         );
+        if plan
+            .items
+            .iter()
+            .any(|(usage, _)| usage.status == RepoStatus::Backup)
+        {
+            println!(
+                "A backup is deleted only if its live graph can be read and returns the same rows. Index pages are not checked."
+            );
+        }
         return Ok(());
     }
 
@@ -217,6 +240,19 @@ fn run_prune(
         paint(header_style(), "pruned:"),
         paint(name_style(), &format_bytes(report.removed)),
     );
+    if !report.skipped_changed.is_empty() {
+        println!(
+            "Skipped {} changed prune target(s). Run the preview again.",
+            report.skipped_changed.len()
+        );
+    }
+    for (path, reason) in &report.skipped_recovery {
+        println!("Kept {}: {reason}.", path.display());
+    }
+    if !report.skipped_recovery.is_empty() {
+        println!("Kept backups are never removed automatically; delete them by hand once the live graph is known good.");
+    }
+
     if !report.skipped_locked.is_empty() {
         println!(
             "{} {} locked item(s) skipped:",
@@ -228,117 +264,6 @@ fn run_prune(
         }
     }
     Ok(())
-}
-
-struct GitKeepState {
-    local_branches: HashSet<String>,
-    /// `(worktree_id_8hex, full_head_sha)` for each currently detached worktree.
-    detached_heads: Vec<(String, String)>,
-}
-
-impl GitKeepState {
-    fn load(repo_root: &Path) -> Result<Self> {
-        let refs_out = std::process::Command::new("git")
-            .args(["for-each-ref", "--format=%(refname:short)", "refs/heads"])
-            .current_dir(repo_root)
-            .output()
-            .context("git for-each-ref failed")?;
-        if !refs_out.status.success() {
-            anyhow::bail!("git for-each-ref refs/heads failed");
-        }
-        let local_branches: HashSet<String> = String::from_utf8(refs_out.stdout)?
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .map(ToOwned::to_owned)
-            .collect();
-
-        let wt_out = std::process::Command::new("git")
-            .args(["worktree", "list", "--porcelain"])
-            .current_dir(repo_root)
-            .output()
-            .context("git worktree list failed")?;
-        let mut detached_heads = Vec::new();
-        if wt_out.status.success() {
-            let text = String::from_utf8_lossy(&wt_out.stdout);
-            let mut cur_path: Option<PathBuf> = None;
-            let mut cur_head: Option<String> = None;
-            let mut cur_detached = false;
-            let flush = |path: &mut Option<PathBuf>,
-                         head: &mut Option<String>,
-                         detached: &mut bool,
-                         out: &mut Vec<(String, String)>| {
-                if *detached {
-                    if let (Some(p), Some(h)) = (path.take(), head.take()) {
-                        out.push((branch::worktree_id(&p), h));
-                    }
-                }
-                *path = None;
-                *head = None;
-                *detached = false;
-            };
-            for line in text.lines() {
-                let line = line.trim();
-                if line.is_empty() {
-                    flush(
-                        &mut cur_path,
-                        &mut cur_head,
-                        &mut cur_detached,
-                        &mut detached_heads,
-                    );
-                } else if let Some(p) = line.strip_prefix("worktree ") {
-                    cur_path = Some(PathBuf::from(p));
-                } else if let Some(h) = line.strip_prefix("HEAD ") {
-                    cur_head = Some(h.to_owned());
-                } else if line == "detached" {
-                    cur_detached = true;
-                }
-            }
-            flush(
-                &mut cur_path,
-                &mut cur_head,
-                &mut cur_detached,
-                &mut detached_heads,
-            );
-        }
-
-        Ok(Self {
-            local_branches,
-            detached_heads,
-        })
-    }
-
-    fn should_keep(&self, entry: &BranchEntry) -> bool {
-        match entry.kind {
-            BranchKind::Commit => true,
-            BranchKind::Branch => self.local_branches.contains(&entry.name),
-            BranchKind::Detached => {
-                if let Some(wt_id) = entry.worktree_id.as_deref() {
-                    let short_sha = entry
-                        .name
-                        .strip_prefix(&format!("detached_{wt_id}_"))
-                        .unwrap_or(&entry.name);
-                    self.detached_heads
-                        .iter()
-                        .any(|(id, sha)| id == wt_id && sha.starts_with(short_sha))
-                } else {
-                    self.detached_heads
-                        .iter()
-                        .any(|(_, sha)| sha.starts_with(&entry.name))
-                }
-            }
-        }
-    }
-}
-
-/// Run branch GC against an already-open store (used by `gcx hook --branch-switch`).
-pub(crate) fn run_gc_on_store(
-    repo_root: &Path,
-    store: &mut KuzuGraphStore,
-) -> Result<BranchGcReport> {
-    let state = GitKeepState::load(repo_root)?;
-    let report = store.prune_branches(&|entry| state.should_keep(entry))?;
-    Ok(report)
 }
 
 fn run_gc(apply: bool) -> Result<()> {
@@ -357,7 +282,7 @@ fn run_gc(apply: bool) -> Result<()> {
     };
 
     let report = if apply {
-        store.prune_branches(&|entry| state.should_keep(entry))?
+        prune_stale_branches(&repo_root, &mut store, &state)?
     } else {
         store.plan_prune_branches(&|entry| state.should_keep(entry))?
     };
@@ -438,7 +363,25 @@ fn run_compact(apply: bool) -> Result<()> {
         return Ok(());
     }
 
-    let report = KuzuGraphStore::compact(&repo_root)?;
+    print_compact_report(KuzuGraphStore::compact(&repo_root)?);
+    Ok(())
+}
+
+fn run_compact_if_needed() -> Result<()> {
+    match KuzuGraphStore::reclaim_if_needed(&current_repo_root()?)? {
+        ReclaimOutcome::Reclaimed(report) => print_compact_report(report),
+        ReclaimOutcome::Skipped(reason) => println!(
+            "{}",
+            paint(
+                hint_style(),
+                &format!("Skipped compaction: {}.", skip_reason(reason))
+            )
+        ),
+    }
+    Ok(())
+}
+
+fn print_compact_report(report: CompactReport) {
     let saved = report.before.saturating_sub(report.after);
     println!(
         "{} {} -> {} ({} reclaimed).",
@@ -447,7 +390,21 @@ fn run_compact(apply: bool) -> Result<()> {
         paint(name_style(), &format_bytes(report.after)),
         paint(name_style(), &format_bytes(saved)),
     );
-    Ok(())
+}
+
+fn skip_reason(reason: ReclaimSkip) -> &'static str {
+    match reason {
+        ReclaimSkip::NoGraph => "this repository has no local graph yet",
+        ReclaimSkip::Busy => "the graph store is in use by another process",
+        ReclaimSkip::RecoveryArtifacts => {
+            "files from an interrupted operation are next to the graph and were left in place"
+        }
+        ReclaimSkip::PayloadTooSmall => "the graph is too small to free enough disk space",
+        ReclaimSkip::Unchanged => "the graph has not changed since the last attempt",
+        ReclaimSkip::Cooldown => "the last attempt was less than 24 hours ago",
+        ReclaimSkip::InsufficientSpace => "there is not enough free disk space to build a copy",
+        ReclaimSkip::InsufficientSavings => "a compacted copy would not free enough disk space",
+    }
 }
 
 fn status_label(status: RepoStatus) -> &'static str {
@@ -473,5 +430,37 @@ pub(crate) fn format_bytes(bytes: u64) -> String {
         format!("{:.1} KiB", b / KIB)
     } else {
         format!("{bytes} B")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::*;
+
+    #[derive(Parser)]
+    struct TestCli {
+        #[command(subcommand)]
+        cmd: StorageCmd,
+    }
+
+    fn parse_compact(flags: &[&str]) -> Option<(bool, bool)> {
+        let args = ["gcx", "compact"].iter().chain(flags);
+        match TestCli::try_parse_from(args).ok()?.cmd {
+            StorageCmd::Compact { if_needed, apply } => Some((if_needed, apply)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn compact_if_needed_is_opt_in_and_requires_apply() {
+        assert_eq!(parse_compact(&[]), Some((false, false)));
+        assert_eq!(parse_compact(&["--apply"]), Some((false, true)));
+        assert_eq!(
+            parse_compact(&["--if-needed", "--apply"]),
+            Some((true, true))
+        );
+        assert_eq!(parse_compact(&["--if-needed"]), None);
     }
 }

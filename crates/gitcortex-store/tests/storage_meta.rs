@@ -233,6 +233,7 @@ fn inventory_classifies_every_known_entry() {
         "daemon.log",
         "calls.jsonl",
         "calls.jsonl.1",
+        "last_storage_reclaim",
         "worktrees/wt01/state",
     ] {
         fs::write(dir.join(name), b"r").unwrap();
@@ -276,6 +277,7 @@ fn inventory_classifies_every_known_entry() {
         "daemon.log",
         "calls.jsonl",
         "calls.jsonl.1",
+        "last_storage_reclaim",
         "worktrees/wt01/state",
     ] {
         assert_eq!(by_rel[Path::new(name)], EntryClass::Runtime, "for {name}");

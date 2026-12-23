@@ -7,6 +7,14 @@ from release tags and commit history after the fact, so they summarise what
 shipped rather than what was written at release time. Dates for those entries
 are tag dates.
 
+## [Unreleased]
+
+### Changed
+- **`gcx blast-radius --format json` and MCP `blast_radius` no longer report unassessed files as safe:** A new `coverage` object lists changed files in which no indexed symbol changed. When only such files changed, `risk` is now `UNKNOWN` instead of `NONE`. Existing keys are unchanged.
+
+### Fixed
+- **Fewer wrong `resolved` Go package calls:** Imports that imply the same package name, `go.work` replacements, and `replace` directives to other modules no longer link to a local namesake as proven. Calls within the Go source tree (`std` and `cmd`) link to their packages.
+
 ## [0.8.0] - 2026-11-25
 
 **Upgrade note (schema v15):** Existing pre-0.8.0 stores require a one-time rebuild via `gcx init` (or `gcx init --editor none` for CLI-only).

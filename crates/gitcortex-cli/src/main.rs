@@ -1,5 +1,6 @@
 mod cmd;
 pub mod exit;
+mod inert;
 pub mod style;
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -126,6 +127,9 @@ enum Commands {
         /// HTTP port (web mode only).
         #[arg(long, default_value_t = 5678)]
         port: u16,
+        /// Visualise even when the branch index is not `ready` (web API responses record the state).
+        #[arg(long)]
+        allow_stale: bool,
     },
     /// Show the blast radius of changes between two branches.
     ///
@@ -399,7 +403,8 @@ fn main() {
             branch,
             format,
             port,
-        } => gitcortex_viz::run(branch, port, format),
+            allow_stale,
+        } => cmd::viz::run(branch, port, format, allow_stale),
         Commands::BlastRadius {
             base,
             head,

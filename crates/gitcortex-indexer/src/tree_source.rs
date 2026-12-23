@@ -1,4 +1,4 @@
-use crate::{differ::FileChange, IncrementalIndexer};
+use crate::{differ::FileChange, go_modules::GoModules, IncrementalIndexer};
 use git2::{FileMode, Repository};
 use gitcortex_core::error::{GitCortexError, Result};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
@@ -53,9 +53,14 @@ fn tree_ignore(repo: &Repository, tree: &git2::Tree<'_>, root: &Path) -> Result<
 /// Bytes of a repository-relative source; `None` means intentionally skipped.
 pub(crate) trait SourceProvider: Sync {
     fn read(&self, path: &Path) -> Result<Option<Vec<u8>>>;
+    /// Go modules of the commit being indexed.
+    fn go_modules(&self) -> Result<GoModules>;
 }
 pub(crate) struct DiskSource<'a>(pub &'a IncrementalIndexer);
 impl SourceProvider for DiskSource<'_> {
+    fn go_modules(&self) -> Result<GoModules> {
+        GoModules::from_head(&self.0.repo_root)
+    }
     fn read(&self, path: &Path) -> Result<Option<Vec<u8>>> {
         if self.0.should_ignore(path) {
             return Ok(None);
@@ -152,6 +157,23 @@ impl TreeSource {
                 FileChange::Modified(path.to_owned())
             });
         }
+        let go_modules_changed = match &old {
+            Some(old) if !rules_changed => GoModules::differ(&repo, old, &tree)?,
+            _ => false,
+        };
+        if go_modules_changed {
+            let reported: HashSet<PathBuf> = changes.iter().map(|c| c.path().to_owned()).collect();
+            let all = repo
+                .diff_tree_to_tree(None, Some(&tree), None)
+                .map_err(git)?;
+            changes.extend(
+                all.deltas()
+                    .filter_map(|delta| delta.new_file().path().map(Path::to_owned))
+                    .filter(|path| path.extension().is_some_and(|ext| ext == "go"))
+                    .filter(|path| !reported.contains(path) && !self.excluded(path))
+                    .map(FileChange::Modified),
+            );
+        }
         if let (true, Some(old)) = (rules_changed, old) {
             // Diff rather than `Tree::walk`, whose callback rejects non-UTF-8 names.
             let reported: HashSet<PathBuf> = changes.iter().map(|c| c.path().to_owned()).collect();
@@ -171,6 +193,11 @@ impl TreeSource {
     }
 }
 impl SourceProvider for TreeSource {
+    fn go_modules(&self) -> Result<GoModules> {
+        let repo = self.repo()?;
+        let tree = repo.find_tree(self.tree).map_err(git)?;
+        GoModules::from_tree(&repo, &tree)
+    }
     fn read(&self, path: &Path) -> Result<Option<Vec<u8>>> {
         let repo = self.repo()?;
         let tree = repo.find_tree(self.tree).map_err(git)?;
@@ -444,6 +471,53 @@ mod tests {
             .added_nodes
             .iter()
             .any(|n| n.file.as_os_str() == "link.rs" || n.file.as_os_str() == "module.rs"));
+    }
+
+    #[test]
+    fn unreserved_tree_index_never_reads_reserved_blobs() {
+        const GUIDE: &str = "# Guide\n\nText\n";
+        let root = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(root.path()).unwrap();
+        let sha = raw_commit(
+            &repo,
+            None,
+            &[
+                (
+                    b".gitcortex",
+                    0o040000,
+                    Entry::Tree(vec![
+                        (&b"guide.md"[..], REGULAR, Entry::File(GUIDE)),
+                        (&b"ignore"[..], REGULAR, Entry::File("skipped.rs\n")),
+                    ]),
+                ),
+                (b"kept.rs", REGULAR, Entry::File(FN_A)),
+                (b"skipped.rs", REGULAR, Entry::File(FN_B)),
+            ],
+        );
+        let indexer = IncrementalIndexer::new(root.path()).unwrap();
+        let guide = std::path::Path::new(".gitcortex/guide.md");
+        let (full, _) = indexer.run_tree(&sha, None).unwrap();
+        assert!(full.source_hashes.iter().any(|(path, _)| path == guide));
+
+        let blob = git2::Oid::hash_object(git2::ObjectType::Blob, GUIDE.as_bytes())
+            .unwrap()
+            .to_string();
+        std::fs::remove_file(
+            repo.path()
+                .join("objects")
+                .join(&blob[..2])
+                .join(&blob[2..]),
+        )
+        .unwrap();
+        assert!(indexer.run_tree(&sha, None).is_err());
+        let (diff, actual) = indexer.run_tree_unreserved(&sha).unwrap();
+        assert_eq!(actual, sha);
+        assert!(names(&diff).contains(&"alpha"));
+        assert!(
+            !names(&diff).contains(&"beta"),
+            "committed rules were skipped"
+        );
+        assert!(diff.source_hashes.iter().all(|(path, _)| path != guide));
     }
 
     #[test]

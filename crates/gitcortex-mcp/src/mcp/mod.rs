@@ -1,15 +1,20 @@
 pub mod agent;
 pub(crate) mod audit;
+pub mod branch_gc;
 pub mod centrality;
 pub mod clustering;
+pub mod coverage;
 pub(crate) mod git_helpers;
 pub mod guidance;
 pub(crate) mod helpers;
 pub mod ignore_rules;
+pub mod impact;
+pub(crate) mod maintenance;
 
 pub(crate) mod params;
 pub mod planner;
 pub mod readiness;
+pub mod revision;
 pub mod search;
 pub mod server;
 pub mod subgraph;

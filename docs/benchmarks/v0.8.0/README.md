@@ -11,7 +11,7 @@ See [`provenance.json`](provenance.json) for file checksums and suite metadata.
 - **Results:** **45/45 PASS (100%)**, **Hit@1 = 100%**, **MRR = 1.000**, **NDCG@5 = 0.925**, **NDCG@10 = 0.971**, **MAP@5 = 0.897**, **Precision@5 = 0.640** (naturally capped because tasks average ~3.2 ground-truth files across 5 slots), **File Recall = 1.000**.
 
 ### 2. Paired Coding-Agent Benchmark — Codex CLI (35 tasks, 5 core repos)
-- **Artifact:** [`agent-codex-35.jsonl`](agent-codex-35.jsonl) (`gpt-6.1-sol`, low reasoning; baseline shell/grep vs. shell/grep + GitCortex MCP).
+- **Artifact:** [`agent-codex-35.jsonl`](agent-codex-35.jsonl) (`gpt-6.1-sol`, low reasoning; baseline shell/grep vs. shell/grep + GitCortex CLI, recorded as `codex-graph-cli`).
 - **Results:** **35/35 PASS**, 0 invalid, 0 quality regressions.
   - Evidence quality mean: **0.943 → 0.986**
   - Total tokens: **3,877,403 → 3,124,734 (-19.4%, 1.22× geomean)**

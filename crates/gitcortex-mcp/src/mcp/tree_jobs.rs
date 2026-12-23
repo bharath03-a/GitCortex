@@ -18,11 +18,7 @@ pub const RETRY_AFTER: Duration = Duration::from_secs(60);
 
 /// Resolve `rev^{commit}` to a full SHA without consulting HEAD or a checkout.
 pub fn resolve_commit(root: &Path, rev: &str) -> anyhow::Result<String> {
-    Ok(git2::Repository::open(root)?
-        .revparse_single(rev)?
-        .peel_to_commit()?
-        .id()
-        .to_string())
+    Ok(super::revision::resolve_exact_revision(root, rev)?)
 }
 /// Full SHA of the local branch `name`; `None` when no such branch exists.
 /// Unlike [`resolve_commit`], revision syntax such as `main~1` is not a branch.
@@ -82,6 +78,25 @@ pub fn apply_tree_index(
     let plan = begin_tree_apply(store, key, sha)?;
     let diff = tree_diff(root, &plan)?;
     finish_tree_apply(root, store, key, plan, diff)
+}
+
+/// Build the checked-out `key` from the tree of commit `sha`, in the scope a
+/// disk reconcile keeps rather than the wider one of [`apply_tree_index`].
+pub(crate) fn bootstrap_tree_index(
+    root: &Path,
+    store: &mut dyn GraphStore,
+    key: &str,
+    sha: &str,
+) -> anyhow::Result<()> {
+    super::readiness::remove_overlay_checkpoint(root, key)?;
+    // The diff is always full, so apply it as a full rebuild.
+    let plan = TreeApply {
+        baseline: None,
+        ..begin_tree_apply(store, key, sha.to_owned())?
+    };
+    let (diff, _) = IncrementalIndexer::new(root)?.run_tree_unreserved(&plan.sha)?;
+    finish_tree_apply(root, store, key, plan, diff)?;
+    Ok(())
 }
 
 struct TreeApply {

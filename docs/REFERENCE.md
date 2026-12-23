@@ -249,6 +249,7 @@ Every MCP tool response carries an `index` metadata envelope with `state`,
 | `unavailable` | `false` | Repository or store state could not be inspected. |
 
 **Overlay checkpoint & skipped-file rule:**
+- The watcher batches file events. After quiet checks, its fallback scan for missed events backs off from 2 to 4 to 8 seconds. A new source event resets the interval. A missed event can therefore take up to one scan interval plus processing time to reconcile. Readiness verifies disk state independently.
 - After a successful live watcher batch on a dirty checkout, the daemon atomically writes `<branch_key>.overlay` next to `<branch_key>.dirty` containing `{ head, branch_key, files: { path -> git_blob_sha1 | null }, ignore: git_blob_sha1 | null }`, where `ignore` is the hash of the working-tree `.gitcortex/ignore` the overlay was indexed under. The `.dirty` marker stays set until the working tree returns to a clean `HEAD`.
 - `readiness::inspect` certifies a dirty checkout (`state = "ready"`, `working_tree_verified = true`) only when `.dirty` is set, no watcher events are pending, the checkpoint's `head` and `branch_key` match the checkout, its path set exactly equals `changed_sources(root)`, every file's current git-blob SHA-1 on disk matches the checkpoint (`null` for deleted tracked files whose path is absent on disk), and the current `.gitcortex/ignore` hash matches `ignore`.
 - **Ignored and unsupported files** (`.gitcortex/ignore` patterns, `.git/`, `.gitcortex/`, `target/`, `node_modules/`, and non-indexed extensions) are excluded by `IncrementalIndexer::includes_path` from both `changed_sources(root)` and the checkpoint: they do not block certification and are never claimed as indexed. When a file already in the graph becomes ignored, its nodes are removed on its next change.
@@ -508,15 +509,36 @@ gcx blast-radius [OPTIONS]
 
 **Formats:**
 - `text` — human-readable terminal output
-- `json` — machine-readable `{ base, head, risk, changed_count, affected_count, changed_nodes, affected_callers }` object
+- `json` — machine-readable `{ base, head, risk, changed_count, affected_count, changed_nodes, affected_callers, coverage }` object
 - `github-comment` — Markdown suitable for posting as a sticky PR comment (used by the CI workflow)
+
+**`risk`** describes the changed symbols in the graph:
+
+| Value | Meaning |
+|-------|---------|
+| `NONE` | Nothing changed between the two commits |
+| `UNKNOWN` | Files changed, but no indexed symbol did, so nothing was assessed. Not an all-clear. These reports said `NONE` through 0.8.0. |
+| `LOW`, `MEDIUM`, `HIGH`, `CRITICAL` | Band for the affected callers. It does not cover the files listed in `coverage`. |
+
+**`coverage`** has the same shape in CLI JSON and the MCP `blast_radius` tool:
+
+| Field | Description |
+|-------|-------------|
+| `state` | `complete` when every changed file has a changed indexed symbol, otherwise `partial` |
+| `unassessed_file_count` | Exact number of changed files in which no indexed symbol changed: unsupported or ignored files, and edits outside any symbol |
+| `unassessed_files` | The first 50 of those paths, sorted. A renamed file can appear under both names. |
+| `truncated` | Whether `unassessed_files` is shorter than the count |
+
+`complete` is judged per file: an edit outside any symbol is not reported when
+the same file also has a changed symbol. Scripts that gate on risk should require
+`coverage.state == "complete"` or review the listed files.
 
 **Examples:**
 
 ```bash
 gcx blast-radius --base main --head HEAD --format text
 gcx blast-radius --base main --head feat/auth
-gcx blast-radius --base main --head HEAD --format json | jq '.risk'
+gcx blast-radius --base main --head HEAD --format json | jq '{risk, coverage}'
 gcx blast-radius --base main --head HEAD --format github-comment > /tmp/comment.md
 ```
 
@@ -535,6 +557,15 @@ gcx viz [OPTIONS]
 | `--branch <BRANCH>` | current branch (fallback `main`) | Branch to visualise |
 | `--format <FORMAT>` | `web` | `web` (embedded interactive UI), `html` (legacy HTML + CDN), `dot` (Graphviz DOT), `svg`, `graphml`, `cypher` |
 | `--port <PORT>` | `5678` | HTTP port for `web` mode (if occupied, `gcx viz` reports the port and suggests `gcx viz --port <free-port>`) |
+| `--allow-stale` | false | Visualise a graph that would otherwise be refused (warns on stderr; `web` also records the state in its API) |
+
+**Readiness:** `gcx viz` refuses a graph that is `missing`, `stale`, `unverified`, or `unavailable`, and names the recovery command. There is one exception: when uncommitted source edits are the only difference from `HEAD`, `web` mode opens with a warning that says whether the graph includes them. If anything else is also wrong, or a check cannot be completed, the refusal stands. Static formats are always refused unless the graph is `ready`, because the files outlive the session. For `gcx viz`, `ready` means the graph matches `HEAD`.
+
+`gcx serve` indexes uncommitted edits. While those exact edits are still in the working tree, `web` mode opens with a warning that the graph includes them, and static formats are refused. If the files have changed since, or `gcx init` indexed the edits, the graph can match neither `HEAD` nor the working tree, so `gcx viz` refuses it. Commit or revert the edits and run `gcx init`, or pass `--allow-stale`.
+
+With `--allow-stale`, static formats print the same bytes as before, with the warning only on stderr. In `web` mode, `/api/graph/manifest` and `/data` include `readiness: { state, next_action, only_uncommitted_edits, includes_uncommitted_edits }`, and the status bar shows a notice when the state is not `ready`. The state is recomputed on each of those requests, so a server that started on a `ready` graph keeps serving but reports `stale` or `unverified` later. An open page checks it again when it regains focus and every 30 seconds while visible, without reloading the graph, and says so if a check fails. Other `/api/*` responses do not carry the state. Because `gcx viz` holds the graph lock, stop it before running `gcx hook` or `gcx init`.
+
+**Exit codes:** `0` success, `1` operational/store error, `2` argument error, `3` index refused as not ready (see above) unless `--allow-stale` is set.
 
 **Embedded `web` UI vs legacy `html` vs `gcx export`:**
 - `gcx viz` (`--format web`) serves the local React/Cosmograph explorer with all JS, CSS, and fonts embedded inside the `gcx` binary and readable typography (body ≥14px, UI text ≥12px, AA contrast). It holds an exclusive lock on the repository graph store while running (press `Ctrl-C` to stop; standalone CLI readers report the active owner PID and retry guidance while it runs).
@@ -645,17 +676,36 @@ gcx storage <SUBCOMMAND>
 | Subcommand | Flags | Description |
 |------------|-------|-------------|
 | `list` | `[--all] [--json]` | Show disk usage, status, and branch inventory for the current repository (or every local store with `--all`). |
-| `prune` | `[--orphaned] [--backups] [--unknown-older-than <DAYS>] [--apply]` | Plan or remove orphaned repo stores, historical `*.bak-*` / `graph.kuzu.pre-compact-*` backups, or old metadata-less stores. |
+| `summary` | | Emit path-free JSON totals by component across the local data root and model cache. |
+| `prune` | `[--orphaned] [--backups] [--unknown-older-than <DAYS>] [--apply]` | Plan or remove orphaned repo stores, historical `*.bak-*` / `graph.kuzu.pre-compact-*` backups, or metadata-less stores with an old regular `graph.kuzu` file. Unrecognized directories without a graph are preserved. A `graph.kuzu.pre-compact-*` backup or `*.bak-*` directory is removed only when its live graph can be read and returns the same rows; otherwise it is kept and the reason is printed. |
 | `gc` | `[--apply]` | Plan or drop deleted branch tables and stale detached snapshots for the current repository. |
 | `compact` | `[--apply]` | Plan or reclaim unused space inside `graph.kuzu` via atomic payload swap. |
 
 ```bash
 gcx storage list --all
+gcx storage summary                          # path-free support report
 gcx storage prune --orphaned --backups        # dry-run plan
 gcx storage prune --orphaned --backups --apply
 gcx storage gc                                # dry-run plan
 gcx storage compact --apply
 ```
+
+The backup comparison scans graph tables. It does not check Kuzu's index pages,
+so it cannot detect every kind of damage. Some damaged graphs also make Kuzu
+exhaust memory while opening them, which `gcx` cannot limit. That ends the prune
+run early, and the backup being compared is kept.
+
+`summary` reports apparent file length and, on Unix, filesystem blocks allocated.
+Allocated bytes reflect per-file accounting, which can count shared blocks more
+than once on copy-on-write filesystems. It groups graph files, WAL, embeddings,
+backups and compaction artifacts, models under the data and cache roots, and other files. Overlapping roots
+are counted once.
+It skips symlinks and works without opening or locking the graph database.
+
+The editor daemon checks daily for deleted branch indexes and stale detached
+snapshots. It waits until startup has settled and retries if the store is busy.
+Commit snapshots remain available. Older Git versions that reject NUL-delimited worktree listings retain all detached snapshots. An unreadable worktree inventory aborts cleanup. Use `gcx storage compact --apply` separately
+to return unused database pages to the filesystem.
 
 ---
 
@@ -1496,6 +1546,21 @@ Every named, referenceable syntactic entity becomes a node.
 | `throws` | Java `throws ExceptionType` — method → exception class |
 | `annotated` | Node decorated by `#[attr]`, `@decorator`, `@annotation` |
 
+**Go package calls.** A call such as `auth.Check()` is `resolved` only when
+committed `go.mod` files map its import to one repository directory holding one
+function of that name. An import without an alias is assumed to be named after
+its path; its package declaration is not read. These cases are not `resolved`:
+
+- Imports without an alias whose paths imply the same package name (`a/util` and
+  `b/util`, or `util` and `go-util`) give `inferred` name matches. An explicit
+  alias settles the name.
+- `go.work` is not used to resolve imports. An import covered by one of its
+  `replace` directives gives `inferred` name matches.
+- A `replace` in `go.mod` that points to another module or outside the repository
+  makes the import external: only a copy under `vendor/` is linked.
+- Standard library imports are external, except inside a Go source tree, where
+  `module std` has `module cmd` in its `cmd` directory.
+
 ### Node metadata
 
 Every node carries the following metadata:
@@ -1561,6 +1626,8 @@ All graph data is machine-local and never committed.
 `{repo_id}` is a stable BLAKE3 digest of the absolute repository path (`identity_version: 1`, so each checkout or linked worktree maintains its own store; shared worktree store identity is not enabled in this release). Linux uses `$XDG_DATA_HOME` (default `~/.local/share`); macOS uses `~/Library/Application Support`. Existing macOS stores under `~/.local/share/gitcortex` remain supported.
 
 Use `gcx storage list [--all]`, `gcx storage prune`, `gcx storage gc`, and `gcx storage compact` to inspect or reclaim disk usage safely (dry-run by default unless `--apply` is passed).
+
+A running daemon applies the same branch GC rules once `last_branch_gc` is older than 24 hours. It first checks 30 s after startup and then every 5 minutes. If the store is busy serving a request, it skips that check and logs it. After a failed run it waits twice as long each time, up to 6 hours, and goes back to 5 minutes after a success. Each log line gives the last attempt time, the number of failures in a row and the seconds until the next try. Log lines do not include repository paths. GC aborts without deleting anything when the worktree list is unreadable, malformed or has a detached record with no path or HEAD. Git releases that reject `worktree list -z` keep every detached snapshot.
 
 Branch names are sanitised for use as KuzuDB table prefixes: `/` → `__`, `-` → `_`, leading digits escaped.
 

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use gitcortex_core::{
     graph::{Edge, GraphDiff, Node, NodeId, NodeMetadata, Span},
-    schema::{EdgeKind, NodeKind, Visibility, SCHEMA_VERSION},
+    schema::{EdgeConfidence, EdgeKind, NodeKind, Visibility, SCHEMA_VERSION},
     store::GraphStore,
 };
 use gitcortex_store::{branch, kuzu::KuzuGraphStore};
@@ -253,6 +253,223 @@ fn replacement_edge_is_not_duplicated_when_already_present_in_diff() {
         matching_edges, 1,
         "an edge emitted by the diff must not also be restored"
     );
+}
+
+#[test]
+fn incremental_single_edge_preserves_remapping_and_skips_missing_endpoints() {
+    let (mut store, _dir) = tmp_store();
+    let folder = make_node("src", NodeKind::Folder, "src", 1);
+    let file = make_node("lib.rs", NodeKind::File, "src/lib.rs", 1);
+    store
+        .apply_diff(
+            "main",
+            &GraphDiff {
+                added_nodes: vec![folder.clone(), file.clone()],
+                ..Default::default()
+            },
+        )
+        .expect("seed endpoints");
+
+    let parsed_folder = make_node("src", NodeKind::Folder, "src", 1);
+    let edge = Edge::new(
+        parsed_folder.id.clone(),
+        file.id.clone(),
+        EdgeKind::Contains,
+    )
+    .with_confidence(EdgeConfidence::Inferred);
+    store
+        .apply_diff(
+            "main",
+            &GraphDiff {
+                added_nodes: vec![parsed_folder],
+                added_edges: vec![edge.clone(), edge.clone()],
+                ..Default::default()
+            },
+        )
+        .expect("insert a single eligible edge after deduplication");
+    let expected = Edge {
+        src: folder.id,
+        ..edge
+    };
+    assert_eq!(
+        store.list_all_edges("main").expect("list edges").as_slice(),
+        std::slice::from_ref(&expected)
+    );
+
+    store
+        .apply_diff(
+            "main",
+            &GraphDiff {
+                added_edges: vec![Edge::new(
+                    expected.src.clone(),
+                    NodeId::new(),
+                    EdgeKind::Contains,
+                )],
+                ..Default::default()
+            },
+        )
+        .expect("skip a single edge whose destination is absent");
+    assert_eq!(
+        store.list_all_edges("main").expect("list edges"),
+        [expected]
+    );
+}
+
+#[test]
+fn incremental_single_replacement_preserves_unwritten_folder_and_caller_edges() {
+    let (mut store, _dir) = tmp_store();
+    let folder = make_node("src", NodeKind::Folder, "src", 1);
+    let file = make_node("target.rs", NodeKind::File, "src/target.rs", 1);
+    let target = make_node("target", NodeKind::Function, "src/target.rs", 2);
+    let caller = make_node("caller", NodeKind::Function, "caller.rs", 1);
+    let removed_source = make_node("obsolete", NodeKind::Function, "obsolete.rs", 1);
+    let removed_source_id = removed_source.id.clone();
+    let folder_edge = Edge::new(folder.id.clone(), file.id.clone(), EdgeKind::Contains);
+    let call = Edge::call(caller.id.clone(), target.id.clone(), 3)
+        .with_confidence(EdgeConfidence::Inferred);
+    store
+        .apply_diff(
+            "main",
+            &GraphDiff {
+                added_edges: vec![
+                    folder_edge.clone(),
+                    Edge::new(file.id.clone(), target.id.clone(), EdgeKind::Contains),
+                    call.clone(),
+                    Edge::new(file.id.clone(), file.id.clone(), EdgeKind::References),
+                    Edge::call(removed_source_id.clone(), caller.id.clone(), 8),
+                ],
+                added_nodes: vec![folder, file.clone(), target, caller, removed_source],
+                ..Default::default()
+            },
+        )
+        .expect("seed folder, file and incoming call");
+
+    let replacement = make_node("target", NodeKind::Function, "src/target.rs", 5);
+    let new_contains = Edge::new(file.id.clone(), replacement.id.clone(), EdgeKind::Contains);
+    let expected_call = Edge {
+        dst: replacement.id.clone(),
+        ..call
+    };
+    store
+        .apply_diff(
+            "main",
+            &GraphDiff {
+                removed_files: vec![file.file.clone()],
+                removed_node_ids: vec![removed_source_id],
+                added_nodes: vec![file, replacement],
+                added_edges: vec![folder_edge.clone(), new_contains.clone()],
+                ..Default::default()
+            },
+        )
+        .expect("replace one symbol while retaining the file");
+
+    let edges = store.list_all_edges("main").expect("read updated edges");
+    assert_eq!(edges.len(), 3);
+    for expected in [folder_edge, new_contains, expected_call] {
+        assert!(edges.contains(&expected), "missing edge {expected:?}");
+    }
+}
+
+#[test]
+fn incremental_references_survive_late_write_failure_and_reopen() {
+    let (mut store, dir) = tmp_store();
+    let caller = make_node("caller", NodeKind::Function, "caller.rs", 1);
+    store
+        .apply_diff(
+            "main",
+            &GraphDiff {
+                added_nodes: vec![caller.clone()],
+                ..Default::default()
+            },
+        )
+        .expect("seed an empty reference table");
+
+    // The catalog aliases both spellings. Fail after the write transaction
+    // commits to verify the previous empty proof was discarded before it.
+    let epoch = branch::mutation_epoch_path(store.repo_id(), "MAIN");
+    std::fs::write(&epoch, "invalid").expect("inject a late failure");
+    let error = store
+        .apply_diff(
+            "MAIN",
+            &GraphDiff {
+                removed_files: vec![caller.file.clone()],
+                added_nodes: vec![caller.clone()],
+                deferred_calls: vec![
+                    (caller.id.clone(), "first_target".into(), 3),
+                    (caller.id.clone(), "second_target".into(), 4),
+                ],
+                ..Default::default()
+            },
+        )
+        .expect_err("invalid epoch must fail");
+    assert!(
+        error.to_string().contains("corrupt mutation epoch"),
+        "{error}"
+    );
+    std::fs::remove_file(epoch).expect("remove the injected failure");
+
+    for name in ["first_target", "second_target"] {
+        if name == "second_target" {
+            drop(store);
+            store = KuzuGraphStore::open(dir.path()).expect("reopen existing graph");
+        }
+        store
+            .apply_diff(
+                "main",
+                &GraphDiff {
+                    added_nodes: vec![make_node(name, NodeKind::Function, "target.rs", 1)],
+                    ..Default::default()
+                },
+            )
+            .expect("add a definition without new reference facts");
+        let callers = store
+            .find_callers("main", name)
+            .expect("read resolved callers");
+        assert_eq!(callers.as_slice(), std::slice::from_ref(&caller));
+    }
+}
+
+#[test]
+fn singleton_reference_reconciliation_keeps_one_call_and_other_edge_kinds() {
+    let (mut store, _dir) = tmp_store();
+    let name = r"callee's\name";
+    let caller = make_node("caller", NodeKind::Function, "src/caller.rs", 1);
+    let old_target = make_node(name, NodeKind::Function, "src/target.rs", 1);
+    store
+        .apply_diff(
+            "main",
+            &GraphDiff {
+                added_nodes: vec![caller.clone(), old_target.clone()],
+                added_edges: vec![Edge::new(
+                    caller.id.clone(),
+                    old_target.id,
+                    EdgeKind::References,
+                )],
+                deferred_calls: vec![(caller.id.clone(), name.to_owned(), 3)],
+                ..Default::default()
+            },
+        )
+        .expect("seed a caller with one stored call fact");
+
+    let replacement = make_node(name, NodeKind::Function, "src/target.rs", 5);
+    store
+        .apply_diff(
+            "main",
+            &GraphDiff {
+                removed_files: vec![replacement.file.clone()],
+                added_nodes: vec![replacement.clone()],
+                ..Default::default()
+            },
+        )
+        .expect("replace target and reconcile its incoming edges");
+
+    let edges = store.list_all_edges("main").expect("read reconciled edges");
+    let expected_call = Edge::call(caller.id.clone(), replacement.id.clone(), 3)
+        .with_confidence(EdgeConfidence::Inferred);
+    let expected_reference = Edge::new(caller.id, replacement.id, EdgeKind::References);
+    assert_eq!(edges.len(), 2);
+    assert!(edges.contains(&expected_call), "edges={edges:?}");
+    assert!(edges.contains(&expected_reference), "edges={edges:?}");
 }
 
 #[test]
@@ -732,4 +949,250 @@ fn incremental_file_edit_preserves_repeated_incoming_calls_and_import_verificati
 
     drop(store);
     branch::wipe_repo_data(&repo_id).expect("clean test data");
+}
+
+#[test]
+fn go_package_qualified_calls_stay_in_their_package_on_every_store_path() {
+    let dir_bulk = tempfile::tempdir().expect("bulk tempdir");
+    let dir_incr = tempfile::tempdir().expect("incr tempdir");
+    let repo_ids = [
+        branch::repo_id(dir_bulk.path()),
+        branch::repo_id(dir_incr.path()),
+    ];
+    let mut store_bulk = KuzuGraphStore::open_for_init(dir_bulk.path()).expect("open bulk");
+    let mut store_incr = KuzuGraphStore::open_for_init(dir_incr.path()).expect("open incr");
+
+    let auth = make_node("Validate", NodeKind::Function, "auth/auth.go", 2);
+    let billing = make_node("Validate", NodeKind::Function, "billing/billing.go", 2);
+    let login = make_node("Login", NodeKind::Function, "app/login.go", 3);
+    let bill = make_node("Bill", NodeKind::Function, "app/bill.go", 3);
+    let full_diff = GraphDiff {
+        added_nodes: vec![auth.clone(), login.clone(), bill.clone()],
+        deferred_calls: vec![
+            (login.id.clone(), "//auth.Validate".into(), 3),
+            (bill.id.clone(), "//billing.Validate".into(), 3),
+            (bill.id.clone(), "//vendor/fmt.Println".into(), 4),
+        ],
+        ..Default::default()
+    };
+    store_bulk.apply_diff("main", &full_diff).expect("bulk");
+    let sentinel = make_node("sentinel", NodeKind::Function, "sentinel.go", 1);
+    store_incr
+        .apply_diff(
+            "main",
+            &GraphDiff {
+                added_nodes: vec![sentinel.clone()],
+                ..Default::default()
+            },
+        )
+        .expect("seed sentinel");
+    let mut incr_diff = full_diff.clone();
+    incr_diff.removed_node_ids.push(sentinel.id.clone());
+    store_incr.apply_diff("main", &incr_diff).expect("incr");
+
+    // The billing package appears later: stored `//billing.Validate` facts must
+    // reconcile against it and never against `//auth.Validate`.
+    for store in [&mut store_bulk, &mut store_incr] {
+        store
+            .apply_diff(
+                "main",
+                &GraphDiff {
+                    added_nodes: vec![billing.clone()],
+                    ..Default::default()
+                },
+            )
+            .expect("add billing");
+        let calls: Vec<(String, String, String)> = store
+            .list_edges_page("main", 0, 500)
+            .expect("edges")
+            .into_iter()
+            .filter(|e| e.kind == EdgeKind::Calls)
+            .map(|e| (e.src.as_str(), e.dst.as_str(), e.confidence.to_string()))
+            .collect();
+        let mut want = vec![
+            (login.id.as_str(), auth.id.as_str(), "resolved".to_owned()),
+            (bill.id.as_str(), billing.id.as_str(), "resolved".to_owned()),
+        ];
+        want.sort();
+        let mut calls = calls;
+        calls.sort();
+        assert_eq!(calls, want);
+    }
+
+    drop(store_bulk);
+    drop(store_incr);
+    for repo_id in repo_ids {
+        branch::wipe_repo_data(&repo_id).expect("clean test data");
+    }
+}
+
+#[test]
+fn go_local_call_survives_a_qualified_fact_with_the_same_leaf_name() {
+    let dir_bulk = tempfile::tempdir().expect("bulk tempdir");
+    let dir_incr = tempfile::tempdir().expect("incr tempdir");
+    let repo_ids = [
+        branch::repo_id(dir_bulk.path()),
+        branch::repo_id(dir_incr.path()),
+    ];
+    let mut store_bulk = KuzuGraphStore::open_for_init(dir_bulk.path()).expect("open bulk");
+    let mut store_incr = KuzuGraphStore::open_for_init(dir_incr.path()).expect("open incr");
+
+    let local = make_node("Validate", NodeKind::Function, "auth/check.go", 2);
+    let check = make_node("Check", NodeKind::Function, "auth/check.go", 4);
+    let billing = make_node("Validate", NodeKind::Function, "billing/billing.go", 2);
+    let diff = GraphDiff {
+        added_nodes: vec![local.clone(), check.clone(), billing.clone()],
+        // Same-file calls are parser-direct edges with no reference fact.
+        added_edges: vec![Edge::call(check.id.clone(), local.id.clone(), 5)],
+        deferred_calls: vec![(check.id.clone(), "//billing.Validate".into(), 6)],
+        ..Default::default()
+    };
+    store_bulk.apply_diff("main", &diff).expect("bulk");
+    let sentinel = make_node("sentinel", NodeKind::Function, "sentinel.go", 1);
+    store_incr
+        .apply_diff(
+            "main",
+            &GraphDiff {
+                added_nodes: vec![sentinel.clone()],
+                ..Default::default()
+            },
+        )
+        .expect("seed sentinel");
+    let mut incr_diff = diff.clone();
+    incr_diff.removed_node_ids.push(sentinel.id.clone());
+    store_incr.apply_diff("main", &incr_diff).expect("incr");
+
+    let mut want = vec![
+        (
+            check.id.as_str(),
+            local.id.as_str(),
+            Some(5),
+            "extracted".to_owned(),
+        ),
+        (
+            check.id.as_str(),
+            billing.id.as_str(),
+            Some(6),
+            "resolved".to_owned(),
+        ),
+    ];
+    want.sort();
+    for store in [&store_bulk, &store_incr] {
+        let mut calls: Vec<_> = store
+            .list_edges_page("main", 0, 500)
+            .expect("edges")
+            .into_iter()
+            .filter(|e| e.kind == EdgeKind::Calls)
+            .map(|e| {
+                (
+                    e.src.as_str(),
+                    e.dst.as_str(),
+                    e.line,
+                    e.confidence.to_string(),
+                )
+            })
+            .collect();
+        calls.sort();
+        assert_eq!(calls, want);
+    }
+
+    drop(store_bulk);
+    drop(store_incr);
+    for repo_id in repo_ids {
+        branch::wipe_repo_data(&repo_id).expect("clean test data");
+    }
+}
+
+#[test]
+fn bare_fact_reconcile_keeps_qualified_sibling_edges() {
+    let dir_bulk = tempfile::tempdir().expect("bulk tempdir");
+    let dir_incr = tempfile::tempdir().expect("incr tempdir");
+    let repo_ids = [
+        branch::repo_id(dir_bulk.path()),
+        branch::repo_id(dir_incr.path()),
+    ];
+    let mut store_bulk = KuzuGraphStore::open_for_init(dir_bulk.path()).expect("open bulk");
+    let mut store_incr = KuzuGraphStore::open_for_init(dir_incr.path()).expect("open incr");
+
+    let charge = make_node("Charge", NodeKind::Function, "billing/a.go", 2);
+    let old_local = make_node("Validate", NodeKind::Function, "billing/b.go", 2);
+    let new_local = make_node("Validate", NodeKind::Function, "billing/b.go", 4);
+    let auth = make_node("Validate", NodeKind::Function, "auth/auth.go", 2);
+    let calls = vec![
+        (charge.id.clone(), "Validate".to_owned(), 3),
+        (charge.id.clone(), "//auth.Validate".to_owned(), 4),
+    ];
+    store_incr
+        .apply_diff(
+            "main",
+            &GraphDiff {
+                added_nodes: vec![charge.clone(), old_local.clone(), auth.clone()],
+                deferred_calls: calls.clone(),
+                ..Default::default()
+            },
+        )
+        .expect("initial");
+    // Re-create b.go's Validate: only facts naming `Validate` reconcile.
+    store_incr
+        .apply_diff(
+            "main",
+            &GraphDiff {
+                removed_files: vec![PathBuf::from("billing/b.go")],
+                added_nodes: vec![new_local.clone()],
+                ..Default::default()
+            },
+        )
+        .expect("edit b.go");
+    store_bulk
+        .apply_diff(
+            "main",
+            &GraphDiff {
+                added_nodes: vec![charge.clone(), new_local.clone(), auth.clone()],
+                deferred_calls: calls,
+                ..Default::default()
+            },
+        )
+        .expect("bulk");
+
+    let calls_of = |store: &KuzuGraphStore| {
+        let mut calls: Vec<_> = store
+            .list_edges_page("main", 0, 500)
+            .expect("edges")
+            .into_iter()
+            .filter(|e| e.kind == EdgeKind::Calls)
+            .map(|e| {
+                (
+                    e.src.as_str(),
+                    e.dst.as_str(),
+                    e.line,
+                    e.confidence.to_string(),
+                )
+            })
+            .collect();
+        calls.sort();
+        calls
+    };
+    let incremental = calls_of(&store_incr);
+    assert!(
+        incremental.contains(&(
+            charge.id.as_str(),
+            auth.id.as_str(),
+            Some(4),
+            "resolved".to_owned()
+        )),
+        "{incremental:?}"
+    );
+    assert!(
+        incremental
+            .iter()
+            .any(|(_, dst, ln, _)| dst == &new_local.id.as_str() && *ln == Some(3)),
+        "{incremental:?}"
+    );
+    assert_eq!(incremental, calls_of(&store_bulk));
+
+    drop(store_bulk);
+    drop(store_incr);
+    for repo_id in repo_ids {
+        branch::wipe_repo_data(&repo_id).expect("clean test data");
+    }
 }
