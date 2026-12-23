@@ -140,6 +140,29 @@ Each sample is appended as it finishes. A competitor arm that errors is kept
 as an invalid sample; rerun it with `--round N --task ID` into a new file.
 Pins live in `competitors.toml`.
 
+## R1 normalized summaries
+
+`r1_normalize.py` turns retained traces into the result format that
+`scripts/r1_release_gate.py` checks. Native samples are re-scored with
+`agent_report.replay`; when traces overlap on a (task, round) the later file
+wins and the replaced sample is listed under `superseded_samples`. Every trace
+becomes a checksummed artifact, and incomplete round or task coverage is an
+error rather than a partial summary:
+
+```bash
+python3 tools/agent-bench/r1_normalize.py native --lane agy-mcp \
+  --trace results/<agy>.agent.jsonl [--trace results/<rerun>.agent.jsonl] \
+  --candidate-commit <sha> --id r1-agy-mcp --out results/r1-agy-mcp.summary.json
+python3 tools/agent-bench/r1_normalize.py retrieval --trace results/<bench>.jsonl \
+  --baseline-trace docs/benchmarks/v0.8.0/det-35.jsonl --candidate-commit <sha> \
+  --id r1-retrieval --out results/r1-retrieval.summary.json
+python3 tools/agent-bench/r1_normalize.py competitor --tool graphify \
+  --trace results/<graphify>.jsonl --candidate-commit <sha> --id r1-graphify \
+  --out results/r1-graphify.summary.json
+```
+
+Rerun an invalid native sample with `agent_run.py --rounds 3 --round N --task ID`.
+
 ## Unforced lane (do agents choose gcx?)
 
 The lanes above force exactly one gcx call, which proves value *when used*. The
