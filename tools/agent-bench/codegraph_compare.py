@@ -28,7 +28,6 @@ from __future__ import annotations
 import argparse
 import glob
 import json
-import os
 import shlex
 import subprocess
 import sys
@@ -41,6 +40,8 @@ sys.path.insert(0, str(HERE))
 from bench import BenchError, load_suite, sha256  # noqa: E402
 import competitor_rounds  # noqa: E402
 from agent_run import (  # noqa: E402
+    CLAUDE_ISOLATION_FLAGS,
+    isolated_claude_env,
     ArmResult,
     question,
     parse_claude_events,
@@ -425,10 +426,9 @@ Question: {q}"""
         "Read Bash(codegraph:*)",
         "--disallowed-tools",
         "Grep Glob Edit Write WebSearch WebFetch mcp__gcx",
+        *CLAUDE_ISOLATION_FLAGS,
     ]
-    env = os.environ.copy()
-    env.pop("CLAUDECODE", None)
-    env.pop("CLAUDE_CODE_SSE_PORT", None)
+    env = isolated_claude_env()
     try:
         result = subprocess.run(
             command,

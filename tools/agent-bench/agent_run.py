@@ -415,10 +415,9 @@ Question: {q}"""
         allowed,
         "--disallowed-tools",
         disallowed,
+        *CLAUDE_ISOLATION_FLAGS,
     ]
-    env = os.environ.copy()
-    env.pop("CLAUDECODE", None)
-    env.pop("CLAUDE_CODE_SSE_PORT", None)
+    env = isolated_claude_env()
     result = subprocess.run(
         command,
         cwd=repo_dir,
@@ -647,6 +646,19 @@ Question: {q}"""
         parsed.error = True
         parsed.error_messages.append(f"agy exited {result.returncode}")
     return parsed
+
+
+# Every Claude arm excludes the operator's own settings, hooks, plugins,
+# skills, and auto-memory so results do not depend on the benchmark machine.
+CLAUDE_ISOLATION_FLAGS = ["--setting-sources", "project,local", "--disable-slash-commands"]
+
+
+def isolated_claude_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env.pop("CLAUDECODE", None)
+    env.pop("CLAUDE_CODE_SSE_PORT", None)
+    env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
+    return env
 
 
 def error_arm_result(message: str) -> ArmResult:
