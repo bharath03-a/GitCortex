@@ -604,11 +604,11 @@ async fn run_watcher(
                 // on active batches. Back off only after quiet, successful scans.
                 // Query-time readiness still verifies against disk independently.
                 let active = due || head_changed || branch_changed || rescan.load(Ordering::Acquire);
-                let mut probed_dirty = false;
+                let mut probed_dirty = None;
                 if source_probe_due(active, first_event.is_some(), last_probe.elapsed(), probe_period) {
                     match super::readiness::changed_sources(&repo_root) {
                         Ok(paths) => {
-                            probed_dirty = !paths.is_empty();
+                            probed_dirty = Some(!paths.is_empty());
                             let mut observed = HashMap::new();
                             for relative in paths {
                                 let path = repo_root.join(relative);
@@ -662,13 +662,15 @@ async fn run_watcher(
                 } else {
                     let mut paths: Vec<_> = pending.iter().cloned().collect();
                     paths.sort();
-                    let mode = if probed_dirty && !head_changed {
-                        BatchMode::ProbedDirty
-                    } else {
-                        BatchMode::Incremental
+                    let mode = match probed_dirty {
+                        _ if head_changed => BatchMode::Incremental,
+                        Some(true) => BatchMode::ProbedDirty,
+                        Some(false) => BatchMode::ProbedClean,
+                        None => BatchMode::Incremental,
                     };
+                    let proof = branch_cache.proof(&current, &head, Instant::now());
                     sync_commit(&repo_root, &store_arc, &current, &head, head_changed, &mut snapshots)
-                        .and_then(|()| apply_disk_batch_inner(&repo_root, &store_arc, &current, &head, &paths, &graph_revision, &mut snapshots, mode))
+                        .and_then(|()| apply_disk_batch_inner(&repo_root, &store_arc, &current, &head, &paths, &graph_revision, &mut snapshots, mode, proof.as_ref()))
                 };
                 match result {
                     Ok(()) => {
@@ -897,6 +899,27 @@ impl BranchCache {
         (cached == key && now.saturating_duration_since(*at) < ttl).then_some(branch.as_str())
     }
 
+    /// Evidence that `branch`/`head` is still the checkout, valid while the
+    /// cached CLI resolution is.
+    fn proof(&self, branch: &str, head: &str, now: Instant) -> Option<CheckoutProof> {
+        let (key, _, _) = self.entry.as_ref()?;
+        if self.get(key, now) != Some(branch)
+            || key.head.map(|oid| oid.to_string()).as_deref() != Some(head)
+        {
+            return None;
+        }
+        let stamped = self
+            .probe
+            .last
+            .as_ref()
+            .filter(|(_, _, probed)| probed == key)
+            .map(|(files, seen, _)| (files.clone(), seen.clone()));
+        Some(CheckoutProof {
+            key: key.clone(),
+            stamped,
+        })
+    }
+
     /// Returns the state and whether it came from cache (not CLI-verified).
     fn resolve(&mut self, root: &Path, now: Instant) -> Option<(CheckoutState, bool)> {
         let Some(key) = self.probe.key(root) else {
@@ -924,6 +947,32 @@ impl BranchCache {
             }
         }
     }
+}
+
+/// HEAD fingerprint a branch key was CLI-resolved under. While it holds, the
+/// key cannot have changed, so batch checks need no `git` subprocess.
+#[derive(Debug, Clone)]
+struct CheckoutProof {
+    key: HeadKey,
+    stamped: Option<(Vec<PathBuf>, Vec<FileStamp>)>,
+}
+
+impl CheckoutProof {
+    fn holds(&self, root: &Path) -> bool {
+        self.stamped
+            .as_ref()
+            .is_some_and(|(files, seen)| &stamps(files) == seen)
+            || head_key(root).as_ref() == Some(&self.key)
+    }
+}
+
+fn checkout_unchanged(
+    root: &Path,
+    branch: &str,
+    head: &str,
+    proof: Option<&CheckoutProof>,
+) -> bool {
+    proof.is_some_and(|proof| proof.holds(root)) || checkout_matches(root, branch, head)
 }
 
 fn current_branch(root: &Path) -> Option<String> {
@@ -998,6 +1047,7 @@ pub(crate) fn reconcile_disk(
         revision,
         snapshots,
         BatchMode::Reconcile,
+        None,
     )
 }
 
@@ -1006,6 +1056,8 @@ enum BatchMode {
     Reconcile,
     Incremental,
     ProbedDirty,
+    /// This tick's probe, taken just before the batch, found no changed sources.
+    ProbedClean,
 }
 
 #[cfg(test)]
@@ -1027,6 +1079,7 @@ pub(crate) fn apply_disk_batch(
         revision,
         snapshots,
         BatchMode::Incremental,
+        None,
     )
 }
 
@@ -1040,15 +1093,21 @@ fn apply_disk_batch_inner(
     revision: &AtomicU64,
     snapshots: &mut HashMap<PathBuf, Option<String>>,
     mode: BatchMode,
+    proof: Option<&CheckoutProof>,
 ) -> anyhow::Result<()> {
     let full_reconcile = mode == BatchMode::Reconcile;
     let rules_before = super::ignore_rules::rules_hash(root).ok();
     let indexer = IncrementalIndexer::new(root)?;
     let (git_ignored, indexable) = split_git_ignored(root, paths)?;
-    // This tick's dirty probe can rule out clean certification. Never use
-    // an earlier clean result to certify a batch.
-    let clean_before =
-        mode != BatchMode::ProbedDirty && super::readiness::changed_sources(root)?.is_empty();
+    // This tick's probe already bracketed the batch start. Never use an
+    // earlier tick's clean result to certify a batch.
+    let clean_before = match mode {
+        BatchMode::ProbedDirty => false,
+        BatchMode::ProbedClean => true,
+        BatchMode::Reconcile | BatchMode::Incremental => {
+            super::readiness::changed_sources(root)?.is_empty()
+        }
+    };
     // Every path goes to the indexer, which drops nodes of files its rules now
     // exclude; git-ignored files are never indexed, only removed.
     let diff = {
@@ -1057,7 +1116,7 @@ fn apply_disk_batch_inner(
         diff
     };
     anyhow::ensure!(
-        checkout_matches(root, branch, head),
+        checkout_unchanged(root, branch, head, proof),
         "checkout changed while indexing"
     );
     let changed_after = super::readiness::changed_sources(root)?;
@@ -1179,7 +1238,7 @@ fn apply_disk_batch_inner(
     }
     revision.fetch_add(1, Ordering::Release);
     anyhow::ensure!(
-        checkout_matches(root, branch, head),
+        checkout_unchanged(root, branch, head, proof),
         "checkout changed while applying index"
     );
     Ok(())
@@ -2113,6 +2172,84 @@ mod tests {
     }
 
     #[test]
+    fn checkout_proof_fails_on_external_commit_and_branch_switch() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path();
+        let repo = init_repo(root, "main");
+        let first = commit(&repo).to_string();
+        let mut cache = BranchCache::default();
+        let now = Instant::now();
+        cache.resolve(root, now).expect("seed");
+        let proof = cache.proof("main", &first, now).expect("proof");
+        assert!(proof.stamped.is_some());
+        assert!(proof.holds(root));
+        assert!(cache.proof("other", &first, now).is_none());
+        assert!(cache.proof("main", &"0".repeat(40), now).is_none());
+
+        let second = commit(&repo).to_string();
+        assert!(!proof.holds(root));
+        assert!(!checkout_unchanged(root, "main", &first, Some(&proof)));
+        // A stale proof falls back to the CLI rather than failing a valid scope.
+        assert!(checkout_unchanged(root, "main", &second, Some(&proof)));
+
+        cache.resolve(root, now).expect("reseed");
+        let proof = cache.proof("main", &second, now).expect("proof");
+        git_ok(root, &["switch", "-q", "-c", "other"]);
+        assert!(!proof.holds(root));
+        assert!(!checkout_unchanged(root, "main", &second, Some(&proof)));
+    }
+
+    #[test]
+    fn proven_batches_still_reject_a_commit_made_before_indexing() {
+        use crate::mcp::test_support::{commit_file, lock_stores, TempRepo};
+        let _guard = lock_stores();
+        let repo = TempRepo::init();
+        let root = repo.path();
+        let head = commit_file(root, "a.rs", "pub fn original() {}\n", "base");
+        let store = Arc::new(Mutex::new(KuzuGraphStore::open(root).expect("store")));
+        super::super::ignore_rules::persist_indexed_rules(root, "main", None).expect("rules");
+        let revision = AtomicU64::new(0);
+        let mut snapshots = HashMap::new();
+        let mut cache = BranchCache::default();
+        let now = Instant::now();
+        cache.resolve(root, now).expect("seed");
+        let proof = cache.proof("main", &head, now).expect("proof");
+
+        apply_disk_batch_inner(
+            root,
+            &store,
+            "main",
+            &head,
+            &[root.join("a.rs")],
+            &revision,
+            &mut snapshots,
+            BatchMode::ProbedClean,
+            Some(&proof),
+        )
+        .expect("clean proven batch");
+        assert!(!store
+            .lock()
+            .expect("store")
+            .working_tree_dirty("main")
+            .expect("dirty"));
+
+        commit_file(root, "b.rs", "pub fn external() {}\n", "external");
+        let error = apply_disk_batch_inner(
+            root,
+            &store,
+            "main",
+            &head,
+            &[root.join("b.rs")],
+            &revision,
+            &mut snapshots,
+            BatchMode::Incremental,
+            Some(&proof),
+        )
+        .expect_err("external commit must be detected");
+        assert!(error.to_string().contains("checkout changed"));
+    }
+
+    #[test]
     fn checkout_state_outside_repo_is_none() {
         let tmp = tempfile::tempdir().expect("tmp");
         let ceiling = tmp.path().to_owned();
@@ -2603,6 +2740,7 @@ mod tests {
             &revision,
             &mut snapshots,
             BatchMode::ProbedDirty,
+            None,
         )
         .expect_err("reverted batch needs a fresh scan");
         assert!(error.to_string().contains("working tree reverted"));
