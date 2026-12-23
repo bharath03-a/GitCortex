@@ -35,6 +35,12 @@ type FileIndexResult = Result<(
     Vec<(NodeId, String)>,      // deferred_doc_refs
 )>;
 
+pub(crate) const MAX_SOURCE_BYTES: usize = MAX_PARSE_BYTES;
+
+pub(crate) const SUPPORTED_EXTENSIONS: &[&str] = &[
+    "rs", "py", "ts", "tsx", "js", "jsx", "mjs", "cjs", "go", "java", "md", "markdown",
+];
+
 // ── IncrementalIndexer ────────────────────────────────────────────────────────
 
 /// Orchestrates the differ and parser to produce a `GraphDiff` from
@@ -101,7 +107,29 @@ impl IncrementalIndexer {
 
     /// Index a commit's blobs without reading the checkout or HEAD.
     pub fn run_tree(&self, rev: &str, from_sha: Option<&str>) -> Result<(GraphDiff, String)> {
-        let source = TreeSource::new(&self.repo_root, rev)?;
+        let settings = crate::parse_cache::settings_from_env();
+        self.run_tree_with_cache(rev, from_sha, settings.as_ref())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_tree_cached(
+        &self,
+        rev: &str,
+        from_sha: Option<&str>,
+        cache_root: Option<&Path>,
+    ) -> Result<(GraphDiff, String)> {
+        let settings =
+            cache_root.map(|root| crate::parse_cache::CacheSettings::new(root.to_owned()));
+        self.run_tree_with_cache(rev, from_sha, settings.as_ref())
+    }
+
+    pub(crate) fn run_tree_with_cache(
+        &self,
+        rev: &str,
+        from_sha: Option<&str>,
+        cache: Option<&crate::parse_cache::CacheSettings>,
+    ) -> Result<(GraphDiff, String)> {
+        let source = TreeSource::new(&self.repo_root, rev, cache)?;
         let changes = source.changes(from_sha, &self.supported_extensions())?;
         self.run_source(changes, source.sha.clone(), from_sha, &source)
     }
@@ -109,7 +137,7 @@ impl IncrementalIndexer {
     /// Full [`Self::run_tree`] without the reserved directories that
     /// [`Self::includes_path`] excludes, matching what a disk reconcile keeps.
     pub fn run_tree_unreserved(&self, rev: &str) -> Result<(GraphDiff, String)> {
-        let source = TreeSource::new(&self.repo_root, rev)?;
+        let source = TreeSource::new(&self.repo_root, rev, None)?;
         let changes = source
             .changes(None, &self.supported_extensions())?
             .into_iter()
@@ -150,7 +178,17 @@ impl IncrementalIndexer {
             .par_iter()
             .map(|change| self.index_source(change.path(), source, &go_modules))
             .collect();
-        mark!("parse (parallel) done");
+        if timing {
+            if let Some(cache) = source.parse_cache() {
+                let s = cache.stats();
+                mark!(format!(
+                    "parse (parallel) done (cache: hits={} misses={} puts={} corrupt={} evictions={} skipped={})",
+                    s.hits, s.misses, s.puts, s.corrupt_discarded, s.evictions, s.skipped_oversized
+                ));
+            } else {
+                mark!("parse (parallel) done");
+            }
+        }
 
         // Merge diffs and collect all deferred (cross-file) references.
         let mut merged = GraphDiff::default();
@@ -539,9 +577,7 @@ impl IncrementalIndexer {
     }
 
     fn supported_extensions(&self) -> Vec<&'static str> {
-        vec![
-            "rs", "py", "ts", "tsx", "js", "jsx", "mjs", "cjs", "go", "java", "md", "markdown",
-        ]
+        SUPPORTED_EXTENSIONS.to_vec()
     }
 
     fn index_source(
@@ -589,8 +625,20 @@ impl IncrementalIndexer {
             None => return Ok(empty()),
         };
 
-        let mut parsed = parser.parse(repo_relative_path, source)?;
-        stabilize_parse_result(&mut parsed);
+        // The cache holds the file's own parse; Go import targets depend on the
+        // commit's modules, so they are resolved after lookup.
+        let cache = provider.parse_cache();
+        let mut parsed = match cache.and_then(|c| c.get(repo_relative_path, &bytes)) {
+            Some(hit) => hit,
+            None => {
+                let mut parsed = parser.parse(repo_relative_path, source)?;
+                stabilize_parse_result(&mut parsed);
+                if let Some(cache) = cache {
+                    cache.put(repo_relative_path, &bytes, &parsed);
+                }
+                parsed
+            }
+        };
         if is_go(repo_relative_path) {
             for (_, target, _) in &mut parsed.deferred_calls {
                 *target = resolve_go_import(go_modules, repo_relative_path, target);
