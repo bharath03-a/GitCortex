@@ -198,7 +198,7 @@ fn worktree_roots(root: &Path) -> Result<Vec<PathBuf>, git2::Error> {
         .map(Path::to_path_buf)
         .into_iter()
         .collect();
-    for name in common.worktrees()?.iter().flatten().flatten() {
+    for name in common.worktrees()?.iter().flatten() {
         roots.push(common.find_worktree(name)?.path().to_path_buf());
     }
     Ok(roots.iter().filter_map(|r| r.canonicalize().ok()).collect())
