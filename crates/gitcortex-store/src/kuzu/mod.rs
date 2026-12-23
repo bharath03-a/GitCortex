@@ -1315,22 +1315,46 @@ fn apply_incremental(
         .into_iter()
         .collect();
     candidate_folders.sort_by_key(|dir| std::cmp::Reverse(dir.len()));
-    for dir in &candidate_folders {
+    // Resolve candidate paths to folder IDs once; nothing in this loop
+    // creates folders, so the set can only shrink as pruning proceeds.
+    let mut folder_ids_by_path: HashMap<String, Vec<String>> = HashMap::new();
+    for chunk in candidate_folders.chunks(DEFERRED_CHUNK) {
         let mut rows = w.execute(
             &format!(
-                "MATCH (f:{nt}) WHERE f.file = $dir AND f.kind = 'folder' \
-                 AND NOT EXISTS {{ \
-                     MATCH (f)-[:{et} {{kind: 'contains'}}]->(child:{nt}) \
-                     WHERE child.kind = 'file' OR child.kind = 'folder' \
-                 }} \
-                 RETURN f.id"
+                "MATCH (f:{nt}) WHERE f.file IN $paths AND f.kind = 'folder' \
+                 RETURN f.file, f.id"
             ),
-            vec![("dir", s(dir.as_str()))],
-            "find empty folder",
+            vec![("paths", str_list(chunk.iter().map(String::as_str)))],
+            "find candidate folders",
         )?;
-        let mut empty_ids = Vec::new();
         for row in rows.by_ref() {
-            empty_ids.push(str_val(&row[0])?);
+            folder_ids_by_path
+                .entry(str_val(&row[0])?)
+                .or_default()
+                .push(str_val(&row[1])?);
+        }
+    }
+    for dir in &candidate_folders {
+        let Some(ids) = folder_ids_by_path.get(dir) else {
+            continue;
+        };
+        // Snapshot emptiness for every ID at this path before deleting any,
+        // so same-path Contains edges can't cascade within one iteration.
+        let mut empty_ids = Vec::new();
+        for id in ids {
+            let mut rows = w.execute(
+                &format!(
+                    "MATCH (f:{nt})-[e:{et}]->(child:{nt}) \
+                     WHERE f.id = $id AND e.kind = 'contains' \
+                     AND (child.kind = 'file' OR child.kind = 'folder') \
+                     RETURN 1 LIMIT 1"
+                ),
+                vec![("id", s(id.as_str()))],
+                "find empty folder",
+            )?;
+            if rows.next().is_none() {
+                empty_ids.push(id.clone());
+            }
         }
         for id in empty_ids {
             w.execute(
