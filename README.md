@@ -874,7 +874,7 @@ GitCortex builds a **syntactic** graph from tree-sitter ASTs. That's deliberate,
 - Pass-2 LLD annotation (SOLID hints, design patterns, code smells, cyclomatic complexity), schema is already in place.
 - Remote `GraphStore` backend for team-shared graphs (the trait boundary exists today).
 - Deeper Java/Go modeling (fields, annotations, structural interface satisfaction).
-- Code-specific embedding model swap (current: AllMiniLM-L6-v2; identifier tokenisation captures most of the gain cheaply in the meantime).
+- Code-specific embedding model swap (current: AllMiniLM-L6-v2, used only for optional background vector prewarming; shipped CLI/MCP search is lexical ranking with identifier tokenisation).
 
 See [open issues](https://github.com/bharath03-a/GitCortex/issues) for the live list.
 

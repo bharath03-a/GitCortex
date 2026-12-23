@@ -7,6 +7,11 @@ from release tags and commit history after the fact, so they summarise what
 shipped rather than what was written at release time. Dates for those entries
 are tag dates.
 
+## [Unreleased]
+
+### Changed
+- **Background semantic vector prewarming is now opt-in:** The daemon no longer downloads the embedding model, refreshes graph vectors, or writes vector files unless `GCX_ENABLE_SEMANTIC=1` is set. `GCX_DISABLE_SEMANTIC` still overrides and disables it when present. CLI and MCP search remain lexical (`semantic_available: false`) and their results are unchanged. The setting does not itself remove existing vector files; normal branch cleanup still applies to them.
+
 ## [0.8.0] - 2026-11-25
 
 **Upgrade note (schema v15):** Existing pre-0.8.0 stores require a one-time rebuild via `gcx init` (or `gcx init --editor none` for CLI-only).
