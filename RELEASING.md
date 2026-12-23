@@ -67,8 +67,8 @@ Before tagging, run `python3 scripts/r1_release_gate.py`. See
 [ ] 6. Verify version agreement and required release gates on merged main
 [ ] 7. dist plan       # sanity-check release.yml is up to date
 [ ] 8. Tag the verified commit: git tag vX.Y.Z && git push origin vX.Y.Z
-[ ] 9. Watch release.yml, publish-npm.yml, publish-pypi.yml; verify artifacts
-[ ] 10. Publish crates.io packages if not automated (see below); verify channels
+[ ] 9. Watch release.yml and publish.yml (crates.io), both started by the tag
+[ ] 10. Watch publish-npm.yml and publish-pypi.yml (dispatched by release.yml), verify every channel
 [ ] 11. Verify public documentation, install/upgrade and release notes; announce
 ```
 
@@ -150,7 +150,9 @@ git tag -a "v${NEW_VERSION}" -m "GitCortex v${NEW_VERSION}"
 git push origin "v${NEW_VERSION}"
 ```
 
-The tag push triggers `.github/workflows/release.yml`. Watch in real time:
+The tag push triggers `.github/workflows/release.yml` and
+`.github/workflows/publish.yml`. Pushing the tag publishes the crates to
+crates.io, so push it only for an approved candidate. Watch in real time:
 
 ```bash
 gh run watch
@@ -160,18 +162,33 @@ The release workflow:
 
 1. Builds platform binaries via `dist` for the targets in
    `dist-workspace.toml` (currently: macOS arm64/x64, Linux x64/arm64).
-2. Creates a GitHub Release with binaries + checksums attached.
-3. `publish-npm.yml` (on `release: published`) builds + publishes each
-   `@gitcortex/gcx-<plat>` and finally the umbrella `gitcortex` to npm.
-4. `publish-pypi.yml` (on `release: published`) builds wheels per platform
-   tag and publishes to PyPI via `pypa/gh-action-pypi-publish`.
+2. Its `host` job creates and publishes the GitHub Release itself (via
+   `GITHUB_TOKEN`) with binaries + checksums attached. No manual publish step.
+3. After `host` succeeds, its `announce` job explicitly dispatches
+   `publish-pypi.yml` and `publish-npm.yml` (`gh workflow run … --field tag=…`).
+   `publish-npm.yml` publishes each `@gitcortex/gcx-<plat>` and finally the
+   umbrella `gitcortex`; `publish-pypi.yml` builds wheels per platform tag and
+   publishes via `pypa/gh-action-pypi-publish`.
+
+Separately, `publish.yml` (on the same tag push) publishes the workspace
+crates to crates.io. See [Publish to crates.io](#publish-to-cratesio).
+
+So the approved tag push alone triggers, with no further approval: the GitHub
+Release, crates.io, npm, and PyPI publication.
 
 ---
 
 ## Publish to crates.io
 
-The release workflow does **not** publish to crates.io. Do it manually after
-the GitHub Release is live and the npm/PyPI publish jobs are green:
+`.github/workflows/publish.yml` runs on the version tag push. It publishes
+`gitcortex-core`, `gitcortex-indexer`, `gitcortex-store`, `gitcortex-mcp`,
+`gitcortex-viz`, and `gitcortex` in that order with `cargo publish --no-verify`
+and waits 30 seconds after each crate. It reads the `CARGO_REGISTRY_TOKEN`
+repository secret. `--no-verify` skips the packaging build, so the local
+verification above must pass before tagging.
+
+If the workflow stops partway, publish the remaining crates by hand in the same
+order:
 
 ```bash
 # Dependency order matters — crates.io must index each before the next
@@ -187,7 +204,7 @@ sleep 30
 cargo publish -p gitcortex
 ```
 
-Each step requires:
+Each manual step requires:
 
 - A valid `CARGO_REGISTRY_TOKEN` in your environment (or run
   `cargo login` once).
@@ -232,7 +249,7 @@ it instead of recreating it or reusing it for newer changes.
 
 | Failure | Recovery |
 |---|---|
-| Tag pushed, release.yml fails | Delete the GitHub Release (keep the tag), fix, re-push the same tag with `--force` and re-run the workflow. |
+| Tag pushed, release.yml fails | Transient error (runner, network, rate limit): re-run the failed jobs of the same run (`gh run rerun <run-id> --failed`). Source or config correction needed: fix on main and release a new patch version (`0.X.(Y+1)`). Never delete, move, or force-push the tag. |
 | npm publish fails midway | Re-run `publish-npm.yml` from the Actions tab. Individual `@gitcortex/gcx-*` versions are idempotent — npm rejects republishing the same version, which is fine; the workflow will skip them. |
 | PyPI wheel publish fails | Same: re-run `publish-pypi.yml`. PyPI rejects duplicate filenames; the workflow surfaces a friendly error. |
 | crates.io publish fails late in the chain | Bump patch (`0.X.Y` → `0.X.(Y+1)`), publish only the missing crate + its descendants. The previous crates remain valid. |

@@ -787,7 +787,7 @@ gcx storage <SUBCOMMAND>
 | `summary` | | Emit path-free JSON totals by component across the local data root and model cache. |
 | `prune` | `[--orphaned] [--backups] [--unknown-older-than <DAYS>] [--apply]` | Plan or remove orphaned repo stores, historical `*.bak-*` / `graph.kuzu.pre-compact-*` backups, or metadata-less stores with an old regular `graph.kuzu` file. Unrecognized directories without a graph are preserved. A `graph.kuzu.pre-compact-*` backup or `*.bak-*` directory is removed only when its live graph can be read and returns the same rows; otherwise it is kept and the reason is printed. |
 | `gc` | `[--apply]` | Plan or drop deleted branch tables and stale detached snapshots for the current repository. |
-| `compact` | `[--apply]` | Plan or reclaim unused space inside `graph.kuzu` via atomic payload swap. |
+| `compact` | `[--apply] [--if-needed]` | Report the graph payload size, or with `--apply` reclaim unused space inside `graph.kuzu` via atomic payload swap. `--if-needed` requires `--apply` and makes one conditional, nonblocking attempt. |
 
 ```bash
 gcx storage list --all
@@ -795,7 +795,9 @@ gcx storage summary                          # path-free support report
 gcx storage prune --orphaned --backups        # dry-run plan
 gcx storage prune --orphaned --backups --apply
 gcx storage gc                                # dry-run plan
+gcx storage compact                           # dry-run report
 gcx storage compact --apply
+gcx storage compact --if-needed --apply       # conditional, for scheduled jobs
 ```
 
 The backup comparison scans graph tables. It does not check Kuzu's index pages,
@@ -812,8 +814,56 @@ It skips symlinks and works without opening or locking the graph database.
 
 The editor daemon checks daily for deleted branch indexes and stale detached
 snapshots. It waits until startup has settled and retries if the store is busy.
-Commit snapshots remain available. Older Git versions that reject NUL-delimited worktree listings retain all detached snapshots. An unreadable worktree inventory aborts cleanup. Use `gcx storage compact --apply` separately
-to return unused database pages to the filesystem.
+Commit snapshots remain available. Older Git versions that reject NUL-delimited worktree listings retain all detached snapshots. An unreadable worktree inventory aborts cleanup. Retired branch tables free space inside
+`graph.kuzu` for reuse. The file returns space to the filesystem only through
+`gcx storage compact --apply` or `gcx storage compact --if-needed --apply`.
+
+`gcx storage compact` without `--apply` reads file metadata and the branch
+registry without opening the graph. It prints the apparent size of `graph.kuzu`
+and its WAL and does not estimate savings.
+
+```
+dry-run: payload <size> (<n> registered branch(es)) at <data-dir>/graph.kuzu. Re-run with `--apply` to compact.
+```
+
+`gcx storage compact --apply` takes the repository lock, replaces the graph,
+and verifies the result after the swap. It restores the previous graph if that
+verification fails.
+
+`gcx storage compact --if-needed --apply` suits a scheduled job. It never waits
+for the repository lock. It copies the graph, builds the compacted graph from
+the copy, and checks branch tables, registered branches, and per-branch row
+fingerprints before one rename publishes it. It checks again after the swap and
+restores the previous graph on failure. A completed run reports allocated bytes
+on Unix.
+
+```
+compact: <before> -> <after> (<saved> reclaimed).
+```
+
+It skips in these cases, prints `Skipped compaction: <reason>.`, and exits with
+status 0.
+
+- The repository has no local graph.
+- Another process holds the graph store.
+- Files from an interrupted operation sit next to the graph. These include
+  `compact-*` directories, `graph.kuzu.pre-compact-*` backups, a nonempty
+  `graph.kuzu.shadow`, and other `graph.kuzu.*` files apart from the WAL.
+- Allocated graph and WAL bytes total less than 32 MiB.
+- The graph is unchanged since the last finished attempt.
+- The previous attempt started less than 24 hours ago. Failed and interrupted
+  attempts count.
+- Free space is below twice the apparent graph and WAL size plus 64 MiB.
+- The verified copy would free less than 32 MiB or less than one fifth of the
+  allocated bytes. The live graph stays untouched.
+
+A schema mismatch or a graph change detected before publication ends with an
+error and leaves the live graph in place. Rollback after a failure during
+publication is best-effort and may not restore the previous graph.
+
+An `--if-needed` run interrupted before publication can leave a
+`compact-<timestamp>` directory next to the graph. Later `--if-needed` runs skip
+while it remains. GitCortex leaves it in place for recovery.
 
 ---
 
