@@ -29,7 +29,7 @@ const HOOK_NAMES: &[(&str, &str)] = &[
 
 fn hook_block(command: &str) -> String {
     format!(
-        "{HOOK_BLOCK_START}\nexport PATH=\"$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:$PATH\"\nif command -v gcx >/dev/null 2>&1; then\n  {command} || printf '%s\\n' 'warning: GitCortex index update deferred; run gcx doctor' >&2\nfi\n{HOOK_BLOCK_END}\n"
+        "{HOOK_BLOCK_START}\nexport PATH=\"$PATH:$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin\"\nif command -v gcx >/dev/null 2>&1; then\n  {command} || printf '%s\\n' 'warning: GitCortex index update deferred; run gcx doctor' >&2\nfi\n{HOOK_BLOCK_END}\n"
     )
 }
 
@@ -374,6 +374,13 @@ mod tests {
             .success());
         assert!(ensure_hooks_scope(temp.path(), false).is_err());
         assert!(ensure_hooks_scope(temp.path(), true).is_ok());
+    }
+
+    #[test]
+    fn hook_block_keeps_caller_path_ahead_of_fallback_dirs() {
+        let block = hook_block("gcx hook");
+        assert!(block.contains("export PATH=\"$PATH:$HOME/.cargo/bin:"));
+        assert!(super::super::read_hook::SCRIPT.contains("export PATH=\"$PATH:$HOME/.cargo/bin:"));
     }
 
     #[test]
