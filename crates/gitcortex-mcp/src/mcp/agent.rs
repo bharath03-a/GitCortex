@@ -834,9 +834,9 @@ fn diversify_relation_evidence(bucket: &mut Vec<RelationEvidence>, target_file: 
     }
 }
 
-/// Rank direct relations, then greedily pick up to `limit` rows so every file
-/// gets one row before any file gets a second; within that, relation rank and
-/// production-before-test still win, and incoming/outgoing rows alternate.
+/// Rank direct relations, then greedily pick up to `limit` rows: production
+/// before tests, then by relation rank; within a tier every file gets one row
+/// before any file gets a second, and incoming/outgoing rows alternate.
 /// Budget trimming pops from the end, so the spread survives it too.
 fn rank_subgraph_evidence(
     mut evidence: Vec<RelationEvidence>,
@@ -864,9 +864,9 @@ fn rank_subgraph_evidence(
             .filter_map(|(idx, item)| item.as_ref().map(|item| (idx, item)))
             .min_by_key(|(idx, item)| {
                 (
-                    per_file.get(&item.file).copied().unwrap_or(0),
-                    relation_rank(&item.relation),
                     item.is_test,
+                    relation_rank(&item.relation),
+                    per_file.get(&item.file).copied().unwrap_or(0),
                     last_direction.as_deref() == Some(item.direction.as_str()),
                     *idx,
                 )
@@ -1919,6 +1919,33 @@ mod tests {
                 ("in", "command.go"),
             ]
         );
+    }
+
+    #[test]
+    fn rank_subgraph_evidence_keeps_production_rows_ahead_of_test_files() {
+        let mk = |file: &str, sym: &str, is_test: bool| RelationEvidence {
+            relation: "called_by".to_owned(),
+            direction: "in".to_owned(),
+            symbol: sym.to_owned(),
+            qualified_name: format!("pkg.{sym}"),
+            kind: "function".to_owned(),
+            file: file.to_owned(),
+            line: 10,
+            confidence: "extracted".to_owned(),
+            is_test,
+        };
+        let mut evidence = vec![
+            mk("a.go", "a1", false),
+            mk("a.go", "a2", false),
+            mk("a.go", "a3", false),
+            mk("b.go", "b1", false),
+        ];
+        evidence.extend((0..5).map(|i| mk(&format!("t{i}_test.go"), &format!("t{i}"), true)));
+
+        let top = rank_subgraph_evidence(evidence, 4);
+        assert!(top.iter().all(|e| !e.is_test));
+        let files: Vec<&str> = top.iter().map(|e| e.file.as_str()).collect();
+        assert_eq!(files, vec!["a.go", "b.go", "a.go", "a.go"]);
     }
 
     #[test]
