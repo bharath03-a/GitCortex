@@ -263,7 +263,7 @@ async fn protocol_enforces_response_budget_including_index_envelope() {
         (
             "get_subgraph",
             json!({"seed_name": "crate::HubTarget::target_method", "depth": 1, "direction": "both", "limit": 30}),
-            400,
+            800,
         ),
         (
             "symbol_context",

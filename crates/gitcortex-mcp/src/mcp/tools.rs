@@ -1404,7 +1404,7 @@ impl GitCortexServer {
         };
         let options = super::agent::AgentQueryOptions {
             limit: p.limit.unwrap_or(20),
-            budget_tokens: self.response_budget.min(400),
+            budget_tokens: self.response_budget.min(800),
         };
         match super::agent::get_subgraph(
             &*store,
@@ -2389,18 +2389,17 @@ impl GitCortexServer {
             "find_callers" | "pre_edit_impact" | "search_code" => {
                 Some(self.response_budget.min(600))
             }
-            "get_subgraph" => Some(self.response_budget.min(400)),
+            "get_subgraph" => Some(self.response_budget.min(800)),
             "symbol_context" => Some(self.response_budget.min(800)),
             "answer_query" => {
                 if data.contains_key("risk_level") {
                     Some(self.response_budget.min(600))
-                } else if data.contains_key("used_by")
+                } else if (data.contains_key("used_by")
                     && data.contains_key("callers")
-                    && data.contains_key("callees")
+                    && data.contains_key("callees"))
+                    || data.contains_key("relation_counts")
                 {
                     Some(self.response_budget.min(800))
-                } else if data.contains_key("relation_counts") {
-                    Some(self.response_budget.min(400))
                 } else if data.contains_key("semantic_available") {
                     Some(self.response_budget.min(600))
                 } else {
