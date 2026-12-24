@@ -565,18 +565,8 @@ pub fn get_subgraph<S: GraphStore + ?Sized>(
             is_test: is_test_file(&other.file),
         });
     }
-    evidence.sort_by(|a, b| {
-        relation_rank(&a.relation)
-            .cmp(&relation_rank(&b.relation))
-            .then_with(|| a.is_test.cmp(&b.is_test))
-            .then_with(|| {
-                confidence_label_rank(&a.confidence).cmp(&confidence_label_rank(&b.confidence))
-            })
-            .then_with(|| a.file.cmp(&b.file))
-            .then_with(|| a.qualified_name.cmp(&b.qualified_name))
-    });
     let direct_relations = evidence.len();
-    evidence.truncate(options.limit);
+    let evidence = rank_subgraph_evidence(evidence, options.limit);
     let count_summary = counts
         .iter()
         .map(|(relation, count)| format!("{relation}={count}"))
@@ -842,6 +832,54 @@ fn diversify_relation_evidence(bucket: &mut Vec<RelationEvidence>, target_file: 
             }
         }
     }
+}
+
+/// Rank direct relations, then greedily pick up to `limit` rows so every file
+/// gets one row before any file gets a second; within that, relation rank and
+/// production-before-test still win, and incoming/outgoing rows alternate.
+/// Budget trimming pops from the end, so the spread survives it too.
+fn rank_subgraph_evidence(
+    mut evidence: Vec<RelationEvidence>,
+    limit: usize,
+) -> Vec<RelationEvidence> {
+    evidence.sort_by(|a, b| {
+        relation_rank(&a.relation)
+            .cmp(&relation_rank(&b.relation))
+            .then_with(|| a.is_test.cmp(&b.is_test))
+            .then_with(|| {
+                confidence_label_rank(&a.confidence).cmp(&confidence_label_rank(&b.confidence))
+            })
+            .then_with(|| a.file.cmp(&b.file))
+            .then_with(|| a.qualified_name.cmp(&b.qualified_name))
+    });
+
+    let mut remaining: Vec<Option<RelationEvidence>> = evidence.into_iter().map(Some).collect();
+    let mut per_file: HashMap<String, usize> = HashMap::new();
+    let mut last_direction: Option<String> = None;
+    let mut picked = Vec::with_capacity(limit.min(remaining.len()));
+    while picked.len() < limit {
+        let best = remaining
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, item)| item.as_ref().map(|item| (idx, item)))
+            .min_by_key(|(idx, item)| {
+                (
+                    per_file.get(&item.file).copied().unwrap_or(0),
+                    relation_rank(&item.relation),
+                    item.is_test,
+                    last_direction.as_deref() == Some(item.direction.as_str()),
+                    *idx,
+                )
+            })
+            .map(|(idx, _)| idx);
+        let Some(item) = best.and_then(|idx| remaining[idx].take()) else {
+            break;
+        };
+        *per_file.entry(item.file.clone()).or_insert(0) += 1;
+        last_direction = Some(item.direction.clone());
+        picked.push(item);
+    }
+    picked
 }
 
 /// Reorder single-hop caller evidence (already ordered by `rank_callers`) so
@@ -1827,6 +1865,58 @@ mod tests {
                 "crates/printer/src/json.rs",
                 "crates/searcher/src/mod.rs",
                 "tests/search_test.rs",
+            ]
+        );
+    }
+
+    #[test]
+    fn rank_subgraph_evidence_keeps_other_file_callers_under_tight_limit() {
+        let mk = |relation: &str, direction: &str, file: &str, sym: &str| RelationEvidence {
+            relation: relation.to_owned(),
+            direction: direction.to_owned(),
+            symbol: sym.to_owned(),
+            qualified_name: format!("cobra.{sym}"),
+            kind: "function".to_owned(),
+            file: file.to_owned(),
+            line: 10,
+            confidence: "extracted".to_owned(),
+            is_test: false,
+        };
+        // Cobra `Command.ParseFlags`: outgoing calls in its own file sort first.
+        let evidence = vec![
+            mk("calls", "out", "command.go", "Flags"),
+            mk("calls", "out", "command.go", "PersistentFlags"),
+            mk("calls", "out", "command.go", "InheritedFlags"),
+            mk("calls", "out", "command.go", "LocalFlags"),
+            mk("calls", "out", "command.go", "mergePersistentFlags"),
+            mk("called_by", "in", "completions.go", "getCompletions"),
+            mk("called_by", "in", "completions.go", "initCompleteCmd"),
+            mk("called_by", "in", "command.go", "execute"),
+            mk("contained_by", "in", "command.go", "Command"),
+        ];
+
+        let top = rank_subgraph_evidence(evidence.clone(), 2);
+        let files: Vec<&str> = top.iter().map(|e| e.file.as_str()).collect();
+        assert_eq!(files, vec!["command.go", "completions.go"]);
+        assert_eq!(top[1].direction, "in");
+
+        let all = rank_subgraph_evidence(evidence, 9);
+        let order: Vec<(&str, &str)> = all
+            .iter()
+            .map(|e| (e.direction.as_str(), e.file.as_str()))
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                ("out", "command.go"),
+                ("in", "completions.go"),
+                ("out", "command.go"),
+                ("in", "completions.go"),
+                ("out", "command.go"),
+                ("in", "command.go"),
+                ("out", "command.go"),
+                ("out", "command.go"),
+                ("in", "command.go"),
             ]
         );
     }
