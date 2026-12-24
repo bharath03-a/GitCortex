@@ -30,6 +30,9 @@ Storage reclamation, verified startup reuse, and lower save-path CPU. The graph 
 - **Fewer wrong `resolved` Go package calls:** Same-name imports, `go.work` replacements, and `replace` directives no longer link to a local namesake as proven.
 - **git2 audit:** Linked worktrees verify their Git common directory and worktree identity, and callers were adapted to git2 0.22.
 - **Persistent writer recovery:** A writer left broken by a failed transaction is replaced before the next write, and the watcher follows every hop of a chained symbolic `HEAD`.
+- **`get_subgraph` keeps callers in other files:** Evidence now alternates incoming and outgoing relations and takes one row per file before repeating any, with production rows ahead of test files, so a symbol's own calls no longer crowd out callers elsewhere when the result is trimmed.
+- **`get_subgraph` fits more relations:** The response budget is 800 tokens instead of 400, so used types and callers in other files are no longer cut to one or two rows (a Hono `dispatch` query returned 2 of 8 relations and a Gson `peek` query 1 of 44).
+- **Git hooks no longer let fallback directories shadow your `PATH`:** Hooks append `~/.cargo/bin`, `~/.local/bin`, and `/usr/local/bin` after your `PATH` instead of before it, so a stale `gcx` or an old `git` there cannot override yours. `gcx init` keeps an existing managed hook block unchanged; to refresh a hook, run `gcx deinit` and then `gcx init`.
 
 ## [0.8.0] - 2026-11-25
 
