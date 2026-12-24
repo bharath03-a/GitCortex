@@ -1,0 +1,540 @@
+{
+  "aggregate": {
+    "all_after_valid": true,
+    "file_recall_after_mean": 1.0,
+    "file_recall_before_mean": 1.0,
+    "mrr_after_mean": 1.0,
+    "mrr_before_mean": 1.0,
+    "payload_ratio_median": 0.994,
+    "precision_at_5_after_mean": 0.68,
+    "precision_at_5_before_mean": 0.68,
+    "quality_non_inferior": true,
+    "ranked_tasks": 5,
+    "relevance_non_inferior": true,
+    "tasks": 35
+  },
+  "artifacts": [
+    {
+      "path": "tools/agent-bench/results/r1b-retrieval.jsonl",
+      "sha256": "67e825bf2aa22daf4e5207de7579ceb063cc593a45e063e64b4faa130996dc66"
+    },
+    {
+      "path": "docs/benchmarks/v0.8.0/det-35.jsonl",
+      "sha256": "e593545f6b1c5f9aaaa1c414cfd4be2a6210adaf8d3829128be26a2f7f33baf9"
+    }
+  ],
+  "baseline": {
+    "gcx_sha256": "26c799f8f2eeee2c3bc82f84d95558ae76219f9884447956d3bfce731d0e344d",
+    "gcx_version": "gcx 0.7.6",
+    "label": "v080-35-v3"
+  },
+  "binary_sha256": "7ecd3f76637e2aaf0a089c1b15760c095895c53192bf2cfcc764e587762570ad",
+  "cache_state": "cold-index",
+  "candidate_commit": "321bc8401428469a0b7264ba89f8e60797c57670",
+  "client": "none",
+  "id": "r1b-retrieval",
+  "lane": "retrieval",
+  "model": "none",
+  "relevance_non_inferior": true,
+  "repo_commits": {
+    "cobra": "adbc8813901bba65827259daa8e22ff94ec1f30e",
+    "gson": "c9f3fd55854a743b66f857ace3c7b268ea3e2ef7",
+    "hono": "cadff88bba34153646c9b35f24d7cc0cb61be913",
+    "requests": "f361ead047be5cb873174218582f7d8b9fcd9f49",
+    "ripgrep": "227381db0ee83dfa4341f1e27ff9617c0f5ad992"
+  },
+  "rounds": 1,
+  "suite_sha256": "e5754f41f3c4a8b9a0ce20d97894fd7430289174782f4281fcf5ddd94b1a2fb1",
+  "tasks": [
+    {
+      "id": "ripgrep-search-searcher",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "quality_score": 1.0,
+          "round": 1,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "ripgrep-tour",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "quality_score": 1.0,
+          "round": 1,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "ripgrep-callers-line-number",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "quality_score": 1.0,
+          "round": 1,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "ripgrep-neighborhood-line-number",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "quality_score": 1.0,
+          "round": 1,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "requests-search-session",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "quality_score": 1.0,
+          "round": 1,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "requests-tour",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "quality_score": 1.0,
+          "round": 1,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "requests-callers-send",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "quality_score": 1.0,
+          "round": 1,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "requests-neighborhood-send",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "quality_score": 1.0,
+          "round": 1,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "hono-search-dispatch",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "quality_score": 1.0,
+          "round": 1,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "hono-tour",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "quality_score": 1.0,
+          "round": 1,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "hono-callers-compose",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "quality_score": 1.0,
+          "round": 1,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "hono-neighborhood-compose",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "quality_score": 1.0,
+          "round": 1,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "cobra-search-parse-flags",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "quality_score": 1.0,
+          "round": 1,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "cobra-tour",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "quality_score": 1.0,
+          "round": 1,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "cobra-callers-add-command",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "quality_score": 1.0,
+          "round": 1,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "cobra-neighborhood-add-command",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "quality_score": 1.0,
+          "round": 1,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "gson-search-json-reader",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "quality_score": 1.0,
+          "round": 1,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "gson-tour",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "quality_score": 1.0,
+          "round": 1,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "gson-callers-begin-array",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "quality_score": 1.0,
+          "round": 1,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "gson-neighborhood-begin-array",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "quality_score": 1.0,
+          "round": 1,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "ripgrep-impact-line-number",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "quality_score": 1.0,
+          "round": 1,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "ripgrep-architecture-searcher",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "quality_score": 1.0,
+          "round": 1,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "ripgrep-refactor-searcher",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "quality_score": 1.0,
+          "round": 1,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "requests-impact-send",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "quality_score": 1.0,
+          "round": 1,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "requests-architecture-session",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "quality_score": 1.0,
+          "round": 1,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "requests-refactor-session",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "quality_score": 1.0,
+          "round": 1,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "hono-impact-compose",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "quality_score": 1.0,
+          "round": 1,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "hono-architecture-dispatch",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "quality_score": 1.0,
+          "round": 1,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "hono-refactor-compose",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "quality_score": 1.0,
+          "round": 1,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "cobra-impact-add-command",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "quality_score": 1.0,
+          "round": 1,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "cobra-architecture-parse-flags",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "quality_score": 1.0,
+          "round": 1,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "cobra-refactor-add-command",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "quality_score": 1.0,
+          "round": 1,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "gson-impact-begin-array",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "quality_score": 1.0,
+          "round": 1,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "gson-architecture-peek",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "quality_score": 1.0,
+          "round": 1,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "gson-refactor-begin-array",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "quality_score": 1.0,
+          "round": 1,
+          "valid": true
+        }
+      ],
+      "valid": true
+    }
+  ]
+}

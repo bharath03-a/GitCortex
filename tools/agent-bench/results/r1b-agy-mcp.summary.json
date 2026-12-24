@@ -1,0 +1,1249 @@
+{
+  "aggregate": {
+    "baseline_tokens": 2436797,
+    "baseline_uncached_tokens": 187483,
+    "command_budget_met": 105,
+    "gcx_tokens": 2249340,
+    "gcx_uncached_tokens": 191339,
+    "invalid": 0,
+    "quality_non_inferior": 105,
+    "samples": 105,
+    "token_geomean": 1.072,
+    "uncached_token_geomean": 1.036,
+    "valid": 105
+  },
+  "artifacts": [
+    {
+      "path": "tools/agent-bench/results/r1b-agy-ripgrep-20261224T072716Z.agent.jsonl",
+      "sha256": "c9ab81c386ec00fdd12b67fea9d259adbb720edc20750ac57daade9c515b0b32"
+    },
+    {
+      "path": "tools/agent-bench/results/r1b-agy-requests-20261224T075105Z.agent.jsonl",
+      "sha256": "8e90dd5bf7ff639fe3517586c13eff2241f232cf9b5ad9d02584151cde7fc3f8"
+    },
+    {
+      "path": "tools/agent-bench/results/r1b-agy-hono-20261224T081314Z.agent.jsonl",
+      "sha256": "ed492143cb89b09b4b9aad55ee43035de533a2fba7597af5705b66386618e1ca"
+    },
+    {
+      "path": "tools/agent-bench/results/r1b-agy-cobra-20261224T083417Z.agent.jsonl",
+      "sha256": "25d5076911a3fb08de6013b275406d47a5d4502ec1d932421d20062908d44100"
+    },
+    {
+      "path": "tools/agent-bench/results/r1b-agy-gson-20261224T085737Z.agent.jsonl",
+      "sha256": "92bde2626a357caaa914efab5e7364d98e0d13ec165d90042115d3a08af80cc5"
+    }
+  ],
+  "binary_sha256": "7ecd3f76637e2aaf0a089c1b15760c095895c53192bf2cfcc764e587762570ad",
+  "cache_state": "warm-index",
+  "candidate_commit": "321bc8401428469a0b7264ba89f8e60797c57670",
+  "client": "agy",
+  "client_version": "1.6.4",
+  "id": "r1b-agy-mcp",
+  "lane": "agy-mcp",
+  "model": "Gemini Helium (Low)",
+  "repo_commits": {
+    "cobra": "adbc8813901bba65827259daa8e22ff94ec1f30e",
+    "gson": "c9f3fd55854a743b66f857ace3c7b268ea3e2ef7",
+    "hono": "cadff88bba34153646c9b35f24d7cc0cb61be913",
+    "requests": "f361ead047be5cb873174218582f7d8b9fcd9f49",
+    "ripgrep": "227381db0ee83dfa4341f1e27ff9617c0f5ad992"
+  },
+  "rounds": 3,
+  "suite_sha256": "e5754f41f3c4a8b9a0ce20d97894fd7430289174782f4281fcf5ddd94b1a2fb1",
+  "superseded_samples": [],
+  "tasks": [
+    {
+      "id": "ripgrep-search-searcher",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 1,
+          "token_ratio": 1.192,
+          "uncached_token_ratio": 1.198,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 2,
+          "token_ratio": 1.025,
+          "uncached_token_ratio": 1.52,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 3,
+          "token_ratio": 0.877,
+          "uncached_token_ratio": 0.999,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "ripgrep-tour",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 1,
+          "token_ratio": 0.879,
+          "uncached_token_ratio": 0.902,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 2,
+          "token_ratio": 1.317,
+          "uncached_token_ratio": 1.567,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 3,
+          "token_ratio": 1.06,
+          "uncached_token_ratio": 1.055,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "ripgrep-callers-line-number",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 0.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 1,
+          "token_ratio": 0.982,
+          "uncached_token_ratio": 0.8,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 0.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 2,
+          "token_ratio": 1.2,
+          "uncached_token_ratio": 0.669,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 0.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 3,
+          "token_ratio": 0.962,
+          "uncached_token_ratio": 0.693,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "ripgrep-neighborhood-line-number",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 1,
+          "token_ratio": 1.105,
+          "uncached_token_ratio": 0.772,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 2,
+          "token_ratio": 1.026,
+          "uncached_token_ratio": 0.635,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 3,
+          "token_ratio": 1.245,
+          "uncached_token_ratio": 1.16,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "requests-search-session",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 1,
+          "token_ratio": 1.085,
+          "uncached_token_ratio": 0.943,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 2,
+          "token_ratio": 0.952,
+          "uncached_token_ratio": 0.946,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 3,
+          "token_ratio": 1.087,
+          "uncached_token_ratio": 1.031,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "requests-tour",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 1,
+          "token_ratio": 1.192,
+          "uncached_token_ratio": 1.246,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 2,
+          "token_ratio": 1.266,
+          "uncached_token_ratio": 1.421,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 3,
+          "token_ratio": 1.346,
+          "uncached_token_ratio": 1.652,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "requests-callers-send",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 1,
+          "token_ratio": 0.897,
+          "uncached_token_ratio": 0.508,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 2,
+          "token_ratio": 0.998,
+          "uncached_token_ratio": 0.55,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 3,
+          "token_ratio": 0.996,
+          "uncached_token_ratio": 0.53,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "requests-neighborhood-send",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 1,
+          "token_ratio": 1.024,
+          "uncached_token_ratio": 0.956,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 2,
+          "token_ratio": 1.013,
+          "uncached_token_ratio": 1.193,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 3,
+          "token_ratio": 0.989,
+          "uncached_token_ratio": 0.896,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "hono-search-dispatch",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 1,
+          "token_ratio": 0.96,
+          "uncached_token_ratio": 0.996,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 2,
+          "token_ratio": 0.965,
+          "uncached_token_ratio": 0.764,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 3,
+          "token_ratio": 0.996,
+          "uncached_token_ratio": 0.971,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "hono-tour",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 1,
+          "token_ratio": 1.222,
+          "uncached_token_ratio": 1.49,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 2,
+          "token_ratio": 0.948,
+          "uncached_token_ratio": 0.723,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 3,
+          "token_ratio": 0.774,
+          "uncached_token_ratio": 0.122,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "hono-callers-compose",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 0.5,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 1,
+          "token_ratio": 1.023,
+          "uncached_token_ratio": 1.546,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 0.5,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 2,
+          "token_ratio": 1.01,
+          "uncached_token_ratio": 1.497,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 0.5,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 3,
+          "token_ratio": 0.921,
+          "uncached_token_ratio": 1.241,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "hono-neighborhood-compose",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 1,
+          "token_ratio": 1.014,
+          "uncached_token_ratio": 1.47,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 2,
+          "token_ratio": 0.943,
+          "uncached_token_ratio": 0.914,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 3,
+          "token_ratio": 0.921,
+          "uncached_token_ratio": 1.219,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "cobra-search-parse-flags",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 1,
+          "token_ratio": 0.932,
+          "uncached_token_ratio": 0.82,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 2,
+          "token_ratio": 0.92,
+          "uncached_token_ratio": 0.646,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 3,
+          "token_ratio": 0.936,
+          "uncached_token_ratio": 0.705,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "cobra-tour",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 0.5,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 1,
+          "token_ratio": 1.297,
+          "uncached_token_ratio": 1.588,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 0.5,
+          "gcx_quality_score": 0.5,
+          "quality_non_inferior": true,
+          "round": 2,
+          "token_ratio": 0.988,
+          "uncached_token_ratio": 1.507,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 0.5,
+          "gcx_quality_score": 0.5,
+          "quality_non_inferior": true,
+          "round": 3,
+          "token_ratio": 0.967,
+          "uncached_token_ratio": 1.142,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "cobra-callers-add-command",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 1,
+          "token_ratio": 1.094,
+          "uncached_token_ratio": 1.006,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 2,
+          "token_ratio": 0.936,
+          "uncached_token_ratio": 0.998,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 3,
+          "token_ratio": 0.778,
+          "uncached_token_ratio": 0.947,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "cobra-neighborhood-add-command",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 1,
+          "token_ratio": 0.921,
+          "uncached_token_ratio": 0.753,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 2,
+          "token_ratio": 1.148,
+          "uncached_token_ratio": 1.601,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 3,
+          "token_ratio": 1.157,
+          "uncached_token_ratio": 1.528,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "gson-search-json-reader",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 1,
+          "token_ratio": 0.989,
+          "uncached_token_ratio": 0.715,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 2,
+          "token_ratio": 0.949,
+          "uncached_token_ratio": 1.142,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 3,
+          "token_ratio": 0.957,
+          "uncached_token_ratio": 0.951,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "gson-tour",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 1,
+          "token_ratio": 1.028,
+          "uncached_token_ratio": 1.099,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 2,
+          "token_ratio": 1.335,
+          "uncached_token_ratio": 0.87,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 3,
+          "token_ratio": 1.086,
+          "uncached_token_ratio": 0.9,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "gson-callers-begin-array",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 1,
+          "token_ratio": 1.053,
+          "uncached_token_ratio": 0.883,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 2,
+          "token_ratio": 0.983,
+          "uncached_token_ratio": 1.132,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 3,
+          "token_ratio": 0.962,
+          "uncached_token_ratio": 0.663,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "gson-neighborhood-begin-array",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 1,
+          "token_ratio": 1.091,
+          "uncached_token_ratio": 2.012,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 2,
+          "token_ratio": 1.038,
+          "uncached_token_ratio": 1.287,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 3,
+          "token_ratio": 1.047,
+          "uncached_token_ratio": 1.395,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "ripgrep-impact-line-number",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 1,
+          "token_ratio": 0.962,
+          "uncached_token_ratio": 0.987,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 2,
+          "token_ratio": 1.385,
+          "uncached_token_ratio": 1.135,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 0.5,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 3,
+          "token_ratio": 1.237,
+          "uncached_token_ratio": 0.767,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "ripgrep-architecture-searcher",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 1,
+          "token_ratio": 1.332,
+          "uncached_token_ratio": 1.062,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 0.5,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 2,
+          "token_ratio": 1.128,
+          "uncached_token_ratio": 1.642,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 0.5,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 3,
+          "token_ratio": 1.267,
+          "uncached_token_ratio": 0.966,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "ripgrep-refactor-searcher",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 1,
+          "token_ratio": 1.0,
+          "uncached_token_ratio": 1.275,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 2,
+          "token_ratio": 0.834,
+          "uncached_token_ratio": 0.433,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 3,
+          "token_ratio": 1.169,
+          "uncached_token_ratio": 0.714,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "requests-impact-send",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 1,
+          "token_ratio": 1.144,
+          "uncached_token_ratio": 1.158,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 0.5,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 2,
+          "token_ratio": 1.043,
+          "uncached_token_ratio": 1.197,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 0.5,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 3,
+          "token_ratio": 1.305,
+          "uncached_token_ratio": 1.492,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "requests-architecture-session",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 1,
+          "token_ratio": 1.164,
+          "uncached_token_ratio": 1.266,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 2,
+          "token_ratio": 1.051,
+          "uncached_token_ratio": 1.609,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 3,
+          "token_ratio": 0.851,
+          "uncached_token_ratio": 0.944,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "requests-refactor-session",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 1,
+          "token_ratio": 0.838,
+          "uncached_token_ratio": 0.414,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 2,
+          "token_ratio": 0.977,
+          "uncached_token_ratio": 0.843,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 3,
+          "token_ratio": 1.188,
+          "uncached_token_ratio": 0.804,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "hono-impact-compose",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 1,
+          "token_ratio": 1.137,
+          "uncached_token_ratio": 1.584,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 2,
+          "token_ratio": 1.062,
+          "uncached_token_ratio": 0.974,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 3,
+          "token_ratio": 1.226,
+          "uncached_token_ratio": 1.347,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "hono-architecture-dispatch",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 1,
+          "token_ratio": 0.889,
+          "uncached_token_ratio": 0.925,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 2,
+          "token_ratio": 0.965,
+          "uncached_token_ratio": 1.319,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 3,
+          "token_ratio": 1.103,
+          "uncached_token_ratio": 1.23,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "hono-refactor-compose",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 1,
+          "token_ratio": 1.033,
+          "uncached_token_ratio": 1.909,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 2,
+          "token_ratio": 0.915,
+          "uncached_token_ratio": 0.944,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 3,
+          "token_ratio": 1.03,
+          "uncached_token_ratio": 2.105,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "cobra-impact-add-command",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 1,
+          "token_ratio": 1.688,
+          "uncached_token_ratio": 1.019,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 2,
+          "token_ratio": 1.588,
+          "uncached_token_ratio": 1.738,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 3,
+          "token_ratio": 1.67,
+          "uncached_token_ratio": 1.794,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "cobra-architecture-parse-flags",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 1,
+          "token_ratio": 1.187,
+          "uncached_token_ratio": 1.144,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 2,
+          "token_ratio": 1.105,
+          "uncached_token_ratio": 1.109,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 3,
+          "token_ratio": 1.072,
+          "uncached_token_ratio": 1.098,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "cobra-refactor-add-command",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 1,
+          "token_ratio": 1.025,
+          "uncached_token_ratio": 0.872,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 2,
+          "token_ratio": 1.211,
+          "uncached_token_ratio": 0.733,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 3,
+          "token_ratio": 1.368,
+          "uncached_token_ratio": 1.055,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "gson-impact-begin-array",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 0.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 1,
+          "token_ratio": 1.301,
+          "uncached_token_ratio": 1.556,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 2,
+          "token_ratio": 1.35,
+          "uncached_token_ratio": 1.637,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 3,
+          "token_ratio": 1.666,
+          "uncached_token_ratio": 1.599,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "gson-architecture-peek",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 0.5,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 1,
+          "token_ratio": 1.074,
+          "uncached_token_ratio": 1.303,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 2,
+          "token_ratio": 1.164,
+          "uncached_token_ratio": 1.349,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 3,
+          "token_ratio": 1.068,
+          "uncached_token_ratio": 0.751,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "id": "gson-refactor-begin-array",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 1,
+          "token_ratio": 1.001,
+          "uncached_token_ratio": 0.878,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 2,
+          "token_ratio": 1.034,
+          "uncached_token_ratio": 1.15,
+          "valid": true
+        },
+        {
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
+          "quality_non_inferior": true,
+          "round": 3,
+          "token_ratio": 1.158,
+          "uncached_token_ratio": 1.1,
+          "valid": true
+        }
+      ],
+      "valid": true
+    }
+  ],
+  "transport": "mcp",
+  "trial_mode": "forced"
+}

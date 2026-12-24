@@ -1,0 +1,46 @@
+{
+  "candidate_commit": "321bc8401428469a0b7264ba89f8e60797c57670",
+  "source_tree_sha256": "87a25b508d91bbc98b395dc52e4d7308feee71bb0676b1956da2eb6d7d516170",
+  "binary_path": "target/release/gcx",
+  "binary_sha256": "7ecd3f76637e2aaf0a089c1b15760c095895c53192bf2cfcc764e587762570ad",
+  "suite_path": "tools/agent-bench/suite.toml",
+  "suite_sha256": "e5754f41f3c4a8b9a0ce20d97894fd7430289174782f4281fcf5ddd94b1a2fb1",
+  "competitors_path": "tools/agent-bench/competitors.toml",
+  "competitors_sha256": "b79a1ce91868d40813a2b07f76cd705c215ae29e2fbd80264ae9e0974783701a",
+  "lane_substitutions": {
+    "codex-graph-cli": {
+      "lane": "agy-mcp",
+      "reason": "Codex unavailable for v0.8.1; Antigravity agy with Gemini Helium (Low) substitutes per maintainer decision 2026-12-22"
+    }
+  },
+  "required_lanes": [
+    "retrieval",
+    "agy-mcp",
+    "claude-code-mcp",
+    "graphify",
+    "codegraph"
+  ],
+  "results": [
+    {
+      "path": "tools/agent-bench/results/r1b-retrieval.summary.json",
+      "sha256": "4a8e8c90a800ed1bd2b9be1db5dbb9f71df14f014a496918c2054262050b827e"
+    },
+    {
+      "path": "tools/agent-bench/results/r1b-claude-code-mcp.summary.json",
+      "sha256": "f76651113de8126946c98694d3b9874e09563f4170d43a71d9786bde3487ac83"
+    },
+    {
+      "path": "tools/agent-bench/results/r1b-agy-mcp.summary.json",
+      "sha256": "5acabcaa4957dd886bc05688202c928cb9b31b708854dfa157edcdc82532ba10"
+    },
+    {
+      "path": "tools/agent-bench/results/r1b-graphify.summary.json",
+      "sha256": "1311adb78051ad2801d573f1393b68de07098067b022faddd1f34206ddebca32"
+    },
+    {
+      "path": "tools/agent-bench/results/r1b-codegraph.summary.json",
+      "sha256": "af7a672969a015bb8dce7d62123b556a8e0464ad1915badaa5a15cd4f9ea142c"
+    }
+  ],
+  "claims": []
+}
