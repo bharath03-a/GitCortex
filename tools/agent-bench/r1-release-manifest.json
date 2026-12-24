@@ -27,7 +27,7 @@
     },
     {
       "path": "tools/agent-bench/results/r1b-claude-code-mcp.summary.json",
-      "sha256": "f76651113de8126946c98694d3b9874e09563f4170d43a71d9786bde3487ac83"
+      "sha256": "61af2e114e23e3968c7423088eaff2ae24f9ac41445126336d08770ba9d89596"
     },
     {
       "path": "tools/agent-bench/results/r1b-agy-mcp.summary.json",
@@ -35,7 +35,7 @@
     },
     {
       "path": "tools/agent-bench/results/r1b-graphify.summary.json",
-      "sha256": "1311adb78051ad2801d573f1393b68de07098067b022faddd1f34206ddebca32"
+      "sha256": "f867f18b4b48bce42d8dd684bafe6dfadc411a42ec568e3ca11ab9dbcad80946"
     },
     {
       "path": "tools/agent-bench/results/r1b-codegraph.summary.json",

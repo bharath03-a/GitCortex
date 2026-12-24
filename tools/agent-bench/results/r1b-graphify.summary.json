@@ -1,12 +1,16 @@
 {
   "aggregate": {
     "gcx": 0.971,
-    "graphify": 0.638
+    "graphify": 0.633
   },
   "artifacts": [
     {
       "path": "tools/agent-bench/results/r1b-graphify.jsonl",
       "sha256": "763a06e25dca31f77d59bdf2159055dd18eabe75a22a30f6b692f4dce6dde2bd"
+    },
+    {
+      "path": "tools/agent-bench/results/r1b-graphify-rerun.jsonl",
+      "sha256": "4684f577a093c69554b3c0fa657d3706e665e26f9624764d38a1eba685d8dccf"
     }
   ],
   "binary_sha256": "7ecd3f76637e2aaf0a089c1b15760c095895c53192bf2cfcc764e587762570ad",
@@ -36,7 +40,14 @@
   },
   "rounds": 3,
   "suite_sha256": "e5754f41f3c4a8b9a0ce20d97894fd7430289174782f4281fcf5ddd94b1a2fb1",
-  "superseded_samples": [],
+  "superseded_samples": [
+    {
+      "round": 3,
+      "task_id": "ripgrep-impact-line-number",
+      "trace": "r1b-graphify.jsonl",
+      "valid": false
+    }
+  ],
   "tasks": [
     {
       "command": [
@@ -872,16 +883,16 @@
           "valid": true
         },
         {
-          "competitor_quality_score": 0.5,
-          "competitor_uncached_tokens": 6409,
+          "competitor_quality_score": 0.0,
+          "competitor_uncached_tokens": 25374,
           "gcx_quality_score": 1.0,
           "gcx_uncached_tokens": 5422,
           "quality_non_inferior": true,
           "round": 3,
-          "valid": false
+          "valid": true
         }
       ],
-      "valid": false
+      "valid": true
     },
     {
       "command": [

@@ -1,16 +1,16 @@
 {
   "aggregate": {
-    "baseline_tokens": 6167541,
-    "baseline_uncached_tokens": 896040,
+    "baseline_tokens": 6157376,
+    "baseline_uncached_tokens": 914862,
     "command_budget_met": 105,
-    "gcx_tokens": 5527727,
-    "gcx_uncached_tokens": 584920,
-    "invalid": 2,
-    "quality_non_inferior": 104,
+    "gcx_tokens": 5516502,
+    "gcx_uncached_tokens": 596224,
+    "invalid": 0,
+    "quality_non_inferior": 105,
     "samples": 105,
     "token_geomean": 1.062,
-    "uncached_token_geomean": 1.328,
-    "valid": 103
+    "uncached_token_geomean": 1.331,
+    "valid": 105
   },
   "artifacts": [
     {
@@ -32,6 +32,14 @@
     {
       "path": "tools/agent-bench/results/r1b-claude-gson-20261224T085001Z.agent.jsonl",
       "sha256": "80fbf805f60c80bb44485a8b5d89c9824bd4133b775f964ecad512dc98c1e897"
+    },
+    {
+      "path": "tools/agent-bench/results/r1b-claude-gson-rerun1-20261224T212157Z.agent.jsonl",
+      "sha256": "16fdaa910d79c41fa9d6e37563b5f6300dee09512f5e1e09ac602820f6cfb1dd"
+    },
+    {
+      "path": "tools/agent-bench/results/r1b-claude-gson-rerun3-20261224T212247Z.agent.jsonl",
+      "sha256": "6b660b4a6e5a5de5852a7c3b6948e7d00929f11d8e093e66a3b6387443e8b134"
     }
   ],
   "binary_sha256": "7ecd3f76637e2aaf0a089c1b15760c095895c53192bf2cfcc764e587762570ad",
@@ -51,7 +59,20 @@
   },
   "rounds": 3,
   "suite_sha256": "e5754f41f3c4a8b9a0ce20d97894fd7430289174782f4281fcf5ddd94b1a2fb1",
-  "superseded_samples": [],
+  "superseded_samples": [
+    {
+      "round": 1,
+      "task_id": "gson-refactor-begin-array",
+      "trace": "r1b-claude-gson-20261224T085001Z.agent.jsonl",
+      "valid": false
+    },
+    {
+      "round": 3,
+      "task_id": "gson-architecture-peek",
+      "trace": "r1b-claude-gson-20261224T085001Z.agent.jsonl",
+      "valid": false
+    }
+  ],
   "tasks": [
     {
       "id": "ripgrep-search-searcher",
@@ -1177,7 +1198,7 @@
     },
     {
       "id": "gson-architecture-peek",
-      "quality_non_inferior": false,
+      "quality_non_inferior": true,
       "samples": [
         {
           "baseline_quality_score": 1.0,
@@ -1198,29 +1219,29 @@
           "valid": true
         },
         {
-          "baseline_quality_score": 1.0,
+          "baseline_quality_score": 0.5,
           "gcx_quality_score": 0.5,
-          "quality_non_inferior": false,
+          "quality_non_inferior": true,
           "round": 3,
-          "token_ratio": 1.157,
-          "uncached_token_ratio": 1.796,
-          "valid": false
+          "token_ratio": 1.534,
+          "uncached_token_ratio": 2.08,
+          "valid": true
         }
       ],
-      "valid": false
+      "valid": true
     },
     {
       "id": "gson-refactor-begin-array",
       "quality_non_inferior": true,
       "samples": [
         {
-          "baseline_quality_score": 0.0,
-          "gcx_quality_score": 0.0,
+          "baseline_quality_score": 1.0,
+          "gcx_quality_score": 1.0,
           "quality_non_inferior": true,
           "round": 1,
-          "token_ratio": 1.262,
-          "uncached_token_ratio": 1.161,
-          "valid": false
+          "token_ratio": 0.934,
+          "uncached_token_ratio": 1.25,
+          "valid": true
         },
         {
           "baseline_quality_score": 0.0,
@@ -1241,7 +1262,7 @@
           "valid": true
         }
       ],
-      "valid": false
+      "valid": true
     }
   ],
   "transport": "mcp",
