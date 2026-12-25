@@ -137,6 +137,7 @@ pub struct SearchEvidence {
     pub kind: String,
     pub file: String,
     pub line: u32,
+    pub end_line: u32,
     pub signature: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub doc: Option<String>,
@@ -217,6 +218,21 @@ pub fn format_search<S: GraphStore + ?Sized>(
     )
 }
 
+/// The first three distinct files among ranked hits, in rank order.
+fn top_files(evidence: &[SearchEvidence]) -> String {
+    let mut seen = HashSet::new();
+    evidence
+        .iter()
+        .map(|item| item.file.as_str())
+        .filter(|file| seen.insert(*file))
+        .take(3)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Compact search pages carry signature and doc line for this many top hits.
+const COMPACT_DETAILED_HITS: usize = 3;
+
 #[allow(clippy::too_many_arguments)]
 pub fn format_search_page<S: GraphStore + ?Sized>(
     store: &S,
@@ -243,12 +259,19 @@ pub fn format_search_page<S: GraphStore + ?Sized>(
         .map(|node| (node.id.as_str(), node))
         .collect();
     let mut evidence = Vec::new();
-    for hit in page {
+    for (rank, hit) in page.into_iter().enumerate() {
         let node = by_id.get(&hit.id);
-        let doc = if detail == SearchDetail::Full {
+        // Compact pages give only the top hits a signature and doc line: enough to
+        // verify a match without reading the file, cheap enough to keep page size.
+        let detail_bytes = match detail {
+            SearchDetail::Full => Some((160, 180)),
+            SearchDetail::Compact if rank < COMPACT_DETAILED_HITS => Some((120, 120)),
+            SearchDetail::Compact => None,
+        };
+        let doc = if let Some((_, doc_bytes)) = detail_bytes {
             node.and_then(|node| node.metadata.definition.doc_comment.as_deref())
                 .and_then(|text| text.lines().find(|line| !line.trim().is_empty()))
-                .map(|line| truncate_utf8_bytes(line.trim().to_owned(), 180))
+                .map(|line| truncate_utf8_bytes(line.trim().to_owned(), doc_bytes))
         } else {
             None
         };
@@ -258,11 +281,12 @@ pub fn format_search_page<S: GraphStore + ?Sized>(
             kind: truncate_utf8_bytes(hit.kind, 32),
             file: truncate_utf8_bytes(hit.file, 96),
             line: hit.start_line,
-            signature: if detail == SearchDetail::Full {
-                truncate_utf8_bytes(node.map(sig_line).unwrap_or_default(), 160)
-            } else {
-                String::new()
-            },
+            end_line: node.map_or(hit.start_line, |node| {
+                node.span.end_line.max(hit.start_line)
+            }),
+            signature: detail_bytes.map_or_else(String::new, |(sig_bytes, _)| {
+                truncate_utf8_bytes(node.map(sig_line).unwrap_or_default(), sig_bytes)
+            }),
             doc,
             score: hit.score,
         });
@@ -270,12 +294,7 @@ pub fn format_search_page<S: GraphStore + ?Sized>(
     let answer = if total == 0 {
         format!("No code symbols matched '{query}'.")
     } else {
-        let top_files = evidence
-            .iter()
-            .map(|item| item.file.as_str())
-            .take(3)
-            .collect::<Vec<_>>()
-            .join(", ");
+        let top_files = top_files(&evidence);
         format!(
             "{total} ranked symbol match(es) across {} file(s). Top files: {top_files}.",
             total_file_count
@@ -1490,6 +1509,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn top_files_lists_each_file_once_in_rank_order() {
+        let hit = |file: &str| SearchEvidence {
+            symbol: String::new(),
+            qualified_name: String::new(),
+            kind: String::new(),
+            file: file.to_owned(),
+            line: 1,
+            end_line: 1,
+            signature: String::new(),
+            doc: None,
+            score: 0,
+        };
+        let evidence = [
+            hit("sessions.py"),
+            hit("sessions.py"),
+            hit("api.py"),
+            hit("sessions.py"),
+            hit("models.py"),
+            hit("utils.py"),
+        ];
+        assert_eq!(top_files(&evidence), "sessions.py, api.py, models.py");
+    }
+
+    #[test]
     fn test_file_detection_covers_supported_languages() {
         for path in [
             "tests/api.rs",
@@ -1792,6 +1835,7 @@ mod tests {
                     kind: "struct".to_owned(),
                     file: format!("crates/searcher/src/searcher/file_{i}.rs"),
                     line: 20 + i as u32,
+                    end_line: 20 + i as u32,
                     signature: format!("pub struct Searcher_{i}<M: Matcher>"),
                     doc: None,
                     score: 100 - i,
