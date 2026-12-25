@@ -12,7 +12,8 @@ pub(crate) struct ReadyIndexMemo {
 
 impl ReadyIndexMemo {
     /// Returns the `index` value to send. A ready block identical to the last
-    /// one sent becomes `{"state":"ready","unchanged":true}` (plus `branch`);
+    /// one sent becomes `{"state":"ready","unchanged":true}` (plus `branch` and
+    /// `working_tree_verified`, which clients gate on);
     /// anything ineligible is sent in full and resets the memo, so the next
     /// ready response carries the full block again.
     pub(crate) fn apply(&self, index: Value, eligible: bool) -> Value {
@@ -42,8 +43,10 @@ impl ReadyIndexMemo {
 
 fn compact(index: &Value) -> Value {
     let mut out = json!({"state": "ready", "unchanged": true});
-    if let Some(branch) = index.get("branch") {
-        out["branch"] = branch.clone();
+    for key in ["branch", "working_tree_verified"] {
+        if let Some(value) = index.get(key) {
+            out[key] = value.clone();
+        }
     }
     out
 }
@@ -72,12 +75,24 @@ mod tests {
     }
 
     #[test]
-    fn repeated_ready_block_is_compacted_with_branch() {
+    fn repeated_ready_block_is_compacted_with_branch_and_verification() {
         let memo = ReadyIndexMemo::default();
         memo.apply(ready("main", "a"), true);
         assert_eq!(
             memo.apply(ready("main", "a"), true),
-            json!({"state": "ready", "unchanged": true, "branch": "main"})
+            json!({"state": "ready", "unchanged": true, "branch": "main", "working_tree_verified": true})
+        );
+    }
+
+    #[test]
+    fn compact_block_keeps_unverified_flag() {
+        let memo = ReadyIndexMemo::default();
+        let mut block = ready("dev", "a");
+        block["working_tree_verified"] = json!(false);
+        memo.apply(block.clone(), true);
+        assert_eq!(
+            memo.apply(block, true)["working_tree_verified"],
+            json!(false)
         );
     }
 
@@ -146,8 +161,14 @@ mod tests {
             let second = call(&client, "lookup_symbol").await;
             assert_eq!(
                 second,
-                json!({"state": "ready", "unchanged": true, "branch": "main"})
+                json!({
+                    "state": "ready",
+                    "unchanged": true,
+                    "branch": "main",
+                    "working_tree_verified": first["working_tree_verified"],
+                })
             );
+            assert_eq!(second["working_tree_verified"], true, "{first}");
             let stats = call(&client, "graph_stats").await;
             assert_eq!(stats["checkout_revision"], head.as_str(), "{stats}");
 

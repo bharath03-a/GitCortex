@@ -24,6 +24,11 @@ class ClassifyTests(unittest.TestCase):
     def test_fresh_requires_marker_and_verified_ready(self):
         self.assertEqual(idle_replay.classify(report("ready", True, "M0"), "M0", ["M1"]), "fresh")
 
+    def test_compact_unchanged_envelope_counts_as_verified(self):
+        compact = {"evidence": [{"symbol": "M0"}], "index": {
+            "state": "ready", "unchanged": True, "branch": "main", "working_tree_verified": True}}
+        self.assertEqual(idle_replay.classify(compact, "M0", []), "fresh")
+
     def test_marker_under_unverified_state_is_visible_not_fresh(self):
         self.assertEqual(idle_replay.classify(report("unverified", False, "M0"), "M0", []), "visible")
 

@@ -255,7 +255,7 @@ Every MCP tool response carries an `index` metadata envelope with `state`,
 | `degraded` | `false` | Live file watcher is unhealthy or reconciling after an error. |
 | `unavailable` | `false` | Repository or store state could not be inspected. |
 
-Within one MCP session, a `ready` response whose envelope is identical to the last full one sent is shortened to `{"state": "ready", "unchanged": true, "branch": …}`. The full envelope is sent on the first ready response, whenever any field changes, after any non-ready, error, or cancelled response, and always for `graph_stats` and `health_report`.
+Within one MCP session, a `ready` response whose envelope is identical to the last full one sent is shortened to `{"state": "ready", "unchanged": true, "branch": …, "working_tree_verified": …}`, keeping the fields clients gate on. The full envelope is sent on the first ready response, whenever any field changes, after any non-ready, error, or cancelled response, and always for `graph_stats` and `health_report`.
 
 **Overlay checkpoint & skipped-file rule:**
 - The watcher batches file events. After quiet checks, its fallback scan for missed events backs off from 2 to 4 to 8 seconds. A new source event resets the interval. A missed event can therefore take up to one scan interval plus processing time to reconcile. Readiness verifies disk state independently.
