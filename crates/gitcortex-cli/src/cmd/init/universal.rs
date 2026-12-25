@@ -95,15 +95,10 @@ pub fn install_hooks(repo_root: &Path, allow_shared: bool) -> Result<usize> {
         let block = hook_block(command);
         if path.exists() {
             let existing = fs::read_to_string(&path)?;
-            if existing.contains(HOOK_BLOCK_START) {
+            let Some(updated) = refresh_hook(&existing, &block) else {
                 continue;
-            }
-            let base = existing
-                .lines()
-                .filter(|line| !line.trim_start().starts_with("gcx hook"))
-                .collect::<Vec<_>>()
-                .join("\n");
-            fs::write(&path, format!("{}\n{block}", base.trim_end()))?;
+            };
+            fs::write(&path, updated)?;
         } else {
             fs::write(&path, format!("#!/usr/bin/env sh\n{block}"))?;
         }
@@ -116,6 +111,43 @@ pub fn install_hooks(repo_root: &Path, allow_shared: bool) -> Result<usize> {
         installed += 1;
     }
     Ok(installed)
+}
+
+/// PATH line written above and inside the block before 0.8.1; it let a stale
+/// `~/.cargo/bin/gcx` shadow the caller's gcx.
+const LEGACY_PATH_PREPEND: &str =
+    "export PATH=\"$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:$PATH\"";
+
+/// Returns `existing` with the current managed `block`, or `None` if it already has it.
+fn refresh_hook(existing: &str, block: &str) -> Option<String> {
+    let start = existing.find(HOOK_BLOCK_START);
+    let end = start.and_then(|start| {
+        existing[start..]
+            .find(HOOK_BLOCK_END)
+            .map(|offset| start + offset + HOOK_BLOCK_END.len())
+    });
+    let updated = match (start, end) {
+        (Some(start), Some(end)) => {
+            let after = existing[end..]
+                .strip_prefix('\n')
+                .unwrap_or(&existing[end..]);
+            let before = existing[..start]
+                .lines()
+                .filter(|line| line.trim() != LEGACY_PATH_PREPEND)
+                .map(|line| format!("{line}\n"))
+                .collect::<String>();
+            format!("{before}{block}{after}")
+        }
+        _ => {
+            let base = existing
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("gcx hook"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!("{}\n{block}", base.trim_end())
+        }
+    };
+    (updated != existing).then_some(updated)
 }
 
 pub fn initial_index(repo_root: &Path) -> Result<(usize, usize)> {
@@ -381,6 +413,66 @@ mod tests {
         let block = hook_block("gcx hook");
         assert!(block.contains("export PATH=\"$PATH:$HOME/.cargo/bin:"));
         assert!(super::super::read_hook::SCRIPT.contains("export PATH=\"$PATH:$HOME/.cargo/bin:"));
+    }
+
+    // Exactly what pre-0.8.1 `gcx init` left in .git/hooks/post-commit.
+    const STALE_HOOK: &str = "#!/usr/bin/env sh\nset -e\nexport PATH=\"$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:$PATH\"\n# >>> gitcortex managed hook >>>\nexport PATH=\"$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:$PATH\"\nif command -v gcx >/dev/null 2>&1; then\n  gcx hook || printf '%s\\n' 'warning: GitCortex index update deferred; run gcx doctor' >&2\nfi\n# <<< gitcortex managed hook <<<\n";
+
+    #[test]
+    fn refresh_replaces_stale_block_and_drops_legacy_path_prepend() {
+        let block = hook_block("gcx hook");
+        let updated = refresh_hook(STALE_HOOK, &block).expect("stale hook is rewritten");
+        assert_eq!(updated, format!("#!/usr/bin/env sh\nset -e\n{block}"));
+        assert!(!updated.contains("export PATH=\"$HOME/.cargo/bin:"));
+    }
+
+    #[test]
+    fn refresh_keeps_user_lines_around_the_block() {
+        let block = hook_block("gcx hook");
+        let existing = format!(
+            "#!/bin/sh\necho before\n{HOOK_BLOCK_START}\nold body\n{HOOK_BLOCK_END}\necho after\n"
+        );
+        assert_eq!(
+            refresh_hook(&existing, &block).expect("rewritten"),
+            format!("#!/bin/sh\necho before\n{block}echo after\n")
+        );
+    }
+
+    #[test]
+    fn refresh_is_a_no_op_for_a_current_hook() {
+        let block = hook_block("gcx hook");
+        let current = format!("#!/usr/bin/env sh\n{block}");
+        assert_eq!(refresh_hook(&current, &block), None);
+    }
+
+    #[test]
+    fn refresh_leaves_unmanaged_path_lines_alone() {
+        let block = hook_block("gcx hook");
+        let existing = "#!/bin/sh\nexport PATH=\"$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:$PATH\"\nmake lint\n";
+        let updated = refresh_hook(existing, &block).expect("block appended");
+        assert!(updated.starts_with(existing.trim_end()));
+        assert!(updated.ends_with(&block));
+    }
+
+    #[test]
+    fn install_hooks_refreshes_an_existing_stale_hook() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(temp.path())
+            .status()
+            .expect("git init")
+            .success());
+        let hook = temp.path().join(".git/hooks/post-commit");
+        fs::create_dir_all(hook.parent().expect("hooks dir")).expect("hooks dir");
+        fs::write(&hook, STALE_HOOK).expect("stale hook");
+
+        install_hooks(temp.path(), false).expect("install hooks");
+
+        let refreshed = fs::read_to_string(&hook).expect("read hook");
+        assert!(refreshed.contains("export PATH=\"$PATH:$HOME/.cargo/bin:"));
+        assert!(!refreshed.contains("export PATH=\"$HOME/.cargo/bin:"));
+        assert_eq!(install_hooks(temp.path(), false).expect("reinstall"), 0);
     }
 
     #[test]
