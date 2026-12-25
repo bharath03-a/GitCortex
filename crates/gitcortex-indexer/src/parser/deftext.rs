@@ -13,7 +13,7 @@ use tree_sitter::Node as TsNode;
 /// text shovelled through Cypher). Queries surface the signature + doc, not
 /// the full body, so 2 KB keeps enough head-of-function context for future
 /// semantic use without the I/O tax.
-const MAX_BODY_BYTES: usize = 2 * 1024;
+pub const MAX_BODY_BYTES: usize = 2 * 1024;
 
 /// Capture `DefinitionText` for `ts_node` from `source`.
 ///

@@ -17,6 +17,7 @@ pub mod typescript;
 pub(crate) use complexity::cyclomatic_complexity;
 
 pub(crate) use deftext::capture as capture_definition;
+pub use deftext::MAX_BODY_BYTES;
 
 /// Result of parsing a single source file.
 pub struct ParseResult {

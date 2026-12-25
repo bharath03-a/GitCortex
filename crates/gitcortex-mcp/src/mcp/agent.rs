@@ -12,6 +12,7 @@ use gitcortex_core::{
     schema::{EdgeConfidence, EdgeKind, NodeKind, Visibility},
     store::GraphStore,
 };
+use gitcortex_indexer::parser::MAX_BODY_BYTES;
 use serde::Serialize;
 
 use super::{
@@ -955,12 +956,19 @@ fn diversify_caller_evidence(bucket: &mut Vec<CallerEvidence>, target_file: &str
 
 /// Largest target whose source is inlined; a cut-off body would mislead, so larger ones get none.
 const INLINE_BODY_MAX_LINES: u32 = 40;
-const INLINE_BODY_MAX_BYTES: usize = 2400;
+/// The indexer truncates at a char boundary, so a truncated body is within 3 bytes of
+/// `MAX_BODY_BYTES`; only bodies shorter than that window are provably complete.
+const INLINE_BODY_MAX_BYTES: usize = MAX_BODY_BYTES - 4;
 
 fn small_body(node: &Node) -> Option<String> {
     let lines = node.span.end_line.saturating_sub(node.span.start_line) + 1;
     let body = node.metadata.definition.body.as_str();
-    (lines <= INLINE_BODY_MAX_LINES && !body.is_empty() && body.len() <= INLINE_BODY_MAX_BYTES)
+    // Span and body come from the same tree-sitter node, so rows match newline count.
+    let body_lines = body.split('\n').count();
+    (lines <= INLINE_BODY_MAX_LINES
+        && !body.is_empty()
+        && body.len() <= INLINE_BODY_MAX_BYTES
+        && body_lines == lines as usize)
         .then(|| body.to_owned())
 }
 
@@ -1578,6 +1586,53 @@ mod tests {
         apply_symbol_context_budget(&mut ctx, MIN_BUDGET_TOKENS);
         assert!(ctx.body.is_none());
         assert_eq!(ctx.callers.len(), 3);
+    }
+
+    fn node_with_body(start_line: u32, end_line: u32, body: String) -> Node {
+        let metadata = gitcortex_core::graph::NodeMetadata {
+            definition: gitcortex_core::graph::DefinitionText {
+                body,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        Node {
+            id: gitcortex_core::graph::NodeId::new(),
+            kind: NodeKind::Function,
+            name: "target".to_owned(),
+            qualified_name: "mod::target".to_owned(),
+            file: std::path::PathBuf::from("src/a.rs"),
+            span: gitcortex_core::graph::Span {
+                start_line,
+                end_line,
+            },
+            metadata,
+        }
+    }
+
+    #[test]
+    fn small_body_skips_body_at_indexer_truncation_cap() {
+        let line = format!("{}\n", "x".repeat(68));
+        let mut body = line.repeat(30);
+        body.truncate(MAX_BODY_BYTES - 1);
+        body.push('}');
+        assert_eq!(body.len(), MAX_BODY_BYTES);
+        let lines = body.split('\n').count() as u32;
+        assert!(lines <= INLINE_BODY_MAX_LINES);
+        assert!(small_body(&node_with_body(10, 10 + lines - 1, body)).is_none());
+    }
+
+    #[test]
+    fn small_body_inlines_small_complete_body() {
+        let body = "fn target() {\n    1\n}".to_owned();
+        let node = node_with_body(5, 7, body.clone());
+        assert_eq!(small_body(&node), Some(body));
+    }
+
+    #[test]
+    fn small_body_skips_body_shorter_than_span() {
+        let body = "fn target() {\n    1\n}".to_owned();
+        assert!(small_body(&node_with_body(5, 20, body)).is_none());
     }
 
     #[test]
