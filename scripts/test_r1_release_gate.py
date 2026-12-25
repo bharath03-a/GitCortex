@@ -98,7 +98,60 @@ class ReleaseGateTests(unittest.TestCase):
 
     def test_native_task_regressed_in_every_round_fails(self):
         self.scores(1, [0.9, 0.9, 0.9], [1.0, 1.0, 1.0], [False, False, False])
-        self.assertTrue(any("regressed in all rounds" in e for e in self.check()))
+        self.assertTrue(any("task/" in e or "/task:" in e for e in self.check()))
+
+    def native_tasks(self, lane, per_task):
+        """Give every result len(per_task) tasks; `lane` gets the (gcx, baseline) round scores."""
+        ids = ["task"] + [f"task{n}" for n in range(2, len(per_task) + 1)]
+        path = self.root / "suite.toml"
+        path.write_text(path.read_text() + "".join(f'\n[[tasks]]\nid="{i}"\n' for i in ids[1:]))
+        self.manifest["suite_sha256"] = gate.sha256(path)
+
+        def tasks_for(data, scored):
+            data["suite_sha256"] = self.manifest["suite_sha256"]
+            template = data["tasks"][0]
+            data["tasks"] = []
+            for task_id, (gcx, baseline) in zip(ids, per_task):
+                task = copy.deepcopy(template)
+                task["id"] = task_id
+                if scored:
+                    for sample, g, b in zip(task["samples"], gcx, baseline):
+                        sample.update(gcx_quality_score=g, baseline_quality_score=b, quality_non_inferior=g >= b)
+                    task["quality_non_inferior"] = all(s["quality_non_inferior"] for s in task["samples"])
+                data["tasks"].append(task)
+        for index in range(len(self.manifest["results"])):
+            self.mutate(index, lambda d, i=index: tasks_for(d, i == lane))
+
+    GAIN = ([1.0, 1.0, 1.0], [0.0, 0.0, 0.0])
+
+    def test_single_task_collapse_is_not_masked_by_gains_elsewhere(self):
+        self.native_tasks(2, [([0.0, 0.0, 1.0], [1.0, 1.0, 1.0]), self.GAIN, self.GAIN])
+        errors = self.check()
+        self.assertTrue(any("/task:" in e and "mean gcx quality" in e for e in errors), errors)
+
+    def test_majority_of_rounds_regressed_with_one_tie_fails(self):
+        # Task mean stays within QUALITY_MARGIN; only the per-round majority catches it.
+        self.native_tasks(2, [([0.54, 0.54, 1.0], [0.6, 0.6, 1.0]), self.GAIN, self.GAIN])
+        errors = self.check()
+        self.assertTrue(any("/task:" in e and "majority" in e for e in errors), errors)
+        self.assertFalse(any("mean gcx quality" in e for e in errors), errors)
+
+    def test_flag_disagreeing_with_scores_fails(self):
+        self.scores(2, [1.0, 1.0, 1.0], [0.5, 1.0, 1.0], [False, True, True])
+        errors = self.check()
+        self.assertTrue(any("disagrees" in e for e in errors), errors)
+
+    def test_out_of_range_scores_fail(self):
+        for gcx, baseline in [(1.5, 1.0), (1.0, -0.1)]:
+            with self.subTest(gcx=gcx, baseline=baseline):
+                self.setUp()
+                self.scores(2, [gcx, 1.0, 1.0], [baseline, 1.0, 1.0], [gcx >= baseline, True, True])
+                errors = self.check()
+                self.assertTrue(any("[0, 1]" in e for e in errors), errors)
+
+    def test_healthy_multi_task_native_lane_passes(self):
+        self.native_tasks(2, [([1.0, 0.5, 1.0], [1.0, 1.0, 0.5]), ([0.97, 1.0, 1.0], [1.0, 1.0, 1.0]), self.GAIN])
+        self.assertEqual(self.check(), [])
 
     def test_native_samples_without_scores_fail_closed(self):
         self.mutate(2, lambda d: d["tasks"][0]["samples"][0].pop("gcx_quality_score"))

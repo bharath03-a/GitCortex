@@ -149,11 +149,22 @@ wins and the replaced sample is listed under `superseded_samples`. Every trace
 becomes a checksummed artifact, and incomplete round or task coverage is an
 error rather than a partial summary:
 
-Quality rule for native agent lanes: the lane fails if its mean
-`gcx_quality_score` is below its mean `baseline_quality_score`, or if any task
-regressed in every round. A single regressed sample does not fail the gate.
-Samples without numeric scores fail closed. Retrieval stays strict per sample,
-and competitor lanes keep their losses as recorded outcomes.
+Quality rule for native agent lanes, with `QUALITY_MARGIN = 0.05`:
+
+- Per task, mean `gcx_quality_score` must be at least mean
+  `baseline_quality_score` minus the margin, so gains on other tasks cannot
+  hide a loss.
+- Per task, gcx must be non-inferior (`gcx >= baseline - margin`) in a strict
+  majority of rounds.
+- Per lane, mean gcx quality must not be below mean baseline quality.
+- Non-inferiority is derived from the scores. Each score must be a finite
+  number in [0, 1], and a `quality_non_inferior` flag that disagrees with
+  `gcx >= baseline` is an error.
+
+A single noisy round does not fail the gate. The rule is evaluated on the
+latest sample for each (task, round), after reruns replace superseded samples.
+Retrieval stays strict per sample, and competitor lanes keep their losses as
+recorded outcomes.
 
 
 ```bash
