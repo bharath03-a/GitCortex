@@ -9,7 +9,7 @@ are tag dates.
 
 ## [Unreleased]
 
-## [0.8.1] - 2026-12-23
+## [0.8.1] - 2026-12-24
 
 Storage reclamation, verified startup reuse, and lower save-path CPU. The graph schema stays at v15; no rebuild is needed after upgrading from 0.8.0.
 
