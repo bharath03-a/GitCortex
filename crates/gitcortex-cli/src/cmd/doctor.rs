@@ -4,7 +4,10 @@ use anyhow::Result;
 use gitcortex_core::store::GraphStore;
 use gitcortex_store::kuzu::KuzuGraphStore;
 
-use super::{init::universal::git_hooks_dir, serve_lock};
+use super::{
+    init::universal::{git_hooks_dir, hook_block_is_current, HOOK_BLOCK_END, HOOK_BLOCK_START},
+    serve_lock,
+};
 
 pub fn run() -> Result<()> {
     eprintln!("gcx doctor\n");
@@ -247,6 +250,16 @@ fn check_hook(hooks_dir: &Path, hook: &str, all_ok: &mut bool) {
         let content = std::fs::read_to_string(&hook_path).unwrap_or_default();
         if content.contains("gcx hook") {
             ok(&format!("{hook} hook installed"));
+            if !hook_block_is_current(hook, &content) {
+                fail(
+                    &format!("{hook} hook block is from an older gcx"),
+                    "run: gcx init",
+                    all_ok,
+                );
+            }
+            if hook == "post-commit" {
+                check_hook_gcx(&content, all_ok);
+            }
         } else {
             fail(
                 &format!("{hook} hook exists but doesn't call gcx"),
@@ -257,6 +270,48 @@ fn check_hook(hooks_dir: &Path, hook: &str, all_ok: &mut bool) {
     } else {
         fail(&format!("{hook} hook missing"), "run: gcx init", all_ok);
     }
+}
+
+fn check_hook_gcx(content: &str, all_ok: &mut bool) {
+    let running = env!("CARGO_PKG_VERSION");
+    match hook_gcx(content) {
+        Some((_, version)) if version == running => ok(&format!("hooks run gcx {version}")),
+        Some((path, version)) => fail(
+            &format!("hooks run gcx {version} at {path}, not this gcx {running}"),
+            &format!("remove or upgrade {path}, then run: gcx init"),
+            all_ok,
+        ),
+        None => info("could not resolve the gcx the hooks run"),
+    }
+}
+
+/// Path and version of the gcx a hook runs, resolved with the PATH line inside
+/// its managed block. That line already runs on every commit, so evaluating it
+/// here adds no new trust.
+fn hook_gcx(content: &str) -> Option<(String, String)> {
+    let block = content
+        .split(HOOK_BLOCK_START)
+        .nth(1)?
+        .split(HOOK_BLOCK_END)
+        .next()?;
+    let path_line = block
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("export PATH="))?;
+    let script =
+        format!("{path_line}\ngcx_path=$(command -v gcx) || exit 1\nprintf '%s\\n' \"$gcx_path\"\n\"$gcx_path\" --version\n");
+    let output = std::process::Command::new("sh")
+        .args(["-c", &script])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout).ok()?;
+    let mut lines = text.lines();
+    let path = lines.next()?.to_owned();
+    let version = lines.next()?.trim().strip_prefix("gcx ")?.to_owned();
+    Some((path, version))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -625,6 +680,49 @@ mod tests {
             let parsed = parse_editor_flag(editor_flag(&editor)).expect("canonical flag parses");
             assert_eq!(parsed, vec![editor]);
         }
+    }
+
+    #[test]
+    fn stale_hook_block_is_reported_outdated() {
+        use crate::cmd::init::universal::{HOOK_BLOCK_END, HOOK_BLOCK_START};
+        let stale = format!(
+            "#!/usr/bin/env sh\n{HOOK_BLOCK_START}\nexport PATH=\"$HOME/.cargo/bin:$PATH\"\ngcx hook\n{HOOK_BLOCK_END}\n"
+        );
+        assert!(!hook_block_is_current("post-commit", &stale));
+        let temp = tempfile::tempdir().expect("tempdir");
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(temp.path())
+            .status()
+            .expect("git init")
+            .success());
+        crate::cmd::init::universal::install_hooks(temp.path(), false).expect("install");
+        let current =
+            std::fs::read_to_string(temp.path().join(".git/hooks/post-commit")).expect("read hook");
+        assert!(hook_block_is_current("post-commit", &current));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hook_gcx_resolves_through_the_hooks_own_path_line() {
+        use crate::cmd::init::universal::{HOOK_BLOCK_END, HOOK_BLOCK_START};
+        use std::os::unix::fs::PermissionsExt;
+        let bin = tempfile::tempdir().expect("tempdir");
+        let fake = bin.path().join("gcx");
+        std::fs::write(&fake, "#!/bin/sh\necho 'gcx 0.0.1'\n").expect("fake gcx");
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let hook = format!(
+            "#!/usr/bin/env sh\n{HOOK_BLOCK_START}\nexport PATH=\"{}:$PATH\"\ngcx hook\n{HOOK_BLOCK_END}\n",
+            bin.path().display()
+        );
+        let (path, version) = hook_gcx(&hook).expect("resolved");
+        assert_eq!(std::path::Path::new(&path), fake);
+        assert_eq!(version, "0.0.1");
+
+        let unresolvable =
+            format!("{HOOK_BLOCK_START}\nexport PATH=\"/nonexistent-gcx-dir\"\n{HOOK_BLOCK_END}\n");
+        assert_eq!(hook_gcx(&unresolvable), None);
+        assert_eq!(hook_gcx("#!/bin/sh\necho unmanaged\n"), None);
     }
 
     #[test]

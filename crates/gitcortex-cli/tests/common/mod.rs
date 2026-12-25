@@ -49,8 +49,12 @@ impl Fixture {
     }
 
     pub fn run_at(&self, root: &Path, args: &[&str]) -> Output {
+        // `gcx doctor` resolves the hook's gcx through PATH; make that the binary under test.
+        let gcx_dir = Path::new(GCX).parent().expect("gcx dir");
+        let path = std::env::var("PATH").unwrap_or_default();
         Command::new(GCX)
             .args(args)
+            .env("PATH", format!("{}:{path}", gcx_dir.display()))
             .current_dir(root)
             .env("GCX_STORE_PATH", self.data.path())
             .env("HOME", self.home.path())
