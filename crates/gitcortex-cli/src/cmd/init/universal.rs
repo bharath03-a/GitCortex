@@ -173,7 +173,7 @@ pub(crate) fn hook_block_is_current(hook: &str, content: &str) -> bool {
     HOOK_NAMES
         .iter()
         .find(|(name, _)| *name == hook)
-        .is_none_or(|(_, command)| refresh_hook(content, &hook_block(command)).is_none())
+        .is_none_or(|(_, command)| matches!(refresh_hook(content, &hook_block(command)), Ok(None)))
 }
 
 pub fn initial_index(repo_root: &Path) -> Result<(usize, usize)> {
@@ -515,6 +515,12 @@ mod tests {
         assert!(err
             .to_string()
             .contains("remove the partial gitcortex block"));
+    }
+
+    #[test]
+    fn unterminated_block_is_not_current() {
+        let existing = format!("#!/bin/sh\n{HOOK_BLOCK_START}\ngcx hook\n");
+        assert!(!hook_block_is_current("post-commit", &existing));
     }
 
     #[test]
