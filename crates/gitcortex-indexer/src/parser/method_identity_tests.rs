@@ -169,3 +169,178 @@ fn typescript_this_calls_bind_to_the_class_not_a_free_function() {
     assert_extracted_call(&diff, "A.run", "A.save");
     assert_eq!(targets(&diff, "main", EdgeKind::Calls), set(&["save"]));
 }
+
+/// `(callee qualified name, callee start line, call line)` of every Extracted
+/// call out of `caller`.
+fn extracted_calls(diff: &GraphDiff, caller: &str) -> BTreeSet<(String, u32, u32)> {
+    let src = id_of(diff, caller);
+    diff.added_edges
+        .iter()
+        .filter(|edge| {
+            edge.src == src
+                && edge.kind == EdgeKind::Calls
+                && edge.confidence == EdgeConfidence::Extracted
+        })
+        .map(|edge| {
+            let dst = diff.added_nodes.iter().find(|node| node.id == edge.dst);
+            (
+                dst.map(|node| node.qualified_name.clone())
+                    .unwrap_or_else(|| format!("<dangling {:?}>", edge.dst)),
+                dst.map(|node| node.span.start_line).unwrap_or_default(),
+                edge.line.unwrap_or_default(),
+            )
+        })
+        .collect()
+}
+
+fn lines(source: &[&str]) -> String {
+    source.join("\n") + "\n"
+}
+
+#[test]
+fn java_overloads_bind_by_unambiguous_arity_only() {
+    let diff = index(
+        "B.java",
+        &lines(&[
+            "class B {",                                // 1
+            "    B() {}",                               // 2
+            "    B(int size) {}",                       // 3
+            "    void save() {}",                       // 4
+            "    void save(int n) {}",                  // 5
+            "    void log(String... xs) {}",            // 6
+            "    void log(int n) {}",                   // 7
+            "    void run() {",                         // 8
+            "        save(1);",                         // 9
+            "        save();",                          // 10
+            "        log(1);",                          // 11
+            "    }",                                    // 12
+            "    static B make() { return new B(5); }", // 13
+            "}",
+        ]),
+    );
+    let expected: BTreeSet<_> = [("B.save".to_owned(), 5, 9), ("B.save".to_owned(), 4, 10)]
+        .into_iter()
+        .collect();
+    assert_eq!(extracted_calls(&diff, "B.run"), expected);
+    let expected: BTreeSet<_> = [("B.B".to_owned(), 3, 13)].into_iter().collect();
+    assert_eq!(extracted_calls(&diff, "B.make"), expected);
+}
+
+#[test]
+fn python_overloaded_or_redefined_methods_are_never_extracted_targets() {
+    let diff = index(
+        "over.py",
+        &lines(&[
+            "from typing import overload",
+            "class A:",
+            "    @overload",
+            "    def m(self, x: int) -> int: ...",
+            "    @overload",
+            "    def m(self, x: str) -> str: ...",
+            "    def m(self, x):",
+            "        return x",
+            "    def run(self):",
+            "        self.m(1)",
+        ]),
+    );
+    assert_eq!(extracted_calls(&diff, "A.run"), BTreeSet::new());
+}
+
+#[test]
+fn typescript_nested_function_does_not_share_the_top_level_id() {
+    let diff = index(
+        "nested.ts",
+        &lines(&[
+            "function save() {}",
+            "function outer() {",
+            "  function save() {}",
+            "}",
+            "function main() { save(); }",
+        ]),
+    );
+    assert_contained_by(&diff, "outer.save", "outer");
+    assert!(
+        !sources(&diff, &id_of(&diff, "save"), EdgeKind::Contains).contains("outer"),
+        "top-level `save` must not be contained by `outer`"
+    );
+    assert_eq!(targets(&diff, "main", EdgeKind::Calls), set(&["save"]));
+    assert_extracted_call(&diff, "main", "save");
+}
+
+#[test]
+fn python_rebound_self_in_nested_scopes_does_not_bind_to_outer_class() {
+    let diff = index(
+        "nested.py",
+        &lines(&[
+            "class A:",
+            "    def g(self):",
+            "        pass",
+            "    def run(self):",
+            "        class Inner:",
+            "            def h(self):",
+            "                self.g()",
+            "        return Inner",
+        ]),
+    );
+    assert_eq!(extracted_calls(&diff, "A.run"), BTreeSet::new());
+}
+
+#[test]
+fn typescript_function_expression_rebinds_this_but_arrow_keeps_it() {
+    let diff = index(
+        "rebind.ts",
+        &lines(&[
+            "class A {",                                   // 1
+            "  save() {}",                                 // 2
+            "  run() {",                                   // 3
+            "    const f = function () { this.save(); };", // 4
+            "    const g = () => this.save();",            // 5
+            "  }",
+            "}",
+        ]),
+    );
+    let expected: BTreeSet<_> = [("A.save".to_owned(), 2, 5)].into_iter().collect();
+    assert_eq!(extracted_calls(&diff, "A.run"), expected);
+}
+
+#[test]
+fn java_anonymous_and_local_classes_do_not_bind_to_outer_class() {
+    let diff = index(
+        "A.java",
+        &lines(&[
+            "class A {",
+            "    void run() {}",
+            "    void go() {",
+            "        Runnable r = new Runnable() { public void run() { this.run(); } };",
+            "        class Local { void f() { run(); } }",
+            "    }",
+            "}",
+        ]),
+    );
+    assert_eq!(extracted_calls(&diff, "A.go"), BTreeSet::new());
+}
+
+#[test]
+fn non_self_receiver_calls_do_not_bind_to_a_free_function() {
+    let py = index(
+        "recv.py",
+        "def save():\n    pass\n\nclass A:\n    def run(self, obj):\n        obj.save()\n",
+    );
+    assert_eq!(extracted_calls(&py, "A.run"), BTreeSet::new());
+    let ts = index(
+        "recv.ts",
+        "function save() {}\nclass A {\n  run(obj: any) { obj.save(); }\n}\n",
+    );
+    assert_eq!(extracted_calls(&ts, "A.run"), BTreeSet::new());
+}
+
+#[test]
+fn go_pointer_receiver_calls_bind_to_their_own_type() {
+    let diff = index(
+        "ptr.go",
+        "package p\n\ntype A struct{}\n\ntype B struct{}\n\n\
+         func (a A) Save() {}\n\nfunc (b *B) Save() {}\n\nfunc (b *B) Run() { b.Save() }\n",
+    );
+    assert_eq!(targets(&diff, "B.Run", EdgeKind::Calls), set(&["B.Save"]));
+    assert_extracted_call(&diff, "B.Run", "B.Save");
+}

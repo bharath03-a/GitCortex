@@ -611,7 +611,10 @@ impl<'src> FileVisitor<'src> {
         };
         let name = self.text(name_node).to_owned();
         let owner = scope.join(".");
-        let id = self.methods.define(Some(&owner), &name);
+        let arity = node
+            .child_by_field_name("parameters")
+            .and_then(Self::fixed_arity);
+        let id = self.methods.define_with_arity(Some(&owner), &name, arity);
         let kind = if node.kind() == "constructor_declaration" {
             NodeKind::Function
         } else {
@@ -879,9 +882,40 @@ impl<'src> FileVisitor<'src> {
                         self.collect_calls(args, caller_id);
                     }
                 }
+                // Anonymous and local class bodies rebind `this` and bare calls.
+                "class_body" => {
+                    let saved_owner = self.method_owner.take();
+                    self.collect_calls(child, caller_id);
+                    self.method_owner = saved_owner;
+                }
                 _ => self.collect_calls(child, caller_id),
             }
         }
+    }
+
+    /// Parameter count, or `None` for varargs (any arity may match).
+    fn fixed_arity(params: TsNode<'_>) -> Option<usize> {
+        let mut cursor = params.walk();
+        let mut count = 0;
+        for param in params.named_children(&mut cursor) {
+            match param.kind() {
+                "spread_parameter" => return None,
+                "formal_parameter" => count += 1,
+                _ => {}
+            }
+        }
+        Some(count)
+    }
+
+    /// Argument count of a call, ignoring comments.
+    fn call_arity(call_expr: TsNode<'_>) -> Option<usize> {
+        let args = call_expr.child_by_field_name("arguments")?;
+        let mut cursor = args.walk();
+        let count = args
+            .named_children(&mut cursor)
+            .filter(|arg| !arg.kind().ends_with("comment"))
+            .count();
+        Some(count)
     }
 
     fn callee_name(&self, call_expr: TsNode<'_>) -> Option<String> {
@@ -927,9 +961,13 @@ impl<'src> FileVisitor<'src> {
             },
         };
         match owner {
-            Some(owner) => self
-                .methods
-                .receiver_call(caller_id, &owner, callee_name, line),
+            Some(owner) => self.methods.receiver_call_with_arity(
+                caller_id,
+                &owner,
+                callee_name,
+                Self::call_arity(call_expr),
+                line,
+            ),
             None => self.deferred_calls.push((caller_id, callee_name, line)),
         }
     }

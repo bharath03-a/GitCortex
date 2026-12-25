@@ -454,11 +454,7 @@ impl<'src> FileVisitor<'src> {
         };
         let name = self.text(name_node).to_owned();
         let own_name = name.clone();
-        let id = self
-            .fn_index
-            .get(&name)
-            .cloned()
-            .unwrap_or_else(NodeId::new);
+        let id = self.free_function_id(scope, &name);
         let mut graph_node = self.make_node(id.clone(), kind, name, scope, node);
         if node.kind() == "generator_function_declaration" {
             graph_node.metadata.is_generator = true;
@@ -741,11 +737,7 @@ impl<'src> FileVisitor<'src> {
 
             match value.kind() {
                 "arrow_function" | "function" | "function_expression" => {
-                    let id = self
-                        .fn_index
-                        .get(&name)
-                        .cloned()
-                        .unwrap_or_else(NodeId::new);
+                    let id = self.free_function_id(scope, &name);
                     let own_name = name.clone();
                     let graph_node =
                         self.make_node(id.clone(), NodeKind::Function, name, scope, value);
@@ -1055,9 +1047,32 @@ impl<'src> FileVisitor<'src> {
                         self.collect_calls(args, caller_id);
                     }
                 }
+                // Non-arrow functions and classes rebind `this`.
+                "function_declaration"
+                | "function_expression"
+                | "function"
+                | "generator_function"
+                | "generator_function_declaration"
+                | "method_definition"
+                | "class"
+                | "class_declaration" => {
+                    let saved_owner = self.method_owner.take();
+                    self.collect_calls(child, caller_id);
+                    self.method_owner = saved_owner;
+                }
                 _ => self.collect_calls(child, caller_id),
             }
         }
+    }
+
+    /// `fn_index` holds module-level functions only; nested or namespaced
+    /// functions get fresh IDs so they never share one with a top-level name.
+    fn free_function_id(&self, scope: &[String], name: &str) -> NodeId {
+        scope
+            .is_empty()
+            .then(|| self.fn_index.get(name).cloned())
+            .flatten()
+            .unwrap_or_default()
     }
 
     fn callee_name(&self, call_expr: TsNode<'_>) -> Option<String> {

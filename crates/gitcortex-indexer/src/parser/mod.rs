@@ -86,38 +86,98 @@ pub fn parser_for_path(path: &Path) -> Option<Box<dyn LanguageParser>> {
 /// own type once the whole file has been visited, so forward references work.
 #[derive(Default)]
 pub(crate) struct OwnedMethods {
-    first: HashMap<(String, String), NodeId>,
-    receiver_calls: Vec<(NodeId, String, String, u32)>,
+    /// `(owner, name)` → every definition with its fixed arity (`None` when
+    /// unknown or variadic).
+    defs: HashMap<(String, String), Vec<MethodDef>>,
+    receiver_calls: Vec<ReceiverCall>,
+}
+
+type MethodDef = (NodeId, Option<usize>);
+
+struct ReceiverCall {
+    caller: NodeId,
+    owner: String,
+    name: String,
+    arity: Option<usize>,
+    line: u32,
 }
 
 impl OwnedMethods {
     pub(crate) fn define(&mut self, owner: Option<&str>, name: &str) -> NodeId {
+        self.define_with_arity(owner, name, None)
+    }
+
+    pub(crate) fn define_with_arity(
+        &mut self,
+        owner: Option<&str>,
+        name: &str,
+        arity: Option<usize>,
+    ) -> NodeId {
         let id = NodeId::new();
         if let Some(owner) = owner.filter(|owner| !owner.is_empty()) {
-            self.first
+            self.defs
                 .entry((owner.to_owned(), name.to_owned()))
-                .or_insert_with(|| id.clone());
+                .or_default()
+                .push((id.clone(), arity));
         }
         id
     }
 
     pub(crate) fn receiver_call(&mut self, caller: NodeId, owner: &str, name: String, line: u32) {
-        self.receiver_calls
-            .push((caller, owner.to_owned(), name, line));
+        self.receiver_call_with_arity(caller, owner, name, None, line);
     }
 
-    /// Bind receiver calls to the owner's method; unmatched ones (inherited or
-    /// dynamic) stay deferred for cross-file resolution.
+    pub(crate) fn receiver_call_with_arity(
+        &mut self,
+        caller: NodeId,
+        owner: &str,
+        name: String,
+        arity: Option<usize>,
+        line: u32,
+    ) {
+        self.receiver_calls.push(ReceiverCall {
+            caller,
+            owner: owner.to_owned(),
+            name,
+            arity,
+            line,
+        });
+    }
+
+    /// Bind receiver calls to the owner's method. A redefined or overloaded
+    /// name binds only when the call's arity picks exactly one fixed-arity
+    /// definition; everything else (ambiguous, inherited, dynamic) stays
+    /// deferred rather than becoming an Extracted edge to a guessed target.
     pub(crate) fn resolve_into(
         self,
         edges: &mut Vec<Edge>,
         deferred_calls: &mut Vec<(NodeId, String, u32)>,
     ) {
-        for (caller, owner, name, line) in self.receiver_calls {
-            match self.first.get(&(owner, name.clone())) {
-                Some(callee) => edges.push(Edge::call(caller, callee.clone(), line)),
-                None => deferred_calls.push((caller, name, line)),
+        for call in self.receiver_calls {
+            let defs = self
+                .defs
+                .get(&(call.owner, call.name.clone()))
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            match Self::pick(defs, call.arity) {
+                Some(callee) => edges.push(Edge::call(call.caller, callee.clone(), call.line)),
+                None => deferred_calls.push((call.caller, call.name, call.line)),
             }
+        }
+    }
+
+    fn pick(defs: &[MethodDef], arity: Option<usize>) -> Option<&NodeId> {
+        if let [(only, _)] = defs {
+            return Some(only);
+        }
+        let arity = arity?;
+        if defs.iter().any(|(_, fixed)| fixed.is_none()) {
+            return None;
+        }
+        let mut matching = defs.iter().filter(|(_, fixed)| *fixed == Some(arity));
+        match (matching.next(), matching.next()) {
+            (Some((id, _)), None) => Some(id),
+            _ => None,
         }
     }
 }

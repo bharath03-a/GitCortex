@@ -770,6 +770,11 @@ impl<'src> FileVisitor<'src> {
                 if let Some(args) = child.child_by_field_name("arguments") {
                     self.collect_calls(args, caller_id);
                 }
+            } else if matches!(child.kind(), "function_definition" | "class_definition") {
+                // A nested def or class may bind its own `self`.
+                let saved_owner = self.method_owner.take();
+                self.collect_calls(child, caller_id);
+                self.method_owner = saved_owner;
             } else {
                 self.collect_calls(child, caller_id);
             }
