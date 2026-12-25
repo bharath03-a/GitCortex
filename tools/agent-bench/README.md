@@ -140,6 +140,13 @@ Each sample is appended as it finishes. A competitor arm that errors is kept
 as an invalid sample; rerun it with `--round N --task ID` into a new file.
 Pins live in `competitors.toml`.
 
+## Fixed per-session MCP overhead
+
+`scripts/mcp_overhead.py <gcx>` measures, model-free, what every session pays
+before any result: server instructions from `initialize` and tool schemas from
+`tools/list`, per tool, for compact and `--full` mode (tokens ≈ bytes / 4).
+Use it to separate transport cost from result size when comparing lanes.
+
 ## R1 normalized summaries
 
 `r1_normalize.py` turns retained traces into the result format that
