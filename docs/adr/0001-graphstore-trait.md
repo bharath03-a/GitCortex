@@ -41,3 +41,16 @@ The indexer never references a concrete store. The MCP layer takes any `T: Graph
 
 - `crates/gitcortex-core/src/store.rs` — the trait
 - `crates/gitcortex-store/src/kuzu.rs` — the impl
+
+## Status update 2026-12
+
+The decision above stands; the consequences claimed for it did not hold. Reality as of v0.8.1:
+
+- Consumers bypass the trait. `gitcortex-mcp`, `gitcortex-cli` and `gitcortex-viz` name `KuzuGraphStore` directly ~115 times outside tests; the MCP server holds `Arc<Mutex<KuzuGraphStore>>`.
+- Swapping backends is **not** one line in `main.rs`. Opening, open modes, GC and repo metadata are inherent `KuzuGraphStore` methods with no trait, so a new backend means a workspace-wide edit.
+- `MemoryGraphStore` is a stub that returns empty results; it is not usable as a test double.
+- The trait has grown to 39 methods (17 required).
+
+Target (phase P1 in [ADR 0005](0005-component-kit.md)): a `StoreFactory` trait for open modes and admin, and a `SharedStore` handle replacing `Arc<Mutex<KuzuGraphStore>>`, so concrete backends are named only at factory registration. Land it before the SQLite storage cutover.
+
+Evidence: [`docs/research/datafusion-style-modularity.md` §3.1](../research/datafusion-style-modularity.md), [`docs/research/embedder-audit.md`](../research/embedder-audit.md).
