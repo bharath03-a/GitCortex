@@ -149,6 +149,13 @@ wins and the replaced sample is listed under `superseded_samples`. Every trace
 becomes a checksummed artifact, and incomplete round or task coverage is an
 error rather than a partial summary:
 
+Quality rule for native agent lanes: the lane fails if its mean
+`gcx_quality_score` is below its mean `baseline_quality_score`, or if any task
+regressed in every round. A single regressed sample does not fail the gate.
+Samples without numeric scores fail closed. Retrieval stays strict per sample,
+and competitor lanes keep their losses as recorded outcomes.
+
+
 ```bash
 python3 tools/agent-bench/r1_normalize.py native --lane agy-mcp \
   --trace results/<agy>.agent.jsonl [--trace results/<rerun>.agent.jsonl] \

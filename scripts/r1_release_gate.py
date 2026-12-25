@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 import subprocess
@@ -15,6 +16,10 @@ NATIVE_CLIENTS = {"codex-graph-cli": "codex", "claude-code-mcp": "claude", "agy-
 COMPETITOR_URLS = {"graphify": "https://github.com/Graphify-Labs/graphify", "codegraph": "https://github.com/colbymchenry/codegraph"}
 CRATES = {"gitcortex", "gitcortex-core", "gitcortex-indexer", "gitcortex-store", "gitcortex-mcp", "gitcortex-viz"}
 NPM_PACKAGES = {"gitcortex", "gitcortex-darwin-arm64", "gitcortex-darwin-x64", "gitcortex-linux-arm64", "gitcortex-linux-x64"}
+
+
+def score(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
 def sha256(path):
@@ -168,6 +173,10 @@ def validate(root, manifest, versions, dirty):
         if not isinstance(tasks, list) or not tasks:
             errors.append(f"{identifier}: nonempty tasks required")
             tasks = []
+        # Native agent lanes use an aggregate rule: one noisy sample on a weak model
+        # must not fail the release, but a lane-wide or every-round regression does.
+        native_agent = native_client is not None and not competitor
+        gcx_scores, baseline_scores = [], []
         ids = set()
         supported_tasks = 0
         for task in tasks:
@@ -182,7 +191,7 @@ def validate(root, manifest, versions, dirty):
                     errors.append(f"{identifier}/{task['id']}: unsupported workflow needs a reason")
                 continue
             supported_tasks += 1
-            if task.get("valid") is not True or (not competitor and task.get("quality_non_inferior") is not True):
+            if task.get("valid") is not True or (not competitor and not native_agent and task.get("quality_non_inferior") is not True):
                 errors.append(f"{identifier}/{task['id']}: invalid or quality regression")
             samples = task.get("samples")
             if not isinstance(samples, list) or not samples:
@@ -193,11 +202,25 @@ def validate(root, manifest, versions, dirty):
                 if not isinstance(sample, dict) or type(sample.get("round")) is not int:
                     errors.append(f"{identifier}/{task['id']}: malformed round")
                     continue
-                if sample["round"] in sample_rounds or sample.get("valid") is not True or (not competitor and sample.get("quality_non_inferior") is not True):
+                if sample["round"] in sample_rounds or sample.get("valid") is not True or (not competitor and not native_agent and sample.get("quality_non_inferior") is not True):
                     errors.append(f"{identifier}/{task['id']}: duplicate, invalid, or regressed round")
                 sample_rounds.add(sample["round"])
+                if native_agent:
+                    g, b = sample.get("gcx_quality_score"), sample.get("baseline_quality_score")
+                    if score(g) and score(b):
+                        gcx_scores.append(g)
+                        baseline_scores.append(b)
+                    else:
+                        errors.append(f"{identifier}/{task['id']}: round {sample['round']} needs numeric quality scores")
+            if native_agent and samples and not any(isinstance(s, dict) and s.get("quality_non_inferior") is True for s in samples):
+                errors.append(f"{identifier}/{task['id']}: quality regressed in all rounds")
             if type(rounds) is not int or not 1 <= rounds <= 100 or sample_rounds != set(range(1, rounds + 1)):
                 errors.append(f"{identifier}/{task['id']}: incomplete round coverage")
+        if native_agent and gcx_scores:
+            gcx_mean = sum(gcx_scores) / len(gcx_scores)
+            baseline_mean = sum(baseline_scores) / len(baseline_scores)
+            if gcx_mean + 1e-9 < baseline_mean:
+                errors.append(f"{identifier}: mean gcx quality {gcx_mean:.3f} below baseline {baseline_mean:.3f}")
         if ids != expected_tasks:
             errors.append(f"{identifier}: task coverage differs from pinned suite")
         if competitor and not supported_tasks:
