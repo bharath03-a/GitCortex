@@ -358,9 +358,8 @@ pub trait GraphStore: Send + Sync {
         nodes.retain(|node| {
             let node_file = node.file.to_string_lossy();
             let node_file = node_file.strip_prefix("./").unwrap_or(&node_file);
-            kind.map_or(true, |expected| {
-                node.kind.to_string().eq_ignore_ascii_case(expected)
-            }) && file.map_or(true, |expected| node_file == expected)
+            kind.is_none_or(|expected| node.kind.to_string().eq_ignore_ascii_case(expected))
+                && file.is_none_or(|expected| node_file == expected)
         });
         nodes.sort_by(|a, b| {
             a.qualified_name

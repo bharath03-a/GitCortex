@@ -14,7 +14,7 @@ version = "0.8.1"
 edition      = "2021"
 license      = "MIT"
 repository   = "https://github.com/bharath03-a/GitCortex"
-rust-version = "1.80"
+rust-version = "1.89"
 
 # Declare all shared dep versions once here.
 # Member crates reference these with `{ workspace = true }`.

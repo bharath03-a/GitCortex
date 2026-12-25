@@ -1167,7 +1167,7 @@ impl<'src> FileVisitor<'src> {
                     let start = handler.start_position().row as u32 + 1;
                     let end = handler.end_position().row as u32 + 1;
                     self.edges
-                        .retain(|e| e.line.map_or(true, |l| !(start..=end).contains(&l)));
+                        .retain(|e| e.line.is_none_or(|l| !(start..=end).contains(&l)));
                     self.collect_calls(body, &id);
                 }
                 Some(id)

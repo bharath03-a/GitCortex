@@ -155,7 +155,7 @@ Adding a language is a self-contained task, implement one `LanguageParser` in `g
 ## Requirements
 
 - Git
-- Rust 1.80+ (only needed for source installs, pre-built binaries require nothing)
+- Rust 1.89+ (only needed for source installs, pre-built binaries require nothing)
 
 ---
 

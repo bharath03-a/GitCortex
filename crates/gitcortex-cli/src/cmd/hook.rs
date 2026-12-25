@@ -99,7 +99,7 @@ pub fn run(branch_switch: bool) -> Result<()> {
     }
 
     let rules_before = gitcortex_mcp::mcp::ignore_rules::rules_hash(&repo_root).ok();
-    let rules_mismatch = rules_before.as_ref().map_or(true, |rules| {
+    let rules_mismatch = rules_before.as_ref().is_none_or(|rules| {
         !gitcortex_mcp::mcp::ignore_rules::indexed_rules_match(&repo_root, &branch, rules)
             .unwrap_or(false)
     });

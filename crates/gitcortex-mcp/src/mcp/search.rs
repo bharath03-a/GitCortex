@@ -392,10 +392,9 @@ fn fields_match(
         .map(str::trim)
         .map(|value| value.strip_prefix("./").unwrap_or(value))
         .filter(|value| !value.is_empty());
-    kind.map_or(true, |expected| kind_value.eq_ignore_ascii_case(expected))
-        && file.map_or(true, |expected| {
-            file_value.strip_prefix("./").unwrap_or(file_value) == expected
-        })
+    kind.is_none_or(|expected| kind_value.eq_ignore_ascii_case(expected))
+        && file
+            .is_none_or(|expected| file_value.strip_prefix("./").unwrap_or(file_value) == expected)
 }
 
 #[cfg(test)]
