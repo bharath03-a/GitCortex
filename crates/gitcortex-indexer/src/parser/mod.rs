@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::{collections::HashMap, path::Path};
 
 use gitcortex_core::{
     error::Result,
@@ -13,6 +13,9 @@ pub mod markdown;
 pub mod python;
 pub mod rust;
 pub mod typescript;
+
+#[cfg(test)]
+mod method_identity_tests;
 
 pub(crate) use complexity::cyclomatic_complexity;
 
@@ -73,5 +76,48 @@ pub fn parser_for_path(path: &Path) -> Option<Box<dyn LanguageParser>> {
         "java" => Some(Box::new(java::JavaParser::new())),
         "md" | "markdown" => Some(Box::new(markdown::MarkdownParser::new())),
         _ => None,
+    }
+}
+
+/// Owner-scoped method identity. Every method definition gets a fresh ID, so
+/// same-name methods on different types (or overloads) never share one;
+/// `stabilize_parse_result` would otherwise route all their edges to the last
+/// definition. Receiver calls (`self.m()`, `this.m()`) bind to the caller's
+/// own type once the whole file has been visited, so forward references work.
+#[derive(Default)]
+pub(crate) struct OwnedMethods {
+    first: HashMap<(String, String), NodeId>,
+    receiver_calls: Vec<(NodeId, String, String, u32)>,
+}
+
+impl OwnedMethods {
+    pub(crate) fn define(&mut self, owner: Option<&str>, name: &str) -> NodeId {
+        let id = NodeId::new();
+        if let Some(owner) = owner.filter(|owner| !owner.is_empty()) {
+            self.first
+                .entry((owner.to_owned(), name.to_owned()))
+                .or_insert_with(|| id.clone());
+        }
+        id
+    }
+
+    pub(crate) fn receiver_call(&mut self, caller: NodeId, owner: &str, name: String, line: u32) {
+        self.receiver_calls
+            .push((caller, owner.to_owned(), name, line));
+    }
+
+    /// Bind receiver calls to the owner's method; unmatched ones (inherited or
+    /// dynamic) stay deferred for cross-file resolution.
+    pub(crate) fn resolve_into(
+        self,
+        edges: &mut Vec<Edge>,
+        deferred_calls: &mut Vec<(NodeId, String, u32)>,
+    ) {
+        for (caller, owner, name, line) in self.receiver_calls {
+            match self.first.get(&(owner, name.clone())) {
+                Some(callee) => edges.push(Edge::call(caller, callee.clone(), line)),
+                None => deferred_calls.push((caller, name, line)),
+            }
+        }
     }
 }

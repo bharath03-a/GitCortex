@@ -10,7 +10,7 @@ use gitcortex_core::{
 };
 use tree_sitter::{Node as TsNode, Parser};
 
-use super::{capture_definition, LanguageParser, ParseResult};
+use super::{capture_definition, LanguageParser, OwnedMethods, ParseResult};
 
 pub struct PythonParser {
     language: tree_sitter::Language,
@@ -56,6 +56,7 @@ impl LanguageParser for PythonParser {
         // Imports first: module-qualified calls need the import binding maps.
         visitor.collect_imports(tree.root_node());
         visitor.visit_module(tree.root_node());
+        visitor.resolve_receiver_calls();
 
         Ok(ParseResult {
             nodes: visitor.nodes,
@@ -83,8 +84,11 @@ struct FileVisitor<'src> {
     edges: Vec<Edge>,
     /// class name → NodeId (pass 1)
     class_index: HashMap<String, NodeId>,
-    /// function/method name → NodeId (pass 1)
+    /// module-level function name → NodeId (pass 1)
     fn_index: HashMap<String, NodeId>,
+    methods: OwnedMethods,
+    /// Qualified class of the method whose body is being visited.
+    method_owner: Option<String>,
     /// Top-level `def` / `class` names declared in this module (shadow imports).
     top_level_defs: HashSet<String>,
     /// `from pkg.mod import sym [as alias]` → `alias -> pkg.mod.sym`.
@@ -139,6 +143,8 @@ impl<'src> FileVisitor<'src> {
             edges: Vec::new(),
             class_index: HashMap::new(),
             fn_index: HashMap::new(),
+            methods: OwnedMethods::default(),
+            method_owner: None,
             top_level_defs: HashSet::new(),
             from_imports: HashMap::new(),
             module_aliases: HashMap::new(),
@@ -228,12 +234,10 @@ impl<'src> FileVisitor<'src> {
                         self.collect_names(body, false);
                     }
                 }
-                "function_definition" => {
+                "function_definition" if top_level => {
                     if let Some(name_node) = child.child_by_field_name("name") {
                         let name = self.text(name_node).to_owned();
-                        if top_level {
-                            self.top_level_defs.insert(name.clone());
-                        }
+                        self.top_level_defs.insert(name.clone());
                         self.fn_index.entry(name).or_default();
                     }
                 }
@@ -241,12 +245,10 @@ impl<'src> FileVisitor<'src> {
                     let def = child.child_by_field_name("definition");
                     if let Some(def) = def {
                         match def.kind() {
-                            "function_definition" => {
+                            "function_definition" if top_level => {
                                 if let Some(name_node) = def.child_by_field_name("name") {
                                     let name = self.text(name_node).to_owned();
-                                    if top_level {
-                                        self.top_level_defs.insert(name.clone());
-                                    }
+                                    self.top_level_defs.insert(name.clone());
                                     self.fn_index.entry(name).or_default();
                                 }
                             }
@@ -322,11 +324,15 @@ impl<'src> FileVisitor<'src> {
             return;
         };
         let name = self.text(name_node).to_owned();
-        let id = self
-            .fn_index
-            .get(&name)
-            .cloned()
-            .unwrap_or_else(NodeId::new);
+        let owner = container_id.is_some().then(|| scope.join("."));
+        let id = match &owner {
+            Some(owner) => self.methods.define(Some(owner), &name),
+            None => self
+                .fn_index
+                .get(&name)
+                .cloned()
+                .unwrap_or_else(NodeId::new),
+        };
 
         // Determine kind and metadata flags from decorators.
         let has_property = decorators.iter().any(|d| d == "property");
@@ -394,7 +400,9 @@ impl<'src> FileVisitor<'src> {
             let saved_aliases = self.module_aliases.clone();
             let saved_modules = self.imported_modules.clone();
             self.collect_body_imports(body);
+            let saved_owner = std::mem::replace(&mut self.method_owner, owner);
             self.collect_calls(body, &id);
+            self.method_owner = saved_owner;
             self.local_names = saved_locals;
             self.from_imports = saved_from;
             self.module_aliases = saved_aliases;
@@ -745,7 +753,16 @@ impl<'src> FileVisitor<'src> {
                 if let Some(callee) = self.callee_name(child) {
                     let line = child.start_position().row as u32 + 1;
                     let is_self_or_cls_attr = self.is_self_or_cls_method_call(child);
-                    self.record_call(caller_id.clone(), callee, line, is_self_or_cls_attr);
+                    let is_attr = child
+                        .child_by_field_name("function")
+                        .is_some_and(|func| func.kind() == "attribute");
+                    self.record_call(
+                        caller_id.clone(),
+                        callee,
+                        line,
+                        is_self_or_cls_attr,
+                        is_attr,
+                    );
                 }
                 if let Some(func) = child.child_by_field_name("function") {
                     self.collect_calls(func, caller_id);
@@ -915,11 +932,23 @@ impl<'src> FileVisitor<'src> {
         callee_name: String,
         line: u32,
         is_self_or_cls_attr: bool,
+        is_attr: bool,
     ) {
         if callee_name.is_empty() {
             return;
         }
-        if let Some(callee_id) = self.fn_index.get(&callee_name).cloned() {
+        if is_self_or_cls_attr {
+            if let Some(owner) = &self.method_owner {
+                self.methods
+                    .receiver_call(caller_id, owner, callee_name, line);
+                return;
+            }
+        }
+        // Attribute calls never bind by bare name to a module-level function.
+        let local = (!is_attr)
+            .then(|| self.fn_index.get(&callee_name).cloned())
+            .flatten();
+        if let Some(callee_id) = local {
             self.edges.push(Edge::call(caller_id, callee_id, line));
         } else if !is_self_or_cls_attr && self.class_index.contains_key(&callee_name) {
             self.deferred_uses.push((caller_id, callee_name));
@@ -935,6 +964,10 @@ impl<'src> FileVisitor<'src> {
                 self.deferred_uses.push((caller_id, leaf.to_owned()));
             }
         }
+    }
+
+    fn resolve_receiver_calls(&mut self) {
+        std::mem::take(&mut self.methods).resolve_into(&mut self.edges, &mut self.deferred_calls);
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────────
