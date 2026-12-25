@@ -285,9 +285,8 @@ fn check_hook_gcx(content: &str, all_ok: &mut bool) {
     }
 }
 
-/// Path and version of the gcx a hook runs, resolved with the PATH line inside
-/// its managed block. That line already runs on every commit, so evaluating it
-/// here adds no new trust.
+/// Path and version of the gcx a hook runs, resolved from the PATH line inside
+/// its managed block without evaluating hook text as shell.
 fn hook_gcx(content: &str) -> Option<(String, String)> {
     let block = content
         .split(HOOK_BLOCK_START)
@@ -298,20 +297,60 @@ fn hook_gcx(content: &str) -> Option<(String, String)> {
         .lines()
         .map(str::trim)
         .find(|line| line.starts_with("export PATH="))?;
-    let script =
-        format!("{path_line}\ngcx_path=$(command -v gcx) || exit 1\nprintf '%s\\n' \"$gcx_path\"\n\"$gcx_path\" --version\n");
-    let output = std::process::Command::new("sh")
-        .args(["-c", &script])
+    let gcx = hook_search_path(path_line)?
+        .into_iter()
+        .map(|dir| dir.join("gcx"))
+        .find(|candidate| is_executable(candidate))?;
+    let output = std::process::Command::new(&gcx)
+        .arg("--version")
         .output()
         .ok()?;
     if !output.status.success() {
         return None;
     }
-    let text = String::from_utf8(output.stdout).ok()?;
-    let mut lines = text.lines();
-    let path = lines.next()?.to_owned();
-    let version = lines.next()?.trim().strip_prefix("gcx ")?.to_owned();
-    Some((path, version))
+    let version = String::from_utf8(output.stdout).ok()?;
+    let version = version
+        .lines()
+        .next()?
+        .trim()
+        .strip_prefix("gcx ")?
+        .to_owned();
+    Some((gcx.display().to_string(), version))
+}
+
+/// Directories of `export PATH="a:b:..."` when every entry is `$PATH`,
+/// `$HOME/<literal>` or a literal absolute path; `None` for anything else.
+fn hook_search_path(path_line: &str) -> Option<Vec<PathBuf>> {
+    let spec = path_line
+        .strip_prefix("export PATH=\"")?
+        .strip_suffix('"')?;
+    let literal = |text: &str| !text.contains(['$', '`', '\\', '"']);
+    let mut dirs = Vec::new();
+    for part in spec.split(':') {
+        if part == "$PATH" {
+            dirs.extend(std::env::split_paths(&std::env::var_os("PATH")?));
+        } else if let Some(rest) = part.strip_prefix("$HOME/").filter(|rest| literal(rest)) {
+            dirs.push(PathBuf::from(std::env::var_os("HOME")?).join(rest));
+        } else if part.starts_with('/') && literal(part) {
+            dirs.push(PathBuf::from(part));
+        } else {
+            return None;
+        }
+    }
+    Some(dirs)
+}
+
+fn is_executable(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        path.metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -723,6 +762,30 @@ mod tests {
             format!("{HOOK_BLOCK_START}\nexport PATH=\"/nonexistent-gcx-dir\"\n{HOOK_BLOCK_END}\n");
         assert_eq!(hook_gcx(&unresolvable), None);
         assert_eq!(hook_gcx("#!/bin/sh\necho unmanaged\n"), None);
+    }
+
+    #[test]
+    fn hook_path_line_with_shell_syntax_is_never_evaluated() {
+        let marker = tempfile::tempdir().expect("tempdir").path().join("ran");
+        for spec in [
+            format!("$(touch {})", marker.display()),
+            format!("`touch {}`", marker.display()),
+            "/bin:${IFS}x".to_owned(),
+            "relative/dir".to_owned(),
+        ] {
+            assert_eq!(
+                hook_search_path(&format!("export PATH=\"{spec}\"")),
+                None,
+                "{spec}"
+            );
+        }
+        assert!(!marker.exists());
+        let home = std::path::PathBuf::from(std::env::var_os("HOME").expect("HOME"));
+        let dirs = hook_search_path("export PATH=\"/opt/x:$HOME/.cargo/bin\"").expect("known form");
+        assert_eq!(
+            dirs,
+            vec![std::path::PathBuf::from("/opt/x"), home.join(".cargo/bin")]
+        );
     }
 
     #[test]
