@@ -37,6 +37,7 @@ import type { ViewInput, ViewMode } from "./graph/view";
 import { useBranchDiff } from "./hooks/useBranchDiff";
 import { useComplexityScores } from "./hooks/useComplexityScores";
 import { useFilteredGraph } from "./hooks/useFilteredGraph";
+import { useReadiness } from "./hooks/useReadiness";
 import type { ProductTheme } from "./theme/colors";
 
 type RendererMode = "auto" | "webgl" | "compatibility";
@@ -119,6 +120,7 @@ export default function App() {
   const godNodesFetchedRef = useRef(false);
   const hotFilesFetchedRef = useRef(false);
   const diffOverlay = useBranchDiff(diffHead, activeBranch);
+  const readiness = useReadiness(activeBranch, loadProgress);
   const focusIsCurrent =
     viewMode === "investigate" &&
     selected !== null &&
@@ -643,6 +645,7 @@ export default function App() {
         selected={selected}
         activeBranch={activeBranch}
         lastSha={lastSha}
+        readiness={readiness}
         diffOverlay={diffOverlay}
       />
       {searchOpen && (

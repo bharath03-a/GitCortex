@@ -415,10 +415,9 @@ Question: {q}"""
         allowed,
         "--disallowed-tools",
         disallowed,
+        *CLAUDE_ISOLATION_FLAGS,
     ]
-    env = os.environ.copy()
-    env.pop("CLAUDECODE", None)
-    env.pop("CLAUDE_CODE_SSE_PORT", None)
+    env = isolated_claude_env()
     result = subprocess.run(
         command,
         cwd=repo_dir,
@@ -649,6 +648,19 @@ Question: {q}"""
     return parsed
 
 
+# Every Claude arm excludes the operator's own settings, hooks, plugins,
+# skills, and auto-memory so results do not depend on the benchmark machine.
+CLAUDE_ISOLATION_FLAGS = ["--setting-sources", "project,local", "--disable-slash-commands"]
+
+
+def isolated_claude_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env.pop("CLAUDECODE", None)
+    env.pop("CLAUDE_CODE_SSE_PORT", None)
+    env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
+    return env
+
+
 def error_arm_result(message: str) -> ArmResult:
     """One flaky/slow client call must not discard an otherwise-completed
     benchmark batch. Callers catch subprocess timeouts and BenchErrors per
@@ -712,6 +724,7 @@ def main() -> int:
     parser.add_argument("--reasoning", default="low")
     parser.add_argument("--label", required=True)
     parser.add_argument("--rounds", type=int, default=1)
+    parser.add_argument("--round", type=int, action="append", help="only run these round numbers (reruns keep arm order)")
     parser.add_argument("--repo", action="append")
     parser.add_argument("--task", action="append")
     parser.add_argument("--reuse-index", action="store_true")
@@ -720,7 +733,7 @@ def main() -> int:
     model = args.model or {
         "codex": "gpt-5.4-mini",
         "claude": "haiku",
-        "agy": "Gemini 3.6 Flash (Low)",
+        "agy": "Gemini Helium (Low)",
     }[args.client]
 
     try:
@@ -755,7 +768,10 @@ def main() -> int:
         logs = output.with_suffix("").with_name(output.stem + "-logs")
         results: list[AgentTaskResult] = []
 
-        for round_number in range(1, args.rounds + 1):
+        round_numbers = sorted(set(args.round)) if args.round else list(range(1, args.rounds + 1))
+        if any(not 1 <= n <= args.rounds for n in round_numbers):
+            raise BenchError("--round values must be within 1..--rounds")
+        for round_number in round_numbers:
             for index, task in enumerate(selected, 1):
                 order = "baseline-gcx" if int(hashlib.sha256(f"{task.id}:{round_number}".encode()).hexdigest(), 16) % 2 == 0 else "gcx-baseline"
                 print(
@@ -851,6 +867,12 @@ def main() -> int:
                 "codex": "codex-graph-cli",
                 "claude": "claude-code-mcp",
                 "agy": "agy-mcp",
+            }[args.client],
+            "trial_mode": "forced",
+            "transport": {
+                "codex": "cli",
+                "claude": "mcp",
+                "agy": "mcp",
             }[args.client],
             "client": args.client,
             "client_version": version_result.stdout.strip(),

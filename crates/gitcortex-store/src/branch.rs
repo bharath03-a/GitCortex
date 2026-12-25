@@ -1,9 +1,15 @@
 use std::{
+    ffi::OsStr,
     fs::{self, File, OpenOptions},
     hash::{DefaultHasher, Hash, Hasher},
-    io::{Read, Seek, Write},
+    io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    process::{Child, Command, ExitStatus, Stdio},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
 };
 
 use directories::BaseDirs;
@@ -215,6 +221,317 @@ pub fn resolve_git_common_dir(repo_root: &Path) -> PathBuf {
         }
     }
     canonical_root
+}
+
+/// Version 2 of the repository storage identity scheme (canonical Git common
+/// directory plus per-worktree Git admin directory).
+pub const IDENTITY_VERSION_V2: u32 = 2;
+
+/// Verified canonical Git identity for an explicit worktree root (identity v2).
+///
+/// `common_repo_id` and `worktree_admin_id` are derived purely from the
+/// canonical `git_common_dir` and `git_dir` paths respectively; neither is a
+/// generation token, so deleting and recreating a repository or worktree at the
+/// same canonical paths reuses the same identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeIdentityV2 {
+    pub worktree_root: PathBuf,
+    pub git_common_dir: PathBuf,
+    pub git_dir: PathBuf,
+    pub common_repo_id: String,
+    /// Stable 8-hex-character identifier derived from canonical `git_dir`.
+    /// Not a generation token: reused if the same canonical admin path is
+    /// recreated.
+    pub worktree_admin_id: String,
+}
+
+const AMBIENT_GIT_DIR_ENV_VARS: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_SUPER_PREFIX",
+];
+
+fn identity_err(msg: impl Into<String>) -> GitCortexError {
+    GitCortexError::Store(msg.into())
+}
+
+fn resolve_git_pointer(base: &Path, raw: &str, label: &str) -> Result<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains(['\n', '\r']) {
+        return Err(identity_err(format!("invalid {label}")));
+    }
+    let path = PathBuf::from(trimmed);
+    Ok(if path.is_absolute() {
+        path
+    } else {
+        base.join(path)
+    })
+}
+
+fn resolve_rev_parse_path(worktree_root: &Path, raw: &str, label: &str) -> Result<PathBuf> {
+    if raw.is_empty() {
+        return Err(identity_err(format!("empty {label}")));
+    }
+    let path = PathBuf::from(raw);
+    let resolved = if path.is_absolute() {
+        path
+    } else {
+        worktree_root.join(path)
+    };
+    fs::canonicalize(resolved).map_err(GitCortexError::Io)
+}
+
+fn is_valid_common_dir(dir: &Path) -> bool {
+    dir.is_dir() && dir.join("HEAD").is_file() && dir.join("objects").is_dir()
+}
+
+const GIT_VERIFY_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_GIT_REV_PARSE_STDOUT_BYTES: usize = 64 * 1024;
+
+fn git_rev_parse_timed_out() -> GitCortexError {
+    GitCortexError::Io(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "git rev-parse timed out",
+    ))
+}
+
+fn read_bounded_pipe(
+    pipe: impl Read + Send + 'static,
+    max_bytes: usize,
+) -> io::Result<mpsc::Receiver<io::Result<Vec<u8>>>> {
+    let (sender, receiver) = mpsc::channel();
+    std::thread::Builder::new().spawn(move || {
+        let mut bytes = Vec::new();
+        let limit = u64::try_from(max_bytes)
+            .unwrap_or(u64::MAX)
+            .saturating_add(1);
+        let result = pipe.take(limit).read_to_end(&mut bytes).map(|_| bytes);
+        let _ = sender.send(result);
+    })?;
+    Ok(receiver)
+}
+
+fn kill_and_reap(mut child: Child) {
+    let _ = child.kill();
+    // Reap off-thread so the caller never blocks on a stuck process after timeout.
+    let _ = std::thread::Builder::new().spawn(move || {
+        let _ = child.wait();
+    });
+}
+
+fn wait_for_bounded_output(
+    child: &mut Child,
+    stdout_rx: &mpsc::Receiver<io::Result<Vec<u8>>>,
+    deadline: Instant,
+    max_stdout_bytes: usize,
+) -> Result<(ExitStatus, Vec<u8>)> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    let stdout = match stdout_rx.recv_timeout(left) {
+        Ok(result) => result?,
+        Err(mpsc::RecvTimeoutError::Timeout) => return Err(git_rev_parse_timed_out()),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            return Err(identity_err("git rev-parse stdout reader disconnected"));
+        }
+    };
+    if stdout.len() > max_stdout_bytes {
+        return Err(identity_err("git rev-parse output exceeded size limit"));
+    }
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok((status, stdout));
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(git_rev_parse_timed_out());
+        };
+        if remaining.is_zero() {
+            return Err(git_rev_parse_timed_out());
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(5)));
+    }
+}
+
+/// Spawn `cmd` with bounded stdout capture and a wall-clock timeout.
+///
+/// `timeout` bounds the child wait and stdout output-reading path after
+/// spawning (process spawn itself is synchronous). On timeout or error, the
+/// direct child is killed and reaped asynchronously, and the caller returns
+/// without waiting for the pipe to drain; however, any delayed descendant that
+/// inherited stdout can hold the background reader thread until it closes the
+/// pipe.
+fn run_bounded_command(
+    cmd: &mut Command,
+    timeout: Duration,
+    max_stdout_bytes: usize,
+) -> Result<(ExitStatus, Vec<u8>)> {
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| identity_err("invalid git rev-parse timeout"))?;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let Some(stdout_pipe) = child.stdout.take() else {
+        kill_and_reap(child);
+        return Err(identity_err("failed to capture git rev-parse stdout"));
+    };
+    let stdout_rx = match read_bounded_pipe(stdout_pipe, max_stdout_bytes) {
+        Ok(rx) => rx,
+        Err(err) => {
+            kill_and_reap(child);
+            return Err(GitCortexError::Io(err));
+        }
+    };
+    let result = wait_for_bounded_output(&mut child, &stdout_rx, deadline, max_stdout_bytes);
+    if result.is_err() {
+        kill_and_reap(child);
+    }
+    result
+}
+
+fn verify_git_worktree(
+    worktree_root: &Path,
+    expected_git_dir: &Path,
+    expected_common_dir: &Path,
+) -> Result<()> {
+    let mut cmd = Command::new("git");
+    for var in AMBIENT_GIT_DIR_ENV_VARS {
+        cmd.env_remove(var);
+    }
+    cmd.arg("-C").arg(worktree_root).args([
+        "rev-parse",
+        "--is-inside-work-tree",
+        "--is-bare-repository",
+        "--show-toplevel",
+        "--absolute-git-dir",
+        "--git-common-dir",
+    ]);
+    let (status, raw_stdout) =
+        run_bounded_command(&mut cmd, GIT_VERIFY_TIMEOUT, MAX_GIT_REV_PARSE_STDOUT_BYTES)?;
+    if !status.success() {
+        return Err(identity_err("git worktree verification failed"));
+    }
+    let stdout =
+        String::from_utf8(raw_stdout).map_err(|_| identity_err("non-utf8 git rev-parse output"))?;
+    let mut lines = stdout.lines();
+    let is_inside = lines
+        .next()
+        .ok_or_else(|| identity_err("incomplete git rev-parse output"))?;
+    let is_bare = lines
+        .next()
+        .ok_or_else(|| identity_err("incomplete git rev-parse output"))?;
+    let toplevel_raw = lines
+        .next()
+        .ok_or_else(|| identity_err("incomplete git rev-parse output"))?;
+    let git_dir_raw = lines
+        .next()
+        .ok_or_else(|| identity_err("incomplete git rev-parse output"))?;
+    let common_dir_raw = lines
+        .next()
+        .ok_or_else(|| identity_err("incomplete git rev-parse output"))?;
+    if lines.next().is_some() {
+        return Err(identity_err("unexpected extra git rev-parse output"));
+    }
+
+    if is_inside != "true" || is_bare != "false" {
+        return Err(identity_err("path is not a non-bare Git worktree"));
+    }
+    if resolve_rev_parse_path(worktree_root, toplevel_raw, "git toplevel")?.as_path()
+        != worktree_root
+    {
+        return Err(identity_err("git toplevel does not match worktree root"));
+    }
+    if resolve_rev_parse_path(worktree_root, git_dir_raw, "git dir")?.as_path() != expected_git_dir
+    {
+        return Err(identity_err("git dir does not match verified metadata"));
+    }
+    if resolve_rev_parse_path(worktree_root, common_dir_raw, "git common dir")?.as_path()
+        != expected_common_dir
+    {
+        return Err(identity_err(
+            "git common dir does not match verified metadata",
+        ));
+    }
+    Ok(())
+}
+
+/// Resolve and verify the canonical v2 identity for an explicit Git worktree
+/// root. Fails closed on missing, non-worktree, bare, or mismatched Git
+/// metadata.
+///
+/// Admin path identity (`worktree_admin_id`, as well as `common_repo_id`) is
+/// derived from canonical paths rather than a generation token, so deleting and
+/// recreating a repository or worktree at the same canonical paths reuses the
+/// same identity.
+pub fn resolve_worktree_identity_v2(repo_root: &Path) -> Result<WorktreeIdentityV2> {
+    let worktree_root = fs::canonicalize(repo_root)?;
+    if !worktree_root.is_dir() {
+        return Err(identity_err("worktree root is not a directory"));
+    }
+
+    let dot_git = worktree_root.join(".git");
+    let dot_git_type = fs::symlink_metadata(&dot_git)?.file_type();
+    let (git_common_dir, git_dir) = if dot_git_type.is_dir() {
+        let git_dir = fs::canonicalize(&dot_git)?;
+        if !is_valid_common_dir(&git_dir) || git_dir.join("commondir").exists() {
+            return Err(identity_err("unverified main .git directory"));
+        }
+        (git_dir.clone(), git_dir)
+    } else if dot_git_type.is_file() {
+        let raw_dot_git = fs::read_to_string(&dot_git)?;
+        let raw_gitdir = raw_dot_git
+            .trim()
+            .strip_prefix("gitdir:")
+            .ok_or_else(|| identity_err("invalid .git pointer file"))?;
+        let git_dir = fs::canonicalize(resolve_git_pointer(&worktree_root, raw_gitdir, "gitdir")?)?;
+        if !git_dir.is_dir() || !git_dir.join("HEAD").is_file() {
+            return Err(identity_err("unverified worktree admin directory"));
+        }
+        let raw_common = fs::read_to_string(git_dir.join("commondir"))?;
+        let git_common_dir =
+            fs::canonicalize(resolve_git_pointer(&git_dir, &raw_common, "commondir")?)?;
+        if !is_valid_common_dir(&git_common_dir) {
+            return Err(identity_err("unverified Git common directory"));
+        }
+        let worktrees_dir = fs::canonicalize(git_common_dir.join("worktrees"))?;
+        if git_dir.parent() != Some(worktrees_dir.as_path()) {
+            return Err(identity_err(
+                "worktree admin dir not registered under common dir",
+            ));
+        }
+        let raw_back = fs::read_to_string(git_dir.join("gitdir"))?;
+        let back_dot_git = resolve_git_pointer(&git_dir, &raw_back, "worktree gitdir")?;
+        let back_root = back_dot_git
+            .parent()
+            .filter(|_| back_dot_git.file_name() == Some(OsStr::new(".git")))
+            .ok_or_else(|| identity_err("invalid worktree gitdir backlink"))?;
+        if fs::canonicalize(back_root)? != worktree_root {
+            return Err(identity_err("worktree root does not match admin gitdir"));
+        }
+        (git_common_dir, git_dir)
+    } else {
+        return Err(identity_err("unsupported .git entry"));
+    };
+
+    verify_git_worktree(&worktree_root, &git_dir, &git_common_dir)?;
+
+    let common_repo_id = repo_id(&git_common_dir);
+    let worktree_admin_id =
+        blake3::hash(git_dir.to_string_lossy().as_bytes()).to_hex()[..8].to_owned();
+    Ok(WorktreeIdentityV2 {
+        worktree_root,
+        git_common_dir,
+        git_dir,
+        common_repo_id,
+        worktree_admin_id,
+    })
 }
 
 // ── Platform data and cache paths ─────────────────────────────────────────────
@@ -594,5 +911,74 @@ mod tests {
             .map(|e| e.expect("entry").file_name())
             .collect();
         assert_eq!(entries, vec![std::ffi::OsString::from("main.sha")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_command_runs_legitimate_short_command() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "printf 'true\\nfalse\\n'"]);
+        let (status, stdout) = run_bounded_command(&mut cmd, Duration::from_secs(5), 64)
+            .expect("short command should succeed");
+        assert!(status.success());
+        assert_eq!(stdout, b"true\nfalse\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_command_times_out_stalled_helper() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "exec sleep 20"]);
+        let start = Instant::now();
+        let err = run_bounded_command(&mut cmd, Duration::from_millis(150), 64)
+            .expect_err("stalled helper should time out");
+        assert!(start.elapsed() < Duration::from_secs(5));
+        match err {
+            GitCortexError::Io(io_err) => assert_eq!(io_err.kind(), io::ErrorKind::TimedOut),
+            other => panic!("expected TimedOut error, got: {other}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_command_times_out_when_stdout_closes_before_child_exits() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "exec 1>&-; exec sleep 20"]);
+        let start = Instant::now();
+        let err = run_bounded_command(&mut cmd, Duration::from_millis(150), 64)
+            .expect_err("helper keeping alive after closing stdout should time out");
+        assert!(start.elapsed() < Duration::from_secs(5));
+        match err {
+            GitCortexError::Io(io_err) => assert_eq!(io_err.kind(), io::ErrorKind::TimedOut),
+            other => panic!("expected TimedOut error, got: {other}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_command_times_out_when_descendant_holds_stdout_open() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "sleep 3 & exit 0"]);
+        let start = Instant::now();
+        let err = run_bounded_command(&mut cmd, Duration::from_millis(150), 64)
+            .expect_err("descendant holding stdout open should time out");
+        assert!(start.elapsed() < Duration::from_secs(2));
+        match err {
+            GitCortexError::Io(io_err) => assert_eq!(io_err.kind(), io::ErrorKind::TimedOut),
+            other => panic!("expected TimedOut error, got: {other}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_command_rejects_oversized_stdout() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "printf '0123456789'"]);
+        let err = run_bounded_command(&mut cmd, Duration::from_secs(5), 4)
+            .expect_err("oversized stdout should fail");
+        match err {
+            GitCortexError::Store(msg) => assert!(msg.contains("exceeded size limit")),
+            other => panic!("expected size limit error, got: {other}"),
+        }
     }
 }

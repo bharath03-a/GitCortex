@@ -178,6 +178,7 @@ fn is_empty_hook(content: &str) -> bool {
             || line == "#!/usr/bin/env sh"
             || line == "set -e"
             || line.starts_with("export PATH=\"$HOME/.cargo/bin:")
+            || line.starts_with("export PATH=\"$PATH:$HOME/.cargo/bin:")
     })
 }
 
@@ -440,6 +441,16 @@ fn prune_known_dirs(repo_root: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hook_left_with_only_path_export_counts_as_empty() {
+        assert!(is_empty_hook(
+            "#!/usr/bin/env sh\nexport PATH=\"$PATH:$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin\"\n"
+        ));
+        assert!(is_empty_hook(
+            "#!/usr/bin/env sh\nexport PATH=\"$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:$PATH\"\n"
+        ));
+    }
 
     #[test]
     fn strips_only_managed_hook_block() {

@@ -8,8 +8,14 @@ use std::{
 };
 
 use fs2::FileExt;
+use gitcortex_core::{
+    graph::{GraphDiff, Node, NodeId, NodeMetadata, Span},
+    schema::NodeKind,
+    store::GraphStore,
+};
 use gitcortex_store::{
-    branch::IDENTITY_VERSION,
+    branch::{self, IDENTITY_VERSION},
+    kuzu::KuzuGraphStore,
     meta::{write_repo_meta_in_dir, RepoMeta, META_FORMAT_VERSION},
     usage::{apply_prune, plan_prune, PrunePolicy},
 };
@@ -137,7 +143,7 @@ fn apply_removes_orphaned_only() {
 }
 
 #[test]
-fn backups_removed_with_flag() {
+fn backup_dirs_need_the_backups_flag() {
     let guard = StoreRootGuard::new();
     let backup_dir = guard.root().join("repo1.bak-1787394447");
     fs::create_dir_all(&backup_dir).unwrap();
@@ -153,62 +159,277 @@ fn backups_removed_with_flag() {
     )
     .unwrap();
     assert!(no_backups.items.is_empty());
+}
 
-    let with_backups = plan_prune(
-        guard.root(),
-        &PrunePolicy {
-            orphaned: false,
-            backups: true,
-            unknown_older_than_days: None,
-        },
-    )
-    .unwrap();
-    assert_eq!(with_backups.items.len(), 1);
-    assert_eq!(with_backups.items[0].1, "backup");
+/// A live store plus a `*.bak-*` directory copied from it.
+fn store_with_backup_dir(repo: &Path) -> (PathBuf, PathBuf) {
+    drop(add_symbol(repo, "original"));
+    let store = branch::data_dir(&branch::storage_repo_id(repo));
+    let backup = store.with_extension("bak-1787394447");
+    fs::create_dir(&backup).unwrap();
+    for name in ["graph.kuzu", "graph.kuzu.wal", "main.sha"] {
+        if store.join(name).exists() {
+            fs::copy(store.join(name), backup.join(name)).unwrap();
+        }
+    }
+    (store, backup)
+}
 
-    let report = apply_prune(&with_backups).unwrap();
-    assert_eq!(report.removed, b"backup-bytes".len() as u64);
-    assert!(!backup_dir.exists());
+fn assert_backup_dir_kept(root: &Path, backup: &Path) {
+    let graph = fs::read(backup.join("graph.kuzu")).unwrap();
+    let report = apply_prune(&plan_prune(root, &PrunePolicy::default()).unwrap()).unwrap();
+    assert!(
+        report
+            .skipped_recovery
+            .iter()
+            .any(|(p, why)| p == backup && !why.is_empty()),
+        "{report:?}"
+    );
+    assert_eq!(fs::read(backup.join("graph.kuzu")).unwrap(), graph);
 }
 
 #[test]
-fn pre_compact_leftover_removed_with_backups() {
+fn backup_dir_removed_only_when_its_store_holds_the_same_graph() {
     let guard = StoreRootGuard::new();
-    let active_repo = tempfile::tempdir().unwrap();
-    let active_dir = create_store_with_meta(
+    let repo = tempfile::tempdir().unwrap();
+    let (store, backup) = store_with_backup_dir(repo.path());
+
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(store.join("serve.lock"))
+        .unwrap();
+    lock.try_lock_exclusive().unwrap();
+    let plan = plan_prune(guard.root(), &BACKUPS_ONLY).unwrap();
+    assert_eq!(plan.items.len(), 1);
+    let report = apply_prune(&plan).unwrap();
+    assert_eq!(report.skipped_locked, vec![backup.clone()]);
+    assert!(backup.exists());
+    drop(lock);
+
+    let report = apply_prune(&plan).unwrap();
+    assert_eq!(report.removed, plan.bytes, "{report:?}");
+    assert!(!backup.exists());
+    assert!(store.join("graph.kuzu").exists());
+}
+
+#[test]
+fn backup_dir_survives_a_lost_damaged_or_different_store() {
+    let guard = StoreRootGuard::new();
+    let repo = tempfile::tempdir().unwrap();
+    let (store, backup) = store_with_backup_dir(repo.path());
+
+    drop(add_symbol(repo.path(), "newer"));
+    assert_backup_dir_kept(guard.root(), &backup);
+
+    fs::write(store.join("graph.kuzu"), b"not a database").unwrap();
+    assert_backup_dir_kept(guard.root(), &backup);
+
+    fs::remove_file(store.join("graph.kuzu")).unwrap();
+    assert_backup_dir_kept(guard.root(), &backup);
+
+    fs::remove_dir_all(&store).unwrap();
+    assert_backup_dir_kept(guard.root(), &backup);
+    assert!(!store.exists(), "prune must not recreate the store");
+}
+
+#[test]
+fn backup_dir_holding_its_own_recovery_copy_is_kept() {
+    let guard = StoreRootGuard::new();
+    let repo = tempfile::tempdir().unwrap();
+    let (_, backup) = store_with_backup_dir(repo.path());
+    fs::write(backup.join("graph.kuzu.pre-compact-5"), b"older graph").unwrap();
+    assert_backup_dir_kept(guard.root(), &backup);
+}
+
+#[test]
+fn prune_rechecks_live_database_before_deleting_recovery_files() {
+    let guard = StoreRootGuard::new();
+    let repo = tempfile::tempdir().unwrap();
+    let dir = create_store_with_meta(
         guard.root(),
         "active1",
-        active_repo.path().to_path_buf(),
+        repo.path().to_path_buf(),
         b"live-db",
     );
-    let leftover = active_dir.join("graph.kuzu.pre-compact-1700000000");
-    let leftover_wal = active_dir.join("graph.kuzu.pre-compact-1700000000.wal");
-    fs::write(&leftover, b"old-payload-bytes").unwrap();
-    fs::write(&leftover_wal, b"old-wal").unwrap();
-
+    let old = dir.join("graph.kuzu.pre-compact-1700000000");
+    let wal = dir.join("graph.kuzu.pre-compact-1700000000.wal");
+    fs::write(&old, b"old-db").unwrap();
+    fs::write(&wal, b"old-wal").unwrap();
     let plan = plan_prune(
         guard.root(),
         &PrunePolicy {
-            orphaned: false,
             backups: true,
-            unknown_older_than_days: None,
+            ..Default::default()
         },
     )
     .unwrap();
     assert_eq!(plan.items.len(), 2);
-    assert_eq!(
-        plan.bytes,
-        (b"old-payload-bytes".len() + b"old-wal".len()) as u64
-    );
 
+    fs::remove_file(dir.join("graph.kuzu")).unwrap();
     let report = apply_prune(&plan).unwrap();
-    assert_eq!(report.removed, plan.bytes);
-    assert!(report.skipped_locked.is_empty());
-    // Leftovers gone, live repo store intact!
-    assert!(!leftover.exists());
-    assert!(!leftover_wal.exists());
-    assert!(active_dir.join("graph.kuzu").exists());
-    assert!(active_dir.join("repo.json").exists());
+    assert_eq!(report.removed, 0);
+    let kept: Vec<_> = report.skipped_recovery.iter().map(|(p, _)| p).collect();
+    assert_eq!(kept, vec![&old, &wal]);
+    assert_eq!(fs::read(old).unwrap(), b"old-db");
+    assert_eq!(fs::read(wal).unwrap(), b"old-wal");
+}
+
+const BACKUPS_ONLY: PrunePolicy = PrunePolicy {
+    orphaned: false,
+    backups: true,
+    unknown_older_than_days: None,
+};
+
+fn add_symbol(repo: &Path, symbol: &str) -> KuzuGraphStore {
+    let diff = GraphDiff {
+        added_nodes: vec![Node {
+            id: NodeId::new(),
+            kind: NodeKind::Function,
+            name: symbol.to_owned(),
+            qualified_name: format!("crate::{symbol}"),
+            file: PathBuf::from(format!("src/{symbol}.rs")),
+            span: Span {
+                start_line: 1,
+                end_line: 2,
+            },
+            metadata: NodeMetadata::default(),
+        }],
+        ..Default::default()
+    };
+    let mut store = KuzuGraphStore::open(repo).unwrap();
+    store.apply_diff("main", &diff).unwrap();
+    store
+}
+
+/// A real graph plus a byte-for-byte recovery copy, as left by a compaction
+/// that stopped before removing its backup.
+fn graph_with_recovery_copy(repo: &Path) -> (PathBuf, PathBuf) {
+    drop(add_symbol(repo, "original"));
+    let dir = branch::data_dir(&branch::storage_repo_id(repo));
+    let live = dir.join("graph.kuzu");
+    let backup = dir.join("graph.kuzu.pre-compact-1700000000");
+    fs::copy(&live, &backup).unwrap();
+    let live_wal = dir.join("graph.kuzu.wal");
+    if live_wal.exists() {
+        fs::copy(live_wal, dir.join("graph.kuzu.pre-compact-1700000000.wal")).unwrap();
+    }
+    (live, backup)
+}
+
+fn assert_backup_kept(plan: &gitcortex_store::usage::PrunePlan, backup: &Path) {
+    let before = fs::read(backup).unwrap();
+    let report = apply_prune(plan).unwrap();
+    assert_eq!(report.removed, 0);
+    assert!(report.skipped_recovery.iter().any(|(p, _)| p == backup));
+    assert!(report.skipped_recovery.iter().all(|(_, r)| !r.is_empty()));
+    assert_eq!(fs::read(backup).unwrap(), before);
+}
+
+#[test]
+fn pre_compact_leftover_removed_when_live_graph_matches_it() {
+    let guard = StoreRootGuard::new();
+    let repo = tempfile::tempdir().unwrap();
+    let (live, backup) = graph_with_recovery_copy(repo.path());
+    let wal = backup.with_file_name("graph.kuzu.pre-compact-1700000000.wal");
+    fs::write(&wal, b"").unwrap();
+
+    let plan = plan_prune(guard.root(), &BACKUPS_ONLY).unwrap();
+    assert_eq!(plan.items.len(), 2);
+    let report = apply_prune(&plan).unwrap();
+    assert_eq!(report.removed, plan.bytes, "{report:?}");
+    assert!(!backup.exists());
+    assert!(!wal.exists());
+    assert!(live.exists());
+    let store = KuzuGraphStore::open(repo.path()).unwrap();
+    assert_eq!(
+        store
+            .lookup_symbol("main", "original", false)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn corrupt_live_graph_preserves_recovery_copy() {
+    let guard = StoreRootGuard::new();
+    let repo = tempfile::tempdir().unwrap();
+    let (live, backup) = graph_with_recovery_copy(repo.path());
+    fs::write(&live, b"not a database").unwrap();
+
+    let plan = plan_prune(guard.root(), &BACKUPS_ONLY).unwrap();
+    assert_backup_kept(&plan, &backup);
+    assert_eq!(fs::read(&live).unwrap(), b"not a database");
+}
+
+#[test]
+fn unverified_replacement_preserves_recovery_copy() {
+    let guard = StoreRootGuard::new();
+    let repo = tempfile::tempdir().unwrap();
+    let (live, backup) = graph_with_recovery_copy(repo.path());
+    // A valid database that lost the original content.
+    // Opening restores a visible recovery copy, so hide it while rebuilding.
+    let hidden = backup.with_file_name("hidden");
+    fs::rename(&backup, &hidden).unwrap();
+    fs::remove_file(&live).unwrap();
+    drop(add_symbol(repo.path(), "replacement"));
+    fs::rename(&hidden, &backup).unwrap();
+
+    let plan = plan_prune(guard.root(), &BACKUPS_ONLY).unwrap();
+    assert_backup_kept(&plan, &backup);
+}
+
+#[test]
+fn live_graph_damaged_after_preview_preserves_recovery_copy() {
+    let guard = StoreRootGuard::new();
+    let repo = tempfile::tempdir().unwrap();
+    let (live, backup) = graph_with_recovery_copy(repo.path());
+    let plan = plan_prune(guard.root(), &BACKUPS_ONLY).unwrap();
+    assert!(!plan.items.is_empty());
+    fs::write(&live, b"damaged after preview").unwrap();
+    assert_backup_kept(&plan, &backup);
+}
+
+#[test]
+fn changes_held_only_in_the_backup_wal_are_compared() {
+    let guard = StoreRootGuard::new();
+    let repo = tempfile::tempdir().unwrap();
+    let (live, backup) = graph_with_recovery_copy(repo.path());
+    let older = fs::read(&live).unwrap();
+    fs::remove_file(&backup).unwrap();
+
+    // Copy while the store is open, before its close checkpoint empties the WAL.
+    let open = add_symbol(repo.path(), "newer");
+    let wal = backup.with_file_name("graph.kuzu.pre-compact-1700000000.wal");
+    fs::copy(&live, &backup).unwrap();
+    fs::copy(live.with_file_name("graph.kuzu.wal"), &wal).unwrap();
+    assert!(fs::metadata(&wal).unwrap().len() > 0);
+    drop(open);
+    let newer = fs::read(&live).unwrap();
+
+    fs::write(&live, older).unwrap();
+    let plan = plan_prune(guard.root(), &BACKUPS_ONLY).unwrap();
+    assert_backup_kept(&plan, &backup);
+    assert!(wal.exists());
+
+    fs::write(&live, newer).unwrap();
+    let report = apply_prune(&plan).unwrap();
+    assert!(!backup.exists(), "{report:?}");
+    assert!(!wal.exists());
+}
+
+#[test]
+fn recovery_wal_without_its_database_is_preserved() {
+    let guard = StoreRootGuard::new();
+    let repo = tempfile::tempdir().unwrap();
+    let (_, backup) = graph_with_recovery_copy(repo.path());
+    let wal = backup.with_file_name("graph.kuzu.pre-compact-1700000000.wal");
+    fs::write(&wal, b"uncheckpointed changes").unwrap();
+    fs::remove_file(&backup).unwrap();
+
+    let plan = plan_prune(guard.root(), &BACKUPS_ONLY).unwrap();
+    assert_backup_kept(&plan, &wal);
 }
 
 #[test]
@@ -322,4 +543,65 @@ fn unreachable_never_pruned() {
     let report = apply_prune(&plan).unwrap();
     assert_eq!(report.removed, 0);
     assert!(unreach_dir.exists());
+}
+
+#[test]
+fn revived_worktree_and_replaced_backup_survive_stale_plan() {
+    let guard = StoreRootGuard::new();
+    let repo = tempfile::tempdir().unwrap();
+    let revived = repo.path().join("revived");
+    let orphan = create_store_with_meta(guard.root(), "gone", revived.clone(), b"original");
+    let live = create_store_with_meta(guard.root(), "live", repo.path().to_owned(), b"db");
+    let backup = live.join("graph.kuzu.pre-compact-42");
+    fs::write(&backup, b"old").unwrap();
+    let plan = plan_prune(guard.root(), &PrunePolicy::default()).unwrap();
+    assert_eq!(plan.items.len(), 2);
+    fs::create_dir(revived).unwrap();
+    fs::remove_file(&backup).unwrap();
+    fs::create_dir(&backup).unwrap();
+    fs::write(backup.join("sentinel"), b"keep").unwrap();
+    let report = apply_prune(&plan).unwrap();
+    assert_eq!(report.removed, 0);
+    assert_eq!(report.skipped_changed.len(), 2);
+    assert!(orphan.join("graph.kuzu").is_file());
+    assert!(backup.join("sentinel").is_file());
+    assert!(plan_prune(guard.root(), &PrunePolicy::default())
+        .unwrap()
+        .items
+        .is_empty());
+}
+
+#[test]
+fn unknown_directory_without_graph_is_never_a_store_candidate() {
+    let guard = StoreRootGuard::new();
+    let dir = guard.root().join("unrecognized");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("sentinel"), []).unwrap();
+    let policy = PrunePolicy {
+        unknown_older_than_days: Some(0),
+        ..PrunePolicy::default()
+    };
+    assert!(plan_prune(guard.root(), &policy).unwrap().items.is_empty());
+}
+
+#[test]
+fn changed_unknown_graph_survives_old_plan() {
+    let guard = StoreRootGuard::new();
+    let dir = guard.root().join("unrecognized");
+    fs::create_dir(&dir).unwrap();
+    let graph = dir.join("graph.kuzu");
+    fs::write(&graph, b"old").unwrap();
+    File::open(&graph)
+        .unwrap()
+        .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(123456))
+        .unwrap();
+    let policy = PrunePolicy {
+        unknown_older_than_days: Some(30),
+        ..PrunePolicy::default()
+    };
+    let plan = plan_prune(guard.root(), &policy).unwrap();
+    assert_eq!(plan.items.len(), 1);
+    fs::write(&graph, b"new").unwrap();
+    assert_eq!(apply_prune(&plan).unwrap().removed, 0);
+    assert_eq!(fs::read(graph).unwrap(), b"new");
 }

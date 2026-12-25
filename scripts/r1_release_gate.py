@@ -9,6 +9,9 @@ import subprocess
 import tomllib
 
 MANDATORY_LANES = {"retrieval", "codex-graph-cli", "claude-code-mcp", "graphify", "codegraph"}
+# A manifest may replace a mandatory lane only with its listed substitute and a stated reason.
+LANE_SUBSTITUTES = {"codex-graph-cli": "agy-mcp"}
+NATIVE_CLIENTS = {"codex-graph-cli": "codex", "claude-code-mcp": "claude", "agy-mcp": "agy"}
 COMPETITOR_URLS = {"graphify": "https://github.com/Graphify-Labs/graphify", "codegraph": "https://github.com/colbymchenry/codegraph"}
 CRATES = {"gitcortex", "gitcortex-core", "gitcortex-indexer", "gitcortex-store", "gitcortex-mcp", "gitcortex-viz"}
 NPM_PACKAGES = {"gitcortex", "gitcortex-darwin-arm64", "gitcortex-darwin-x64", "gitcortex-linux-arm64", "gitcortex-linux-x64"}
@@ -48,9 +51,21 @@ def validate(root, manifest, versions, dirty):
     for key, length in [("candidate_commit", 40), ("binary_sha256", 64), ("suite_sha256", 64), ("source_tree_sha256", 64)]:
         if not pinned(manifest.get(key), length):
             errors.append(f"manifest requires pinned {key}")
+    mandatory = set(MANDATORY_LANES)
+    substitutions = manifest.get("lane_substitutions", {})
+    if not isinstance(substitutions, dict):
+        errors.append("lane_substitutions must be an object")
+        substitutions = {}
+    for original, substitute in substitutions.items():
+        substitute = substitute if isinstance(substitute, dict) else {}
+        reason = substitute.get("reason")
+        if original not in LANE_SUBSTITUTES or substitute.get("lane") != LANE_SUBSTITUTES[original] or not isinstance(reason, str) or not reason.strip():
+            errors.append(f"lane_substitutions[{original}]: only {LANE_SUBSTITUTES} with a nonempty reason is accepted")
+            continue
+        mandatory = (mandatory - {original}) | {substitute["lane"]}
     lanes = manifest.get("required_lanes")
-    if not isinstance(lanes, list) or any(not isinstance(lane, str) for lane in lanes) or not MANDATORY_LANES.issubset(lanes):
-        errors.append("required_lanes must include retrieval, Codex CLI, Claude MCP, Graphify, and CodeGraph")
+    if not isinstance(lanes, list) or any(not isinstance(lane, str) for lane in lanes) or not mandatory.issubset(lanes):
+        errors.append(f"required_lanes must include {sorted(mandatory)}")
         lanes = []
     suite = {}
     competitors = {}
@@ -141,7 +156,7 @@ def validate(root, manifest, versions, dirty):
         for key in ["client", "model", "cache_state"]:
             if not isinstance(result.get(key), str) or not result[key].strip():
                 errors.append(f"{identifier}: missing {key}")
-        native_client = {"codex-graph-cli": "codex", "claude-code-mcp": "claude"}.get(lane) if isinstance(lane, str) else None
+        native_client = NATIVE_CLIENTS.get(lane) if isinstance(lane, str) else None
         model = result.get("model")
         if native_client and (result.get("client") != native_client or not isinstance(model, str) or model in {"", "none", "unknown", "pending"}):
             errors.append(f"{identifier}: native lane needs its actual client and model")

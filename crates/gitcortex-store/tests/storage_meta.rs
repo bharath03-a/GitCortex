@@ -233,6 +233,7 @@ fn inventory_classifies_every_known_entry() {
         "daemon.log",
         "calls.jsonl",
         "calls.jsonl.1",
+        "last_storage_reclaim",
         "worktrees/wt01/state",
     ] {
         fs::write(dir.join(name), b"r").unwrap();
@@ -276,6 +277,7 @@ fn inventory_classifies_every_known_entry() {
         "daemon.log",
         "calls.jsonl",
         "calls.jsonl.1",
+        "last_storage_reclaim",
         "worktrees/wt01/state",
     ] {
         assert_eq!(by_rel[Path::new(name)], EntryClass::Runtime, "for {name}");
@@ -416,4 +418,250 @@ fn scan_backup_suffix() {
     assert_eq!(usages[0].repo_id, "x.bak-1787394447");
     assert_eq!(usages[0].status, RepoStatus::Backup);
     assert_eq!(usages[0].bytes, b"backup-bytes".len() as u64);
+}
+
+fn run_git(dir: &Path, args: &[&str]) {
+    let output = std::process::Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .expect("spawn git");
+    assert!(
+        output.status.success(),
+        "git {:?} failed in {}: {}",
+        args,
+        dir.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn init_git_repo(dir: &Path) {
+    fs::create_dir_all(dir).expect("create repo dir");
+    run_git(dir, &["init"]);
+    run_git(
+        dir,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "init",
+        ],
+    );
+}
+
+#[test]
+fn identity_v2_main_linked_and_separate_clones() {
+    assert_eq!(IDENTITY_VERSION, 1);
+    assert_eq!(branch::IDENTITY_VERSION_V2, 2);
+
+    let base = tempfile::tempdir().expect("tempdir");
+    let main_repo = base.path().join("main-repo");
+    let linked_wt = base.path().join("linked-wt");
+    let clone_repo = base.path().join("clone-repo");
+
+    init_git_repo(&main_repo);
+    run_git(
+        &main_repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/wt",
+            linked_wt.to_str().unwrap(),
+        ],
+    );
+    run_git(
+        base.path(),
+        &[
+            "clone",
+            main_repo.to_str().unwrap(),
+            clone_repo.to_str().unwrap(),
+        ],
+    );
+
+    let main_id = branch::resolve_worktree_identity_v2(&main_repo).expect("main identity");
+    let linked_id = branch::resolve_worktree_identity_v2(&linked_wt).expect("linked identity");
+    let clone_id = branch::resolve_worktree_identity_v2(&clone_repo).expect("clone identity");
+
+    assert_eq!(main_id.git_common_dir, linked_id.git_common_dir);
+    assert_eq!(main_id.common_repo_id, linked_id.common_repo_id);
+    assert_ne!(main_id.git_dir, linked_id.git_dir);
+    assert_ne!(main_id.worktree_admin_id, linked_id.worktree_admin_id);
+
+    assert_eq!(
+        main_id.common_repo_id,
+        branch::repo_id(&main_id.git_common_dir)
+    );
+    assert_eq!(
+        main_id.worktree_admin_id,
+        branch::worktree_id(&main_id.git_dir)
+    );
+    assert_eq!(
+        linked_id.worktree_admin_id,
+        branch::worktree_id(&linked_id.git_dir)
+    );
+    assert_eq!(main_id.common_repo_id.len(), 16);
+    assert_eq!(main_id.worktree_admin_id.len(), 8);
+    assert_eq!(linked_id.worktree_admin_id.len(), 8);
+
+    assert_ne!(clone_id.git_common_dir, main_id.git_common_dir);
+    assert_ne!(clone_id.common_repo_id, main_id.common_repo_id);
+    assert_ne!(clone_id.git_dir, main_id.git_dir);
+    assert_ne!(clone_id.worktree_admin_id, main_id.worktree_admin_id);
+}
+
+#[test]
+fn identity_v2_detached_head_preserves_identity() {
+    let base = tempfile::tempdir().expect("tempdir");
+    let main_repo = base.path().join("main-repo");
+    let linked_wt = base.path().join("linked-wt");
+    let detached_wt = base.path().join("detached-wt");
+
+    init_git_repo(&main_repo);
+    run_git(
+        &main_repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/detach",
+            linked_wt.to_str().unwrap(),
+        ],
+    );
+
+    let main_attached = branch::resolve_worktree_identity_v2(&main_repo).expect("main attached");
+    let linked_attached =
+        branch::resolve_worktree_identity_v2(&linked_wt).expect("linked attached");
+
+    run_git(&main_repo, &["checkout", "--detach", "HEAD"]);
+    run_git(&linked_wt, &["checkout", "--detach", "HEAD"]);
+    run_git(
+        &main_repo,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            detached_wt.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+
+    let main_detached = branch::resolve_worktree_identity_v2(&main_repo).expect("main detached");
+    let linked_detached =
+        branch::resolve_worktree_identity_v2(&linked_wt).expect("linked detached");
+    let detached_id = branch::resolve_worktree_identity_v2(&detached_wt).expect("detached wt");
+
+    assert_eq!(main_detached, main_attached);
+    assert_eq!(linked_detached, linked_attached);
+    assert_eq!(detached_id.git_common_dir, main_attached.git_common_dir);
+    assert_eq!(detached_id.common_repo_id, main_attached.common_repo_id);
+    assert_ne!(detached_id.git_dir, main_attached.git_dir);
+    assert_ne!(
+        detached_id.worktree_admin_id,
+        main_attached.worktree_admin_id
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn identity_v2_symlink_alias_matches_canonical() {
+    let base = tempfile::tempdir().expect("tempdir");
+    let main_repo = base.path().join("main-repo");
+    let linked_wt = base.path().join("linked-wt");
+    let main_alias = base.path().join("main-alias");
+    let linked_alias = base.path().join("linked-alias");
+
+    init_git_repo(&main_repo);
+    run_git(
+        &main_repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/alias",
+            linked_wt.to_str().unwrap(),
+        ],
+    );
+    std::os::unix::fs::symlink(&main_repo, &main_alias).expect("symlink main");
+    std::os::unix::fs::symlink(&linked_wt, &linked_alias).expect("symlink linked");
+
+    assert_eq!(
+        branch::resolve_worktree_identity_v2(&main_alias).expect("main alias"),
+        branch::resolve_worktree_identity_v2(&main_repo).expect("main real")
+    );
+    assert_eq!(
+        branch::resolve_worktree_identity_v2(&linked_alias).expect("linked alias"),
+        branch::resolve_worktree_identity_v2(&linked_wt).expect("linked real")
+    );
+}
+
+#[test]
+fn identity_v2_fails_closed_on_invalid_or_mismatched_paths() {
+    let base = tempfile::tempdir().expect("tempdir");
+    let main_repo = base.path().join("main-repo");
+    let linked_wt = base.path().join("linked-wt");
+    init_git_repo(&main_repo);
+    run_git(
+        &main_repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/fail",
+            linked_wt.to_str().unwrap(),
+        ],
+    );
+
+    // Non-git directory and missing path.
+    let non_git = base.path().join("non-git");
+    fs::create_dir_all(&non_git).expect("non-git dir");
+    assert!(branch::resolve_worktree_identity_v2(&non_git).is_err());
+    assert!(branch::resolve_worktree_identity_v2(&base.path().join("missing")).is_err());
+
+    // Subdirectory of a valid worktree is not itself a worktree root.
+    let subdir = main_repo.join("nested");
+    fs::create_dir_all(&subdir).expect("subdir");
+    assert!(branch::resolve_worktree_identity_v2(&subdir).is_err());
+
+    // Bare repository is not a worktree.
+    let bare_repo = base.path().join("bare.git");
+    fs::create_dir_all(&bare_repo).expect("bare dir");
+    run_git(&bare_repo, &["init", "--bare"]);
+    assert!(branch::resolve_worktree_identity_v2(&bare_repo).is_err());
+
+    // Empty fake .git directory.
+    let fake_dir = base.path().join("fake-dir");
+    fs::create_dir_all(fake_dir.join(".git")).expect("fake .git");
+    assert!(branch::resolve_worktree_identity_v2(&fake_dir).is_err());
+
+    // Spoofed .git file pointing directly to main repo .git (no commondir/backlink).
+    let spoof_main = base.path().join("spoof-main");
+    fs::create_dir_all(&spoof_main).expect("spoof-main dir");
+    fs::write(
+        spoof_main.join(".git"),
+        format!("gitdir: {}\n", main_repo.join(".git").display()),
+    )
+    .expect("write spoof-main .git");
+    assert!(branch::resolve_worktree_identity_v2(&spoof_main).is_err());
+
+    // Copied linked-worktree .git pointer in a different directory (mismatched backlink).
+    let spoof_linked = base.path().join("spoof-linked");
+    fs::create_dir_all(&spoof_linked).expect("spoof-linked dir");
+    fs::copy(linked_wt.join(".git"), spoof_linked.join(".git")).expect("copy linked .git");
+    assert!(branch::resolve_worktree_identity_v2(&spoof_linked).is_err());
+}
+
+#[test]
+fn identity_v2_rejects_bare_repo_at_dot_git() {
+    let base = tempfile::tempdir().expect("tempdir");
+    let repo = base.path().join("bare-dot-git-repo");
+    let dot_git = repo.join(".git");
+    fs::create_dir_all(&dot_git).expect("create repo/.git");
+    run_git(&dot_git, &["init", "--bare"]);
+
+    assert!(branch::resolve_worktree_identity_v2(&repo).is_err());
 }

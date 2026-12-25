@@ -1,0 +1,1438 @@
+{
+  "aggregate": {
+    "codegraph": 0.867,
+    "gcx": 0.971
+  },
+  "artifacts": [
+    {
+      "path": "tools/agent-bench/results/r1b-codegraph.jsonl",
+      "sha256": "846373048e9c3576ccf387be8f01f7a185943d51154fb892435d1678b00f2d5a"
+    }
+  ],
+  "binary_sha256": "7ecd3f76637e2aaf0a089c1b15760c095895c53192bf2cfcc764e587762570ad",
+  "cache_state": "warm-index",
+  "candidate_commit": "321bc8401428469a0b7264ba89f8e60797c57670",
+  "client": "claude",
+  "client_version": "2.1.356 (Claude Code)",
+  "competitor": {
+    "commit": "ea72e1b190921232aa7bd02e96bef5bbe4fe0ab6",
+    "install_command": "npm install -g @colbymchenry/codegraph@1.5.0",
+    "runtime_versions": {
+      "@colbymchenry/codegraph": "1.5.0",
+      "node": "v20.20.0",
+      "npm": "10.8.2"
+    },
+    "url": "https://github.com/colbymchenry/codegraph"
+  },
+  "id": "r1b-codegraph",
+  "lane": "codegraph",
+  "model": "haiku",
+  "repo_commits": {
+    "cobra": "adbc8813901bba65827259daa8e22ff94ec1f30e",
+    "gson": "c9f3fd55854a743b66f857ace3c7b268ea3e2ef7",
+    "hono": "cadff88bba34153646c9b35f24d7cc0cb61be913",
+    "requests": "f361ead047be5cb873174218582f7d8b9fcd9f49",
+    "ripgrep": "227381db0ee83dfa4341f1e27ff9617c0f5ad992"
+  },
+  "rounds": 3,
+  "suite_sha256": "e5754f41f3c4a8b9a0ce20d97894fd7430289174782f4281fcf5ddd94b1a2fb1",
+  "superseded_samples": [],
+  "tasks": [
+    {
+      "command": [
+        "codegraph",
+        "query",
+        "Searcher"
+      ],
+      "id": "ripgrep-search-searcher",
+      "outcome": "non_inferior",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 11725,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 6251,
+          "quality_non_inferior": true,
+          "round": 1,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 9855,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 4405,
+          "quality_non_inferior": true,
+          "round": 2,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 2337,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 3889,
+          "quality_non_inferior": true,
+          "round": 3,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "command": [
+        "codegraph",
+        "files"
+      ],
+      "id": "ripgrep-tour",
+      "outcome": "non_inferior",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 17677,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 9093,
+          "quality_non_inferior": true,
+          "round": 1,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 15424,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 7294,
+          "quality_non_inferior": true,
+          "round": 2,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 17052,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 6215,
+          "quality_non_inferior": true,
+          "round": 3,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "command": [
+        "codegraph",
+        "callers",
+        "line_number"
+      ],
+      "id": "ripgrep-callers-line-number",
+      "outcome": "non_inferior",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 12940,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 7084,
+          "quality_non_inferior": true,
+          "round": 1,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 10524,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 5355,
+          "quality_non_inferior": true,
+          "round": 2,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 10762,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 5101,
+          "quality_non_inferior": true,
+          "round": 3,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "command": [
+        "codegraph",
+        "node",
+        "line_number"
+      ],
+      "id": "ripgrep-neighborhood-line-number",
+      "outcome": "non_inferior",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 14013,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 6201,
+          "quality_non_inferior": true,
+          "round": 1,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 11944,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 3925,
+          "quality_non_inferior": true,
+          "round": 2,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 12896,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 3657,
+          "quality_non_inferior": true,
+          "round": 3,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "command": [
+        "codegraph",
+        "query",
+        "Session"
+      ],
+      "id": "requests-search-session",
+      "outcome": "non_inferior",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 11238,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 6139,
+          "quality_non_inferior": true,
+          "round": 1,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 9603,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 3551,
+          "quality_non_inferior": true,
+          "round": 2,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 2113,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 3951,
+          "quality_non_inferior": true,
+          "round": 3,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "command": [
+        "codegraph",
+        "files"
+      ],
+      "id": "requests-tour",
+      "outcome": "non_inferior",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 18416,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 10111,
+          "quality_non_inferior": true,
+          "round": 1,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 13827,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 6859,
+          "quality_non_inferior": true,
+          "round": 2,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 8912,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 7842,
+          "quality_non_inferior": true,
+          "round": 3,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "command": [
+        "codegraph",
+        "callers",
+        "send"
+      ],
+      "id": "requests-callers-send",
+      "outcome": "non_inferior",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 15274,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 6918,
+          "quality_non_inferior": true,
+          "round": 1,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 9551,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 4678,
+          "quality_non_inferior": true,
+          "round": 2,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 10566,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 3420,
+          "quality_non_inferior": true,
+          "round": 3,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "command": [
+        "codegraph",
+        "node",
+        "send"
+      ],
+      "id": "requests-neighborhood-send",
+      "outcome": "non_inferior",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 16923,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 6749,
+          "quality_non_inferior": true,
+          "round": 1,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 14920,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 5151,
+          "quality_non_inferior": true,
+          "round": 2,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 14507,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 4958,
+          "quality_non_inferior": true,
+          "round": 3,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "command": [
+        "codegraph",
+        "query",
+        "dispatch"
+      ],
+      "id": "hono-search-dispatch",
+      "outcome": "non_inferior",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 11375,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 5416,
+          "quality_non_inferior": true,
+          "round": 1,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 8940,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 3302,
+          "quality_non_inferior": true,
+          "round": 2,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 1681,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 3941,
+          "quality_non_inferior": true,
+          "round": 3,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "command": [
+        "codegraph",
+        "files"
+      ],
+      "id": "hono-tour",
+      "outcome": "non_inferior",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 27315,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 7655,
+          "quality_non_inferior": true,
+          "round": 1,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 25701,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 5426,
+          "quality_non_inferior": true,
+          "round": 2,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 21745,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 4922,
+          "quality_non_inferior": true,
+          "round": 3,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "command": [
+        "codegraph",
+        "callers",
+        "compose"
+      ],
+      "id": "hono-callers-compose",
+      "outcome": "non_inferior",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "competitor_quality_score": 0.5,
+          "competitor_uncached_tokens": 12187,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 6763,
+          "quality_non_inferior": true,
+          "round": 1,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 0.5,
+          "competitor_uncached_tokens": 10084,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 3369,
+          "quality_non_inferior": true,
+          "round": 2,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 0.5,
+          "competitor_uncached_tokens": 3301,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 3262,
+          "quality_non_inferior": true,
+          "round": 3,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "command": [
+        "codegraph",
+        "node",
+        "compose"
+      ],
+      "id": "hono-neighborhood-compose",
+      "outcome": "non_inferior",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 11512,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 7078,
+          "quality_non_inferior": true,
+          "round": 1,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 9261,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 4022,
+          "quality_non_inferior": true,
+          "round": 2,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 9139,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 5128,
+          "quality_non_inferior": true,
+          "round": 3,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "command": [
+        "codegraph",
+        "query",
+        "ParseFlags"
+      ],
+      "id": "cobra-search-parse-flags",
+      "outcome": "non_inferior",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 10695,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 6648,
+          "quality_non_inferior": true,
+          "round": 1,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 8177,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 3900,
+          "quality_non_inferior": true,
+          "round": 2,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 1083,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 4119,
+          "quality_non_inferior": true,
+          "round": 3,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "command": [
+        "codegraph",
+        "files"
+      ],
+      "id": "cobra-tour",
+      "outcome": "non_inferior",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "competitor_quality_score": 0.5,
+          "competitor_uncached_tokens": 14303,
+          "gcx_quality_score": 0.5,
+          "gcx_uncached_tokens": 6023,
+          "quality_non_inferior": true,
+          "round": 1,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 0.5,
+          "competitor_uncached_tokens": 11992,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 5095,
+          "quality_non_inferior": true,
+          "round": 2,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 0.5,
+          "competitor_uncached_tokens": 11967,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 3852,
+          "quality_non_inferior": true,
+          "round": 3,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "command": [
+        "codegraph",
+        "callers",
+        "AddCommand"
+      ],
+      "id": "cobra-callers-add-command",
+      "outcome": "non_inferior",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 12335,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 7092,
+          "quality_non_inferior": true,
+          "round": 1,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 9730,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 4173,
+          "quality_non_inferior": true,
+          "round": 2,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 1965,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 3609,
+          "quality_non_inferior": true,
+          "round": 3,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "command": [
+        "codegraph",
+        "node",
+        "AddCommand"
+      ],
+      "id": "cobra-neighborhood-add-command",
+      "outcome": "non_inferior",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 11206,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 6454,
+          "quality_non_inferior": true,
+          "round": 1,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 9050,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 4035,
+          "quality_non_inferior": true,
+          "round": 2,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 908,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 4279,
+          "quality_non_inferior": true,
+          "round": 3,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "command": [
+        "codegraph",
+        "query",
+        "JsonReader"
+      ],
+      "id": "gson-search-json-reader",
+      "outcome": "non_inferior",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 12444,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 7019,
+          "quality_non_inferior": true,
+          "round": 1,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 9737,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 4747,
+          "quality_non_inferior": true,
+          "round": 2,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 10276,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 3865,
+          "quality_non_inferior": true,
+          "round": 3,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "command": [
+        "codegraph",
+        "files"
+      ],
+      "id": "gson-tour",
+      "outcome": "non_inferior",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 26479,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 9920,
+          "quality_non_inferior": true,
+          "round": 1,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 24137,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 6589,
+          "quality_non_inferior": true,
+          "round": 2,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 5298,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 7413,
+          "quality_non_inferior": true,
+          "round": 3,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "command": [
+        "codegraph",
+        "callers",
+        "beginArray"
+      ],
+      "id": "gson-callers-begin-array",
+      "outcome": "non_inferior",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "competitor_quality_score": 0.0,
+          "competitor_uncached_tokens": 14678,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 6989,
+          "quality_non_inferior": true,
+          "round": 1,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 0.0,
+          "competitor_uncached_tokens": 10995,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 4353,
+          "quality_non_inferior": true,
+          "round": 2,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 0.0,
+          "competitor_uncached_tokens": 11628,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 4292,
+          "quality_non_inferior": true,
+          "round": 3,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "command": [
+        "codegraph",
+        "node",
+        "beginArray"
+      ],
+      "id": "gson-neighborhood-begin-array",
+      "outcome": "non_inferior",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 15173,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 7877,
+          "quality_non_inferior": true,
+          "round": 1,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 13171,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 5000,
+          "quality_non_inferior": true,
+          "round": 2,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 1833,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 3114,
+          "quality_non_inferior": true,
+          "round": 3,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "command": [
+        "codegraph",
+        "impact",
+        "line_number"
+      ],
+      "id": "ripgrep-impact-line-number",
+      "outcome": "non_inferior",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 14930,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 7203,
+          "quality_non_inferior": true,
+          "round": 1,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 14020,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 5660,
+          "quality_non_inferior": true,
+          "round": 2,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 13187,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 5422,
+          "quality_non_inferior": true,
+          "round": 3,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "command": [
+        "codegraph",
+        "explore",
+        "Searcher"
+      ],
+      "id": "ripgrep-architecture-searcher",
+      "outcome": "non_inferior",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "competitor_quality_score": 0.5,
+          "competitor_uncached_tokens": 20063,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 6438,
+          "quality_non_inferior": true,
+          "round": 1,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 0.5,
+          "competitor_uncached_tokens": 17542,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 5377,
+          "quality_non_inferior": true,
+          "round": 2,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 0.5,
+          "competitor_uncached_tokens": 16489,
+          "gcx_quality_score": 0.5,
+          "gcx_uncached_tokens": 5584,
+          "quality_non_inferior": true,
+          "round": 3,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "command": [
+        "codegraph",
+        "impact",
+        "Searcher"
+      ],
+      "id": "ripgrep-refactor-searcher",
+      "outcome": "non_inferior",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "competitor_quality_score": 0.5,
+          "competitor_uncached_tokens": 15633,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 7883,
+          "quality_non_inferior": true,
+          "round": 1,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 0.5,
+          "competitor_uncached_tokens": 13569,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 6230,
+          "quality_non_inferior": true,
+          "round": 2,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 0.5,
+          "competitor_uncached_tokens": 14402,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 6445,
+          "quality_non_inferior": true,
+          "round": 3,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "command": [
+        "codegraph",
+        "impact",
+        "send"
+      ],
+      "id": "requests-impact-send",
+      "outcome": "non_inferior",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 15295,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 7513,
+          "quality_non_inferior": true,
+          "round": 1,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 12989,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 5569,
+          "quality_non_inferior": true,
+          "round": 2,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 0.5,
+          "competitor_uncached_tokens": 12911,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 5191,
+          "quality_non_inferior": true,
+          "round": 3,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "command": [
+        "codegraph",
+        "explore",
+        "Session"
+      ],
+      "id": "requests-architecture-session",
+      "outcome": "non_inferior",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 18435,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 7142,
+          "quality_non_inferior": true,
+          "round": 1,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 16062,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 6265,
+          "quality_non_inferior": true,
+          "round": 2,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 17172,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 5252,
+          "quality_non_inferior": true,
+          "round": 3,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "command": [
+        "codegraph",
+        "impact",
+        "Session"
+      ],
+      "id": "requests-refactor-session",
+      "outcome": "non_inferior",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 15201,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 7874,
+          "quality_non_inferior": true,
+          "round": 1,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 11998,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 5452,
+          "quality_non_inferior": true,
+          "round": 2,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 13001,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 5704,
+          "quality_non_inferior": true,
+          "round": 3,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "command": [
+        "codegraph",
+        "impact",
+        "compose"
+      ],
+      "id": "hono-impact-compose",
+      "outcome": "non_inferior",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 15836,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 6604,
+          "quality_non_inferior": true,
+          "round": 1,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 13608,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 3977,
+          "quality_non_inferior": true,
+          "round": 2,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 13990,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 4761,
+          "quality_non_inferior": true,
+          "round": 3,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "command": [
+        "codegraph",
+        "explore",
+        "dispatch"
+      ],
+      "id": "hono-architecture-dispatch",
+      "outcome": "non_inferior",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 18728,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 3741,
+          "quality_non_inferior": true,
+          "round": 1,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 16260,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 3605,
+          "quality_non_inferior": true,
+          "round": 2,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 16016,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 2093,
+          "quality_non_inferior": true,
+          "round": 3,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "command": [
+        "codegraph",
+        "impact",
+        "compose"
+      ],
+      "id": "hono-refactor-compose",
+      "outcome": "non_inferior",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 18546,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 6953,
+          "quality_non_inferior": true,
+          "round": 1,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 11339,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 4401,
+          "quality_non_inferior": true,
+          "round": 2,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 3725,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 3494,
+          "quality_non_inferior": true,
+          "round": 3,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "command": [
+        "codegraph",
+        "impact",
+        "AddCommand"
+      ],
+      "id": "cobra-impact-add-command",
+      "outcome": "non_inferior",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 16814,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 7064,
+          "quality_non_inferior": true,
+          "round": 1,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 17873,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 5016,
+          "quality_non_inferior": true,
+          "round": 2,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 13614,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 4533,
+          "quality_non_inferior": true,
+          "round": 3,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "command": [
+        "codegraph",
+        "explore",
+        "ParseFlags"
+      ],
+      "id": "cobra-architecture-parse-flags",
+      "outcome": "non_inferior",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 16609,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 7033,
+          "quality_non_inferior": true,
+          "round": 1,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 14014,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 5097,
+          "quality_non_inferior": true,
+          "round": 2,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 14230,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 4595,
+          "quality_non_inferior": true,
+          "round": 3,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "command": [
+        "codegraph",
+        "impact",
+        "AddCommand"
+      ],
+      "id": "cobra-refactor-add-command",
+      "outcome": "non_inferior",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 15672,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 7802,
+          "quality_non_inferior": true,
+          "round": 1,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 13047,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 5080,
+          "quality_non_inferior": true,
+          "round": 2,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 12799,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 5167,
+          "quality_non_inferior": true,
+          "round": 3,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "command": [
+        "codegraph",
+        "impact",
+        "beginArray"
+      ],
+      "id": "gson-impact-begin-array",
+      "outcome": "non_inferior",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "competitor_quality_score": 0.0,
+          "competitor_uncached_tokens": 17636,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 7565,
+          "quality_non_inferior": true,
+          "round": 1,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 0.5,
+          "competitor_uncached_tokens": 16179,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 5254,
+          "quality_non_inferior": true,
+          "round": 2,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 0.5,
+          "competitor_uncached_tokens": 3362,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 4184,
+          "quality_non_inferior": true,
+          "round": 3,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "command": [
+        "codegraph",
+        "explore",
+        "peek"
+      ],
+      "id": "gson-architecture-peek",
+      "outcome": "non_inferior",
+      "quality_non_inferior": true,
+      "samples": [
+        {
+          "competitor_quality_score": 0.5,
+          "competitor_uncached_tokens": 23222,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 7648,
+          "quality_non_inferior": true,
+          "round": 1,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 0.5,
+          "competitor_uncached_tokens": 21427,
+          "gcx_quality_score": 0.5,
+          "gcx_uncached_tokens": 5412,
+          "quality_non_inferior": true,
+          "round": 2,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 0.5,
+          "competitor_uncached_tokens": 20598,
+          "gcx_quality_score": 0.5,
+          "gcx_uncached_tokens": 5243,
+          "quality_non_inferior": true,
+          "round": 3,
+          "valid": true
+        }
+      ],
+      "valid": true
+    },
+    {
+      "command": [
+        "codegraph",
+        "impact",
+        "beginArray"
+      ],
+      "id": "gson-refactor-begin-array",
+      "outcome": "loss",
+      "quality_non_inferior": false,
+      "samples": [
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 17320,
+          "gcx_quality_score": 0.0,
+          "gcx_uncached_tokens": 7859,
+          "quality_non_inferior": false,
+          "round": 1,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 1.0,
+          "competitor_uncached_tokens": 15504,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 4977,
+          "quality_non_inferior": true,
+          "round": 2,
+          "valid": true
+        },
+        {
+          "competitor_quality_score": 0.0,
+          "competitor_uncached_tokens": 3683,
+          "gcx_quality_score": 1.0,
+          "gcx_uncached_tokens": 4020,
+          "quality_non_inferior": true,
+          "round": 3,
+          "valid": true
+        }
+      ],
+      "valid": true
+    }
+  ],
+  "tool_version": "1.5.0"
+}

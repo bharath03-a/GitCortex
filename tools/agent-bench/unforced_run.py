@@ -204,6 +204,8 @@ def build_meta(
     return {
         "type": "meta",
         "lane": LANE_BY_CLIENT[args.client],
+        "trial_mode": "voluntary",
+        "configured_transport": "mcp",
         "label": args.label,
         "created_at": datetime.now(UTC).isoformat(),
         "client": args.client,

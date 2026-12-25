@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import shlex
 import subprocess
 import sys
@@ -28,8 +27,11 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-from bench import DEFAULT_SUITE, load_suite, sha256  # noqa: E402
+from bench import DEFAULT_SUITE, BenchError, load_suite, sha256  # noqa: E402
+import competitor_rounds  # noqa: E402
 from agent_run import (  # noqa: E402
+    CLAUDE_ISOLATION_FLAGS,
+    isolated_claude_env,
     ArmResult,
     error_arm_result,
     parse_claude_events,
@@ -78,6 +80,12 @@ def short_name(query: str) -> str:
 
 def graphify_command(task) -> list[str]:
     name = short_name(task.query or "")
+    if task.action == "search":
+        return ["graphify", "query", name]
+    if task.action == "tour":
+        return ["graphify", "god-nodes"]
+    if task.action == "callers":
+        return ["graphify", "affected", name, "--depth", "1"]
     if task.action == "impact":
         return ["graphify", "affected", name]
     return ["graphify", "explain", name]
@@ -264,10 +272,9 @@ Question: {q}"""
         "--disallowed-tools",
         "Grep Glob Edit Write WebSearch WebFetch mcp__gcx",
         "--dangerously-skip-permissions",
+        *CLAUDE_ISOLATION_FLAGS,
     ]
-    env = os.environ.copy()
-    env.pop("CLAUDECODE", None)
-    env.pop("CLAUDE_CODE_SSE_PORT", None)
+    env = isolated_claude_env()
     try:
         result = subprocess.run(
             command,
@@ -344,11 +351,63 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--model", default=None)
     parser.add_argument("--reasoning", default="low")
     parser.add_argument("--repos-dir", type=Path, default=REPOS_DIR)
+    r1 = parser.add_argument_group("pinned-suite rounds (R1)")
+    r1.add_argument("--suite", type=Path, help="run every task of this pinned suite instead of the legacy 15-task subset")
+    r1.add_argument("--baseline-trace", type=Path, action="append", help="agent_run.py trace(s) with baseline/gcx arms per round; later files win")
+    r1.add_argument("--rounds", type=int, default=1)
+    r1.add_argument("--round", type=int, action="append", help="only rerun these round numbers")
+    r1.add_argument("--task", action="append", help="only run these task ids")
+    r1.add_argument("--prepare-from", type=Path, help="create detached worktrees in --repos-dir from these pinned checkouts and index them")
     return parser.parse_args(argv)
+
+
+def run_suite_rounds(args: argparse.Namespace) -> int:
+    if args.client != "claude":
+        raise BenchError("pinned-suite rounds support --client claude only")
+    if not args.baseline_trace or args.gcx is None or args.out is None:
+        raise BenchError("--suite requires --baseline-trace, --gcx, and --out")
+    _, repos, _ = load_suite(args.suite)
+    index_seconds = {}
+    if args.prepare_from is not None:
+        index_seconds = competitor_rounds.prepare_worktrees(
+            repos, args.prepare_from, args.repos_dir, lambda target: ["graphify", "update", "."]
+        )
+    model = args.model or DEFAULT_MODEL_BY_CLIENT[args.client]
+    report = competitor_rounds.run_rounds(
+        tool="graphify",
+        suite_path=args.suite,
+        baseline_sources=args.baseline_trace,
+        gcx_sha=sha256(args.gcx),
+        repos_dir=args.repos_dir,
+        output=args.out,
+        rounds=competitor_rounds.parse_rounds(args.rounds, args.round),
+        task_filter=args.task,
+        command_for=graphify_command,
+        run_arm=lambda task, repo_dir, log_path: run_graphify_arm(
+            args.client, task, repo_dir, log_path, model=model, reasoning=args.reasoning
+        ),
+        meta={
+            "lane": "graphify",
+            "client": args.client,
+            "client_version": competitor_rounds.tool_version([args.client, "--version"]),
+            "model": model,
+            "reasoning": args.reasoning,
+            "tool_version": competitor_rounds.tool_version(["graphify", "--version"]),
+            "index_seconds": index_seconds,
+        },
+    )
+    print(json.dumps(report, indent=2))
+    return 0 if report["invalid"] == 0 else 1
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.suite is not None:
+        try:
+            return run_suite_rounds(args)
+        except (BenchError, subprocess.CalledProcessError) as error:
+            print(f"graphify-compare: {error}", file=sys.stderr)
+            return 2
     _, _, tasks = load_suite(SUITE_PATH)
     by_id = {t.id: t for t in tasks}
 

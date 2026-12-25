@@ -7,6 +7,36 @@ from release tags and commit history after the fact, so they summarise what
 shipped rather than what was written at release time. Dates for those entries
 are tag dates.
 
+## [Unreleased]
+
+## [0.8.1] - 2026-12-24
+
+Storage reclamation, verified startup reuse, and lower save-path CPU. The graph schema stays at v15; no rebuild is needed after upgrading from 0.8.0.
+
+### Added
+- **Conditional compaction for scheduled jobs:** `gcx storage compact --if-needed --apply` makes one nonblocking attempt and replaces `graph.kuzu` only when a verified compacted copy frees at least 32 MiB and at least one fifth of the allocated bytes. Attempts start at most once per 24 hours and skip an unchanged graph. Skips print their reason and exit 0.
+- **Cross-branch review:** `gcx review cross-branch` and the MCP tool `review_cross_branch` compare two heads against a pinned merge base for exact-revision review.
+- **Import-path call resolution:** Rust and Python calls resolve through their `use`/`import` paths, and Go package calls resolve by `go.mod` import path.
+- **Opt-in parse cache:** `GCX_PARSE_CACHE_DIR` (bounded by `GCX_PARSE_CACHE_MAX_BYTES`) reuses verified parse results for committed files across linked worktrees. Reuse is disabled when build provenance is unavailable.
+
+### Changed
+- **Lower save-path CPU:** In ten-worktree replays, average CPU for body edits fell from 55.4% to about 19-22% of one core and for renames from 61.4% to about 24-29%, depending on machine load. Git process spawns per replay fell from about 238 to 0. Incremental writes reuse one connection and prepared statements, create branch tables once per process, and skip redundant status walks. The busiest single second can still be higher than in 0.8.0.
+- **Background semantic vector prewarming is now opt-in:** The daemon no longer downloads the embedding model, refreshes graph vectors, or writes vector files unless `GCX_ENABLE_SEMANTIC=1` is set. `GCX_DISABLE_SEMANTIC` still overrides it. CLI and MCP search stay lexical and their results are unchanged.
+- **`gcx blast-radius --format json` and MCP `blast_radius` no longer report unassessed files as safe:** A new `coverage` object lists changed files in which no indexed symbol changed. When only such files changed, `risk` is `UNKNOWN` instead of `NONE`.
+- **Storage reclamation keeps recoverable data:** `gcx storage prune`, `gc`, and compaction keep backups unless the live graph verifies against them, keep indexes that share storage or a tag name with a live branch, and the daemon prunes stale branches.
+
+### Fixed
+- **Verified startup reuse:** During cold editor startup, pathless macOS watcher errors with no source change no longer force a full reconciliation. Startup re-verifies a clean, unchanged checkout once and answers from the certified graph; other event loss still triggers recovery.
+- **Fewer wrong `resolved` Go package calls:** Same-name imports, `go.work` replacements, and `replace` directives no longer link to a local namesake as proven.
+- **git2 audit:** Linked worktrees verify their Git common directory and worktree identity, and callers were adapted to git2 0.22.
+- **Persistent writer recovery:** A writer left broken by a failed transaction is replaced before the next write, and the watcher follows every hop of a chained symbolic `HEAD`.
+- **`get_subgraph` keeps callers in other files:** Evidence now alternates incoming and outgoing relations and takes one row per file before repeating any, with production rows ahead of test files, so a symbol's own calls no longer crowd out callers elsewhere when the result is trimmed.
+- **`get_subgraph` fits more relations:** The response budget is 800 tokens instead of 400, so used types and callers in other files are no longer cut to one or two rows (a Hono `dispatch` query returned 2 of 8 relations and a Gson `peek` query 1 of 44).
+- **Git hooks no longer let fallback directories shadow your `PATH`:** Hooks append `~/.cargo/bin`, `~/.local/bin`, and `/usr/local/bin` after your `PATH` instead of before it, so a stale `gcx` or an old `git` there cannot override yours. `gcx init` keeps an existing managed hook block unchanged; to refresh a hook, run `gcx deinit` and then `gcx init`.
+
+### Evidence
+- **First archived MCP-transport benchmark evidence:** [`docs/benchmarks/v0.8.1/`](docs/benchmarks/v0.8.1/README.md) archives Claude Code (haiku) and Antigravity `agy` (Gemini Helium Low) agent trials over MCP, graphify 0.9.44 and CodeGraph 1.5.0 head-to-head lanes, and the ten-worktree CPU replay. Claude: quality 0.838 → 0.981, total tokens -10.4%, uncached -34.8%. `agy`: quality 0.905 → 0.990, total tokens -7.7%, uncached +2.1%. Head-to-head quality: GitCortex 0.971 vs graphify 0.633 and CodeGraph 0.867. v0.8.0's archived agent evidence used the command line (Codex), not MCP. Total-token savings over MCP are smaller than in v0.8.0's CLI lane because every MCP session pays a fixed tool-discovery cost; the larger gains are in answer quality and, for Claude, uncached tokens. The Codex lane is replaced by `agy` because Codex was unavailable for this release. Three invalid samples were rerun once on the same binary; the originals are retained.
+
 ## [0.8.0] - 2026-11-25
 
 **Upgrade note (schema v15):** Existing pre-0.8.0 stores require a one-time rebuild via `gcx init` (or `gcx init --editor none` for CLI-only).

@@ -7,7 +7,10 @@ use std::{
 use gitcortex_core::{
     error::{GitCortexError, Result},
     graph::{Edge, GraphDiff, Node, NodeId, NodeMetadata, Span},
-    resolution::{candidate_count_is_resolvable, target_kind_is_valid},
+    resolution::{
+        candidate_count_is_resolvable, go_package_target, qualified_call_target_matches,
+        qualifier_match_is_proven, split_call_target, target_kind_is_valid,
+    },
     schema::{EdgeConfidence, EdgeKind, NodeKind, Visibility},
 };
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
@@ -15,6 +18,7 @@ use rayon::prelude::*;
 
 use crate::{
     differ::{Differ, FileChange},
+    go_modules::GoModules,
     parser::{parser_for_path, ParseResult},
     tree_source::{DiskSource, SourceProvider, TreeSource},
 };
@@ -31,12 +35,18 @@ type FileIndexResult = Result<(
     Vec<(NodeId, String)>,      // deferred_doc_refs
 )>;
 
+pub(crate) const MAX_SOURCE_BYTES: usize = MAX_PARSE_BYTES;
+
+pub(crate) const SUPPORTED_EXTENSIONS: &[&str] = &[
+    "rs", "py", "ts", "tsx", "js", "jsx", "mjs", "cjs", "go", "java", "md", "markdown",
+];
+
 // ── IncrementalIndexer ────────────────────────────────────────────────────────
 
 /// Orchestrates the differ and parser to produce a `GraphDiff` from
 /// `last_sha..HEAD`. Stateless — callers own the repo root and last SHA.
 pub struct IncrementalIndexer {
-    repo_root: PathBuf,
+    pub(crate) repo_root: PathBuf,
     ignorer: Gitignore,
 }
 
@@ -76,6 +86,11 @@ impl IncrementalIndexer {
             let all = differ.changed_files(None, &extensions)?;
             changes.extend(all.into_iter().filter(|c| !reported.contains(c.path())));
         }
+        if differ.go_modules_changed(from_sha)? {
+            let reported: HashSet<PathBuf> = changes.iter().map(|c| c.path().to_owned()).collect();
+            let all = differ.changed_files(None, &["go"])?;
+            changes.extend(all.into_iter().filter(|c| !reported.contains(c.path())));
+        }
         // Excluded files are never read; their nodes are only removed.
         let (excluded, changes): (Vec<_>, Vec<_>) = changes
             .into_iter()
@@ -92,9 +107,43 @@ impl IncrementalIndexer {
 
     /// Index a commit's blobs without reading the checkout or HEAD.
     pub fn run_tree(&self, rev: &str, from_sha: Option<&str>) -> Result<(GraphDiff, String)> {
-        let source = TreeSource::new(&self.repo_root, rev)?;
+        let settings = crate::parse_cache::settings_from_env();
+        self.run_tree_with_cache(rev, from_sha, settings.as_ref())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_tree_cached(
+        &self,
+        rev: &str,
+        from_sha: Option<&str>,
+        cache_root: Option<&Path>,
+    ) -> Result<(GraphDiff, String)> {
+        let settings =
+            cache_root.map(|root| crate::parse_cache::CacheSettings::new(root.to_owned()));
+        self.run_tree_with_cache(rev, from_sha, settings.as_ref())
+    }
+
+    pub(crate) fn run_tree_with_cache(
+        &self,
+        rev: &str,
+        from_sha: Option<&str>,
+        cache: Option<&crate::parse_cache::CacheSettings>,
+    ) -> Result<(GraphDiff, String)> {
+        let source = TreeSource::new(&self.repo_root, rev, cache)?;
         let changes = source.changes(from_sha, &self.supported_extensions())?;
         self.run_source(changes, source.sha.clone(), from_sha, &source)
+    }
+
+    /// Full [`Self::run_tree`] without the reserved directories that
+    /// [`Self::includes_path`] excludes, matching what a disk reconcile keeps.
+    pub fn run_tree_unreserved(&self, rev: &str) -> Result<(GraphDiff, String)> {
+        let source = TreeSource::new(&self.repo_root, rev, None)?;
+        let changes = source
+            .changes(None, &self.supported_extensions())?
+            .into_iter()
+            .filter(|change| !in_reserved_dir(change.path()))
+            .collect();
+        self.run_source(changes, source.sha.clone(), None, &source)
     }
 
     fn run_source(
@@ -118,12 +167,28 @@ impl IncrementalIndexer {
             .partition(|c| !matches!(c, FileChange::Deleted(_)));
         mark!(format!("diff: {} files to parse", to_parse.len()));
 
+        let go_modules = if to_parse.iter().any(|change| is_go(change.path())) {
+            source.go_modules()?
+        } else {
+            GoModules::default()
+        };
+
         // Parse added/modified files in parallel.
         let per_file: Vec<FileIndexResult> = to_parse
             .par_iter()
-            .map(|change| self.index_source(change.path(), source))
+            .map(|change| self.index_source(change.path(), source, &go_modules))
             .collect();
-        mark!("parse (parallel) done");
+        if timing {
+            if let Some(cache) = source.parse_cache() {
+                let s = cache.stats();
+                mark!(format!(
+                    "parse (parallel) done (cache: hits={} misses={} puts={} corrupt={} evictions={} skipped={})",
+                    s.hits, s.misses, s.puts, s.corrupt_discarded, s.evictions, s.skipped_oversized
+                ));
+            } else {
+                mark!("parse (parallel) done");
+            }
+        }
 
         // Merge diffs and collect all deferred (cross-file) references.
         let mut merged = GraphDiff::default();
@@ -179,6 +244,11 @@ impl IncrementalIndexer {
             .iter()
             .map(|n| (&n.id, &n.kind))
             .collect();
+        let id_to_qname: HashMap<&NodeId, &str> = merged
+            .added_nodes
+            .iter()
+            .map(|n| (&n.id, n.qualified_name.as_str()))
+            .collect();
 
         // File-level imported-names index: file_path → set of leaf names that
         // are explicitly imported in that file. Used by `resolve_calls` and
@@ -207,8 +277,11 @@ impl IncrementalIndexer {
         if from_sha.is_none() {
             merged.deferred_calls = resolve_calls(
                 &name_to_ids,
-                &id_to_file,
-                &id_to_kind,
+                &CallNodeIndex {
+                    file: &id_to_file,
+                    kind: &id_to_kind,
+                    qname: &id_to_qname,
+                },
                 &imported_by_file,
                 &all_calls,
                 &mut merged.added_edges,
@@ -360,6 +433,11 @@ impl IncrementalIndexer {
             .filter_map(|p| p.strip_prefix(&self.repo_root).ok().map(|r| r.to_owned()))
             .collect();
 
+        let go_modules = if rel_paths.iter().any(|path| is_go(path)) {
+            GoModules::from_head(&self.repo_root)?
+        } else {
+            GoModules::default()
+        };
         let per_file: Vec<FileIndexResult> = rel_paths
             .par_iter()
             // A removed file still contributes removed_files below. Do not let
@@ -369,7 +447,7 @@ impl IncrementalIndexer {
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound) {
                     Ok((GraphDiff { source_hashes: vec![(path.clone(), None)], ..GraphDiff::default() },
                         Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()))
-                } else { self.index_file(path) }
+                } else { self.index_source(path, &DiskSource(self), &go_modules) }
             })
             .collect();
 
@@ -486,32 +564,27 @@ impl IncrementalIndexer {
     /// Whether a repository-relative source path belongs to this index's
     /// supported, non-generated scope. Also used for freshness checks.
     pub fn includes_path(&self, path: &Path) -> bool {
-        !path.components().any(|component| {
-            matches!(
-                component.as_os_str().to_str(),
-                Some(".git" | ".gitcortex" | "target" | "node_modules")
-            )
-        }) && path
-            .extension()
+        !in_reserved_dir(path) && self.includes_committed_path(path)
+    }
+
+    /// Scope of [`Self::run`] and [`Self::run_tree`], which also index tracked
+    /// sources in directories [`Self::includes_path`] reserves.
+    pub fn includes_committed_path(&self, path: &Path) -> bool {
+        path.extension()
             .and_then(|value| value.to_str())
             .is_some_and(|extension| self.supported_extensions().contains(&extension))
             && !self.should_ignore(path)
     }
 
     fn supported_extensions(&self) -> Vec<&'static str> {
-        vec![
-            "rs", "py", "ts", "tsx", "js", "jsx", "mjs", "cjs", "go", "java", "md", "markdown",
-        ]
-    }
-
-    fn index_file(&self, repo_relative_path: &Path) -> FileIndexResult {
-        self.index_source(repo_relative_path, &DiskSource(self))
+        SUPPORTED_EXTENSIONS.to_vec()
     }
 
     fn index_source(
         &self,
         repo_relative_path: &Path,
         provider: &dyn SourceProvider,
+        go_modules: &GoModules,
     ) -> FileIndexResult {
         let empty = || {
             (
@@ -534,7 +607,7 @@ impl IncrementalIndexer {
             .map_err(|error| GitCortexError::Git(error.to_string()))?;
         let text = std::str::from_utf8(&bytes)
             .ok()
-            .filter(|text| text.len() <= 512 * 1024 && !text.contains('\0'));
+            .filter(|text| text.len() <= MAX_PARSE_BYTES && !text.contains('\0'));
         let Some(source) = text else {
             // Oversized or binary source is excluded from AST extraction, but
             // it still existed: never certify it as a deleted file.
@@ -552,8 +625,25 @@ impl IncrementalIndexer {
             None => return Ok(empty()),
         };
 
-        let mut parsed = parser.parse(repo_relative_path, source)?;
-        stabilize_parse_result(&mut parsed);
+        // The cache holds the file's own parse; Go import targets depend on the
+        // commit's modules, so they are resolved after lookup.
+        let cache = provider.parse_cache();
+        let mut parsed = match cache.and_then(|c| c.get(repo_relative_path, &bytes)) {
+            Some(hit) => hit,
+            None => {
+                let mut parsed = parser.parse(repo_relative_path, source)?;
+                stabilize_parse_result(&mut parsed);
+                if let Some(cache) = cache {
+                    cache.put(repo_relative_path, &bytes, &parsed);
+                }
+                parsed
+            }
+        };
+        if is_go(repo_relative_path) {
+            for (_, target, _) in &mut parsed.deferred_calls {
+                *target = resolve_go_import(go_modules, repo_relative_path, target);
+            }
+        }
         let ParseResult {
             nodes,
             edges,
@@ -596,8 +686,11 @@ impl IncrementalIndexer {
 
     /// Absolute path of a repository-relative source, or `None` when any
     /// component is a symlink: links are never followed, so nothing outside
-    /// the repository is read.
-    pub(crate) fn source_path(&self, repo_relative_path: &Path) -> Result<Option<PathBuf>> {
+    /// the repository is read. Read-only (`lstat` per component). Errors on
+    /// non-normal components (`..`, absolute, prefix) and on missing paths.
+    /// Callers opening tracked files outside the indexer must resolve through
+    /// this first.
+    pub fn source_path(&self, repo_relative_path: &Path) -> Result<Option<PathBuf>> {
         let mut current = self.repo_root.clone();
         for component in repo_relative_path.components() {
             let Component::Normal(segment) = component else {
@@ -620,7 +713,26 @@ impl IncrementalIndexer {
     }
 }
 
+/// Largest UTF-8 source parsed for symbols; larger sources yield no nodes.
+pub const MAX_PARSE_BYTES: usize = 512 * 1024;
+
 // ── Helpers ───────────────────────────────────────────────────────────────────
+
+fn is_go(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| extension == "go")
+}
+
+/// Replace the import path of a Go call target with the directory it maps to,
+/// or drop it when no `go.mod` settles it, leaving a name-only match.
+fn resolve_go_import(modules: &GoModules, caller: &Path, target: &str) -> String {
+    let Some((import, name)) = target.rsplit_once('.') else {
+        return target.to_owned();
+    };
+    match modules.package_dir(&caller.to_string_lossy(), import) {
+        Some(dir) => go_package_target(&dir, name),
+        None => name.to_owned(),
+    }
+}
 
 // When a name resolves to too many same-language definitions, it is ambiguous
 // and produces no edges. Hot names like `get`, `save`, `__init__`, and `filter`
@@ -743,17 +855,16 @@ fn resolve_deferred(
             continue;
         }
 
-        // Promote to Resolved when the target was explicitly imported in this file.
-        let confidence = src_file
-            .and_then(|f| imported_by_file.get(f))
-            .map(|imports| {
-                if imports.contains(target_name.as_str()) {
-                    EdgeConfidence::Resolved
-                } else {
-                    EdgeConfidence::Inferred
-                }
-            })
-            .unwrap_or(EdgeConfidence::Inferred);
+        // Promote to Resolved only when unambiguous and explicitly imported in this file.
+        let confidence = if candidates.len() == 1
+            && src_file
+                .and_then(|f| imported_by_file.get(f))
+                .is_some_and(|imports| imports.contains(target_name.as_str()))
+        {
+            EdgeConfidence::Resolved
+        } else {
+            EdgeConfidence::Inferred
+        };
 
         let mut matched_any = false;
         for dst_id in candidates {
@@ -773,25 +884,34 @@ fn resolve_deferred(
     unresolved
 }
 
+struct CallNodeIndex<'a> {
+    file: &'a HashMap<&'a NodeId, &'a Path>,
+    kind: &'a HashMap<&'a NodeId, &'a NodeKind>,
+    qname: &'a HashMap<&'a NodeId, &'a str>,
+}
+
 /// Like [`resolve_deferred`] but for `Calls` edges, carrying each call's source
 /// line onto the resulting edge. Unresolved calls are returned as
 /// `(caller_id, callee_name, line)` so the store can resolve them later and
 /// still record the line.
 fn resolve_calls(
     name_to_ids: &HashMap<&str, Vec<&NodeId>>,
-    id_to_file: &HashMap<&NodeId, &Path>,
-    id_to_kind: &HashMap<&NodeId, &NodeKind>,
+    node_index: &CallNodeIndex<'_>,
     imported_by_file: &HashMap<&Path, HashSet<&str>>,
     deferred: &[(NodeId, String, u32)],
     edges: &mut Vec<Edge>,
     seen: &mut HashSet<(String, String, String)>,
 ) -> Vec<(NodeId, String, u32)> {
+    let (id_to_file, id_to_kind, id_to_qname) =
+        (node_index.file, node_index.kind, node_index.qname);
     let mut unresolved = Vec::new();
     for (src_id, target_name, line) in deferred {
         let src_file = id_to_file.get(src_id).copied();
+        let src_file_str = src_file.map(Path::to_string_lossy).unwrap_or_default();
         let src_exts = src_file.and_then(language_extensions_for_path);
+        let (qualifier, callee) = split_call_target(&src_file_str, target_name);
 
-        let Some(dst_ids) = name_to_ids.get(target_name.as_str()) else {
+        let Some(dst_ids) = name_to_ids.get(callee) else {
             unresolved.push((src_id.clone(), target_name.clone(), *line));
             continue;
         };
@@ -800,7 +920,8 @@ fn resolve_calls(
             .iter()
             .copied()
             .filter(|dst_id| {
-                let language_matches = match (src_exts, id_to_file.get(*dst_id)) {
+                let dst_path = id_to_file.get(*dst_id);
+                let language_matches = match (src_exts, dst_path) {
                     (Some(exts), Some(dst_path)) => language_extensions_for_path(dst_path)
                         .map(|dst_exts| dst_exts.first() == exts.first())
                         .unwrap_or(true),
@@ -810,25 +931,60 @@ fn resolve_calls(
                     .get(*dst_id)
                     .map(|target| target_kind_is_valid(&EdgeKind::Calls, target))
                     .unwrap_or(true);
-                language_matches && kind_matches
+                let qualifier_matches = qualifier.map_or(true, |q| {
+                    dst_path
+                        .zip(id_to_kind.get(*dst_id))
+                        .is_some_and(|(p, kind)| {
+                            let dst_qname = id_to_qname.get(*dst_id).copied().unwrap_or_default();
+                            qualified_call_target_matches(
+                                &src_file_str,
+                                &p.to_string_lossy(),
+                                dst_qname,
+                                callee,
+                                kind,
+                                q,
+                            )
+                        })
+                });
+                language_matches && kind_matches && qualifier_matches
             })
             .collect();
+
+        // Left for the store, which keeps the fact and re-resolves it when a
+        // definition the qualifier really names appears.
+        let unproven = qualifier.is_some_and(|q| {
+            candidates.iter().any(|dst_id| {
+                let dst_file = id_to_file.get(dst_id).map(|p| p.to_string_lossy());
+                !qualifier_match_is_proven(
+                    &src_file_str,
+                    &dst_file.unwrap_or_default(),
+                    id_to_qname.get(dst_id).copied().unwrap_or_default(),
+                    callee,
+                    q,
+                )
+            })
+        });
+        if unproven {
+            unresolved.push((src_id.clone(), target_name.clone(), *line));
+            continue;
+        }
 
         if !candidate_count_is_resolvable(candidates.len()) {
             continue;
         }
 
-        // Promote to Resolved when the callee was explicitly imported in this file.
-        let confidence = src_file
+        // Go retains import-verified confidence for explicitly imported names.
+        // Other languages require an unambiguous qualifier or import match.
+        let imported = src_file
             .and_then(|f| imported_by_file.get(f))
-            .map(|imports| {
-                if imports.contains(target_name.as_str()) {
-                    EdgeConfidence::Resolved
-                } else {
-                    EdgeConfidence::Inferred
-                }
-            })
-            .unwrap_or(EdgeConfidence::Inferred);
+            .is_some_and(|imports| imports.contains(callee));
+        let confidence = if (candidates.len() == 1 && (qualifier.is_some() || imported))
+            || (src_file_str.ends_with(".go") && imported)
+        {
+            EdgeConfidence::Resolved
+        } else {
+            EdgeConfidence::Inferred
+        };
 
         let mut matched_any = false;
         for dst_id in candidates {
@@ -849,6 +1005,15 @@ fn resolve_calls(
         }
     }
     unresolved
+}
+
+fn in_reserved_dir(path: &Path) -> bool {
+    path.components().any(|component| {
+        matches!(
+            component.as_os_str().to_str(),
+            Some(".git" | ".gitcortex" | "target" | "node_modules")
+        )
+    })
 }
 
 /// File extension family for `path`. Mirrors the store-side helper — kept
@@ -1081,5 +1246,342 @@ mod tests {
             .source_path(Path::new("src/secret.rs"))
             .expect("a symlinked parent is skipped, not an error");
         assert_eq!(resolved, None);
+    }
+
+    fn go_package_fixture() -> tempfile::TempDir {
+        let repo = tempfile::tempdir().expect("repo");
+        let files = [
+            ("go.mod", "module example.com/fixture\n"),
+            ("auth/auth.go", "package auth\nfunc Validate(user string) bool { return user != \"\" }\n"),
+            (
+                "billing/billing.go",
+                "package billing\nimport \"example.com/fixture/auth\"\nfunc Validate(amount int) bool { return amount > 0 }\nfunc Charge(amount int) bool { return Validate(amount) }\nfunc Audit(user string) bool { return Validate(1) && auth.Validate(user) }\n",
+            ),
+            (
+                "app/login.go",
+                "package app\nimport \"example.com/fixture/auth\"\nfunc Login(user string) bool { return auth.Validate(user) }\n",
+            ),
+            (
+                "app/bill.go",
+                "package app\nimport pay \"example.com/fixture/billing\"\nfunc Bill(amount int) bool { return pay.Validate(amount) }\n",
+            ),
+        ];
+        for (rel, contents) in files {
+            let path = repo.path().join(rel);
+            fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            fs::write(path, contents).expect("source");
+        }
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["add", "-A"],
+            &[
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "fixture",
+            ],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo.path())
+                .status()
+                .expect("git");
+            assert!(status.success(), "git {args:?}");
+        }
+        repo
+    }
+
+    #[test]
+    fn go_package_qualified_calls_resolve_only_into_the_imported_package() {
+        let repo = go_package_fixture();
+        let (diff, _) = IncrementalIndexer::new(repo.path())
+            .expect("indexer")
+            .run(None)
+            .expect("index");
+        let node = |name: &str, file: &str| {
+            diff.added_nodes
+                .iter()
+                .find(|n| n.name == name && n.file == Path::new(file))
+                .unwrap_or_else(|| panic!("{file}:{name}"))
+                .id
+                .clone()
+        };
+        let callees = |caller: &NodeId| -> Vec<(NodeId, EdgeConfidence)> {
+            diff.added_edges
+                .iter()
+                .filter(|e| e.kind == EdgeKind::Calls && &e.src == caller)
+                .map(|e| (e.dst.clone(), e.confidence))
+                .collect()
+        };
+        let auth = node("Validate", "auth/auth.go");
+        let billing = node("Validate", "billing/billing.go");
+        assert_eq!(
+            callees(&node("Login", "app/login.go")),
+            [(auth.clone(), EdgeConfidence::Resolved)]
+        );
+        assert_eq!(
+            callees(&node("Bill", "app/bill.go")),
+            [(billing.clone(), EdgeConfidence::Resolved)]
+        );
+        assert_eq!(
+            callees(&node("Charge", "billing/billing.go")),
+            [(billing.clone(), EdgeConfidence::Extracted)]
+        );
+        let mut audit = callees(&node("Audit", "billing/billing.go"));
+        audit.sort_by_key(|(id, _)| id.as_str());
+        let mut want = vec![
+            (billing, EdgeConfidence::Extracted),
+            (auth, EdgeConfidence::Resolved),
+        ];
+        want.sort_by_key(|(id, _)| id.as_str());
+        assert_eq!(audit, want);
+    }
+
+    fn init_fixture_repo(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let repo = tempfile::tempdir().expect("repo");
+        for (rel, contents) in files {
+            let path = repo.path().join(rel);
+            fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            fs::write(path, contents).expect("source");
+        }
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["add", "-A"],
+            &[
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "fixture",
+            ],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo.path())
+                .status()
+                .expect("git");
+            assert!(status.success(), "git {args:?}");
+        }
+        repo
+    }
+
+    #[test]
+    fn python_import_qualified_calls_resolve_only_into_the_imported_module() {
+        let repo = init_fixture_repo(&[
+            ("app/__init__.py", ""),
+            (
+                "app/auth.py",
+                "def validate(user):\n    return bool(user)\n",
+            ),
+            (
+                "app/billing.py",
+                "from app import auth\n\ndef validate(amount):\n    return amount > 0\n\ndef audit(user):\n    return validate(1) and auth.validate(user)\n",
+            ),
+            (
+                "app/from_fn.py",
+                "from app.auth import validate\n\ndef login_direct(user):\n    return validate(user)\n",
+            ),
+            (
+                "app/alias_mod.py",
+                "import app.auth as a\n\ndef login_alias(user):\n    return a.validate(user)\n",
+            ),
+            (
+                "app/from_mod.py",
+                "from app import auth\n\ndef login_mod(user):\n    return auth.validate(user)\n",
+            ),
+            (
+                "app/bill_caller.py",
+                "from app.billing import validate\n\ndef charge(amount):\n    return validate(amount)\n",
+            ),
+            (
+                "app/ambiguous.py",
+                "from app.auth import validate\n\ndef unknown_receiver(svc):\n    return svc.validate()\n",
+            ),
+            (
+                "app/unresolvable.py",
+                "from app.missing import validate\n\ndef missing_call(x):\n    return validate(x)\n",
+            ),
+            (
+                "other/auth.py",
+                "def validate(user):\n    return False\n",
+            ),
+            (
+                "app/ambiguous_mod.py",
+                "import auth\n\ndef call_short_auth(user):\n    return auth.validate(user)\n",
+            ),
+        ]);
+        let (diff, _) = IncrementalIndexer::new(repo.path())
+            .expect("indexer")
+            .run(None)
+            .expect("index");
+        let node = |name: &str, file: &str| {
+            diff.added_nodes
+                .iter()
+                .find(|n| n.name == name && n.file == Path::new(file))
+                .unwrap_or_else(|| panic!("{file}:{name}"))
+                .id
+                .clone()
+        };
+        let callees = |caller: &NodeId| -> Vec<(NodeId, EdgeConfidence)> {
+            let mut out: Vec<_> = diff
+                .added_edges
+                .iter()
+                .filter(|e| e.kind == EdgeKind::Calls && &e.src == caller)
+                .map(|e| (e.dst.clone(), e.confidence))
+                .collect();
+            out.sort_by_key(|(id, _)| id.as_str());
+            out
+        };
+        let auth = node("validate", "app/auth.py");
+        let billing = node("validate", "app/billing.py");
+
+        assert_eq!(
+            callees(&node("login_direct", "app/from_fn.py")),
+            [(auth.clone(), EdgeConfidence::Resolved)]
+        );
+        assert_eq!(
+            callees(&node("login_alias", "app/alias_mod.py")),
+            [(auth.clone(), EdgeConfidence::Resolved)]
+        );
+        assert_eq!(
+            callees(&node("login_mod", "app/from_mod.py")),
+            [(auth.clone(), EdgeConfidence::Resolved)]
+        );
+        assert_eq!(
+            callees(&node("charge", "app/bill_caller.py")),
+            [(billing.clone(), EdgeConfidence::Resolved)]
+        );
+        assert!(
+            callees(&node("missing_call", "app/unresolvable.py")).is_empty(),
+            "unresolvable import must not link to unrelated validate"
+        );
+        let amb = callees(&node("unknown_receiver", "app/ambiguous.py"));
+        assert!(!amb.is_empty());
+        assert!(
+            amb.iter().all(|(_, c)| *c == EdgeConfidence::Inferred),
+            "ambiguous receiver call must stay Inferred, got {amb:?}"
+        );
+        let short = node("call_short_auth", "app/ambiguous_mod.py");
+        assert!(
+            callees(&short).is_empty()
+                && diff
+                    .deferred_calls
+                    .iter()
+                    .any(|(src, target, _)| src == &short && target == "auth.validate"),
+            "an import not provably in this repository is left for the store to infer"
+        );
+        let mut want_audit = vec![
+            (billing, EdgeConfidence::Extracted),
+            (auth, EdgeConfidence::Resolved),
+        ];
+        want_audit.sort_by_key(|(id, _)| id.as_str());
+        assert_eq!(callees(&node("audit", "app/billing.py")), want_audit);
+    }
+
+    #[test]
+    fn rust_import_qualified_calls_resolve_only_into_the_imported_module() {
+        let repo = init_fixture_repo(&[
+            (
+                "src/lib.rs",
+                "pub mod auth;\npub mod billing;\npub mod from_fn;\npub mod from_mod;\npub mod ambiguous;\npub mod unresolvable;\n\npub fn lib_call(user: &str) -> bool { auth::validate(user) }\n",
+            ),
+            (
+                "src/auth.rs",
+                "pub fn validate(user: &str) -> bool { !user.is_empty() }\n",
+            ),
+            (
+                "src/billing/mod.rs",
+                "use crate::auth;\n\npub fn validate(amount: i32) -> bool { amount > 0 }\n\npub fn audit(user: &str) -> bool { validate(1) && auth::validate(user) }\n",
+            ),
+            (
+                "src/from_fn.rs",
+                "use crate::auth::validate;\n\npub fn login_direct(user: &str) -> bool { validate(user) }\n",
+            ),
+            (
+                "src/from_mod.rs",
+                "use crate::auth;\n\npub fn login_mod(user: &str) -> bool { auth::validate(user) }\n",
+            ),
+            (
+                "src/ambiguous.rs",
+                "use crate::auth::validate;\n\npub fn unknown_receiver(svc: &Svc) -> bool { svc.validate() }\n",
+            ),
+            (
+                "src/unresolvable.rs",
+                "use crate::missing::validate;\n\npub fn missing_call() -> bool { validate() }\n",
+            ),
+        ]);
+        let (diff, _) = IncrementalIndexer::new(repo.path())
+            .expect("indexer")
+            .run(None)
+            .expect("index");
+        let node = |name: &str, file: &str| {
+            diff.added_nodes
+                .iter()
+                .find(|n| n.name == name && n.file == Path::new(file))
+                .unwrap_or_else(|| panic!("{file}:{name}"))
+                .clone()
+        };
+        let callees = |caller: &NodeId| -> Vec<(NodeId, EdgeConfidence)> {
+            let mut out: Vec<_> = diff
+                .added_edges
+                .iter()
+                .filter(|e| e.kind == EdgeKind::Calls && &e.src == caller)
+                .map(|e| (e.dst.clone(), e.confidence))
+                .collect();
+            out.sort_by_key(|(id, _)| id.as_str());
+            out
+        };
+        let auth = node("validate", "src/auth.rs");
+        let billing = node("validate", "src/billing/mod.rs");
+        let lib_call = node("lib_call", "src/lib.rs");
+
+        assert_eq!(auth.qualified_name, "crate::validate");
+        assert_eq!(billing.qualified_name, "crate::validate");
+        assert_eq!(lib_call.qualified_name, "crate::lib_call");
+
+        assert_eq!(
+            callees(&lib_call.id),
+            [(auth.id.clone(), EdgeConfidence::Resolved)]
+        );
+        assert_eq!(
+            callees(&node("login_direct", "src/from_fn.rs").id),
+            [(auth.id.clone(), EdgeConfidence::Resolved)]
+        );
+        assert_eq!(
+            callees(&node("login_mod", "src/from_mod.rs").id),
+            [(auth.id.clone(), EdgeConfidence::Resolved)]
+        );
+        let missing = node("missing_call", "src/unresolvable.rs");
+        assert!(
+            callees(&missing.id).is_empty(),
+            "unresolvable import must not resolve precisely to an unrelated validate"
+        );
+        assert!(
+            diff.deferred_calls
+                .iter()
+                .any(|(src, target, _)| src == &missing.id && target == "crate::missing::validate"),
+            "a qualifier matching nothing is left for the store's Inferred fallback"
+        );
+        let amb = callees(&node("unknown_receiver", "src/ambiguous.rs").id);
+        assert!(!amb.is_empty());
+        assert!(
+            amb.iter().all(|(_, c)| *c == EdgeConfidence::Inferred),
+            "ambiguous method call must stay Inferred, got {amb:?}"
+        );
+        let mut want_audit = vec![
+            (billing.id, EdgeConfidence::Extracted),
+            (auth.id, EdgeConfidence::Resolved),
+        ];
+        want_audit.sort_by_key(|(id, _)| id.as_str());
+        assert_eq!(callees(&node("audit", "src/billing/mod.rs").id), want_audit);
     }
 }

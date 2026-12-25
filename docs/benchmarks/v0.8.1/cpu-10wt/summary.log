@@ -1,0 +1,6 @@
+body 1 rc=0 {"cpu":21.4,"peak":136,"v":10,"rv":0,"git":0,"saves":1200} load={ 9.89 10.24 8.37 }
+rename 1 rc=0 {"cpu":29.7,"peak":147,"v":10,"rv":0,"git":0,"saves":1200} load={ 7.61 9.60 8.23 }
+body 2 rc=0 {"cpu":20.7,"peak":104,"v":10,"rv":0,"git":0,"saves":1200} load={ 6.62 9.06 8.10 }
+rename 2 rc=0 {"cpu":27.2,"peak":155,"v":10,"rv":0,"git":0,"saves":1200} load={ 5.53 8.45 7.93 }
+heavyrename 1 rc=0 {"cpu":64.6,"peak":421,"v":10,"rv":10,"git":0,"saves":1200} load={ 5.25 7.98 7.79 }
+latency rc=0 {"p50":0.7109385000076145,"p95":0.9018866250989959}

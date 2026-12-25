@@ -18,12 +18,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from eval_load import Row, Trace, TraceError, file_sha256, load_trace
+from eval_load import Row, Trace, TraceError, file_sha256, load_trace, trial_mode_of_lane
 from eval_stats import BASELINE, mean, median, paired_ratios, rate, summarize_pairs
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
-DIMENSIONS = ("overall", "repo", "language", "workflow", "client", "model", "lane")
+DIMENSIONS = ("overall", "repo", "language", "workflow", "client", "model", "lane", "trial_mode", "transport")
 PAIRED_METRICS = ("total_tokens", "uncached_tokens", "cost_usd")
 MIN_ROUNDS = 3
 DEFAULT_MARGIN = 0.05
@@ -64,6 +64,8 @@ def arm_metrics(rows: Sequence[Row], is_baseline: bool) -> dict[str, Any]:
         known = [r.gcx_connected for r in rows if r.gcx_connected is not None]
         block["discoverability"] = {
             "adoption": rate(sum(r.adopted for r in rows), len(rows)),
+            "mcp_adoption": rate(sum(r.gcx_mcp_calls > 0 for r in rows), len(rows)),
+            "cli_adoption": rate(sum(r.gcx_cli_calls > 0 for r in rows), len(rows)),
             "right_tool": rate(sum(r.adopted for r in graph), len(graph)),
             "restraint": rate(sum(not r.adopted for r in restraint), len(restraint)),
             "first_position_median": median([r.first_gcx_position for r in rows if r.first_gcx_position]),
@@ -148,6 +150,20 @@ def negative_results(groups: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
                 disc = metrics["discoverability"]
                 if disc and disc["adoption"]["den"] and disc["adoption"]["num"] == 0:
                     add(dim, key, arm, "adoption", 0, "gcx was available and never used")
+                if (
+                    dim == "lane"
+                    and key.endswith(("-unforced", "-continuous"))
+                    and disc
+                    and disc.get("cli_adoption", {}).get("num", 0) > 0
+                ):
+                    add(
+                        dim,
+                        key,
+                        arm,
+                        "cli_fallback",
+                        disc["cli_adoption"]["num"],
+                        "voluntary run invoked gcx via CLI rather than MCP",
+                    )
     return found
 
 
@@ -176,6 +192,8 @@ def trace_block(trace: Trace) -> dict[str, Any]:
         "path": _relative(trace.path),
         "sha256": trace.sha256,
         "lane": meta["lane"],
+        "trial_mode": trial_mode_of_lane(meta),
+        "observed_transports": sorted({r.transport for r in trace.rows if r.arm != BASELINE}),
         "client": meta["client"],
         "client_version": meta.get("client_version"),
         "model_requested": meta.get("model_requested"),

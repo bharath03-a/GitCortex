@@ -90,6 +90,44 @@ fn create_branch_sidecars(repo_id: &str, branch_name: &str) -> [PathBuf; 3] {
 }
 
 #[test]
+fn table_check_rejects_partial_graphs() -> Result<(), Box<dyn std::error::Error>> {
+    use gitcortex_store::schema;
+    use kuzu::{Connection, Database, SystemConfig};
+
+    let _guard = StoreRootGuard::new();
+    let repo = tempfile::tempdir()?;
+    let id = KuzuGraphStore::open(repo.path())?.repo_id().to_owned();
+    let missing_edge = "feature/a";
+    let missing_refs = "feature__a";
+    {
+        let db = Database::new(branch::db_path(&id), SystemConfig::default())?;
+        let mut conn = Connection::new(&db)?;
+        for name in [missing_edge, missing_refs, "empty"] {
+            schema::ensure_branch(&mut conn, name)?;
+        }
+        for name in [
+            schema::edge_table(missing_edge),
+            schema::reference_table(missing_refs),
+        ] {
+            conn.query(&format!("DROP TABLE {name}"))?;
+        }
+    }
+
+    let store = KuzuGraphStore::open(repo.path())?;
+    assert!(store.has_branch_tables("empty")?);
+    let nodes = store.list_branch_tables()?;
+    for name in [missing_edge, missing_refs] {
+        assert!(nodes.contains(&branch::sanitize(name)));
+        assert!(!store.has_branch_tables(name)?);
+        assert!(
+            !store.has_branch_tables(name)?,
+            "check recreated missing table"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn deleted_branch_tables_dropped() {
     let _guard = StoreRootGuard::new();
     let repo = tempfile::tempdir().unwrap();
@@ -285,6 +323,83 @@ fn active_comparison_keys_survive_gc_between_subprocesses() {
                 .len(),
             1
         );
+    }
+}
+
+#[test]
+fn interrupted_prune_leaves_no_index_claim_and_rerun_converges() {
+    let _guard = StoreRootGuard::new();
+    let repo = tempfile::tempdir().unwrap();
+    let mut store = KuzuGraphStore::open(repo.path()).unwrap();
+    let repo_id = store.repo_id().to_owned();
+    let stale = ["gone-a", "gone-b", "gone-c"];
+    seed_branch(
+        &mut store,
+        "main",
+        "fn_main",
+        "1111111111111111111111111111111111111111",
+    );
+    for name in stale {
+        seed_branch(
+            &mut store,
+            name,
+            "fn_gone",
+            "2222222222222222222222222222222222222222",
+        );
+    }
+
+    // A panic in `keep` before the third decision stands in for the process
+    // dying after two completed drops.
+    let decisions = std::cell::Cell::new(0usize);
+    let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        store.prune_branches(&|entry| {
+            if entry.name == "main" {
+                return true;
+            }
+            decisions.set(decisions.get() + 1);
+            assert!(decisions.get() <= 2, "interrupted");
+            false
+        })
+    }));
+    assert!(interrupted.is_err());
+
+    let registry = read_branch_registry(&repo_id).unwrap();
+    let tables = store.list_branch_tables().unwrap();
+    for name in stale {
+        let key = branch::sanitize(name);
+        let registered = registry.iter().any(|e| e.name == name);
+        let claimed = store.last_indexed_sha(name).unwrap().is_some();
+        if !tables.contains(&key) {
+            assert!(!registered, "{name}: registry lists dropped tables");
+            assert!(
+                !claimed,
+                "{name}: .sha claims an index whose tables are gone"
+            );
+        }
+    }
+    assert_eq!(
+        stale
+            .iter()
+            .filter(|n| registry.iter().any(|e| &e.name == *n))
+            .count(),
+        1
+    );
+
+    let report = store
+        .prune_branches(&|entry| entry.name == "main")
+        .expect("rerun");
+    assert_eq!(report.dropped.len(), 1);
+    let registry = read_branch_registry(&repo_id).unwrap();
+    assert_eq!(
+        registry.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+        vec!["main"]
+    );
+    for name in stale {
+        assert!(store.last_indexed_sha(name).unwrap().is_none());
+        assert!(!store
+            .list_branch_tables()
+            .unwrap()
+            .contains(&branch::sanitize(name)));
     }
 }
 

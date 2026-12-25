@@ -1,4 +1,10 @@
-use crate::{differ::FileChange, IncrementalIndexer};
+use crate::{
+    differ::FileChange,
+    go_modules::GoModules,
+    indexer::{MAX_SOURCE_BYTES, SUPPORTED_EXTENSIONS},
+    parse_cache::{CacheConfig, CacheSettings, LanguageOptions, ParseCache},
+    IncrementalIndexer,
+};
 use git2::{FileMode, Repository};
 use gitcortex_core::error::{GitCortexError, Result};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
@@ -10,6 +16,7 @@ use std::{
 };
 
 const IGNORE_FILE: &str = ".gitcortex/ignore";
+const CONFIG_FILE: &str = ".gitcortex/config.toml";
 
 fn git(error: git2::Error) -> GitCortexError {
     GitCortexError::Git(error.to_string())
@@ -36,26 +43,59 @@ fn add_ignore_lines(builder: &mut GitignoreBuilder, content: &[u8]) {
     }
 }
 
-fn tree_ignore(repo: &Repository, tree: &git2::Tree<'_>, root: &Path) -> Result<Gitignore> {
+fn tree_ignore(
+    repo: &Repository,
+    tree: &git2::Tree<'_>,
+    root: &Path,
+) -> Result<(Gitignore, Option<Vec<u8>>)> {
     let mut builder = GitignoreBuilder::new(root);
-    match tree.get_path(Path::new(IGNORE_FILE)) {
+    let raw = match tree.get_path(Path::new(IGNORE_FILE)) {
         Ok(entry) if is_regular(entry.filemode()) => {
             let blob = repo.find_blob(entry.id()).map_err(git)?;
-            add_ignore_lines(&mut builder, blob.content());
+            let bytes = blob.content().to_vec();
+            add_ignore_lines(&mut builder, &bytes);
+            Some(bytes)
         }
-        Ok(_) => {}
-        Err(error) if error.code() == git2::ErrorCode::NotFound => {}
+        Ok(_) => None,
+        Err(error) if error.code() == git2::ErrorCode::NotFound => None,
         Err(error) => return Err(git(error)),
+    };
+    Ok((builder.build().unwrap_or_else(|_| Gitignore::empty()), raw))
+}
+
+enum TreeConfig {
+    Absent,
+    Present(Vec<u8>),
+    Unreadable,
+}
+
+fn tree_config_bytes(repo: &Repository, tree: &git2::Tree<'_>) -> TreeConfig {
+    match tree.get_path(Path::new(CONFIG_FILE)) {
+        Ok(entry) if is_regular(entry.filemode()) => match repo.find_blob(entry.id()) {
+            Ok(blob) => TreeConfig::Present(blob.content().to_vec()),
+            Err(_) => TreeConfig::Unreadable,
+        },
+        Ok(_) => TreeConfig::Absent,
+        Err(error) if error.code() == git2::ErrorCode::NotFound => TreeConfig::Absent,
+        Err(_) => TreeConfig::Unreadable,
     }
-    Ok(builder.build().unwrap_or_else(|_| Gitignore::empty()))
 }
 
 /// Bytes of a repository-relative source; `None` means intentionally skipped.
 pub(crate) trait SourceProvider: Sync {
     fn read(&self, path: &Path) -> Result<Option<Vec<u8>>>;
+    /// Go modules of the commit being indexed.
+    fn go_modules(&self) -> Result<GoModules>;
+    /// Only immutable committed blobs may be served from the parse cache.
+    fn parse_cache(&self) -> Option<&ParseCache> {
+        None
+    }
 }
 pub(crate) struct DiskSource<'a>(pub &'a IncrementalIndexer);
 impl SourceProvider for DiskSource<'_> {
+    fn go_modules(&self) -> Result<GoModules> {
+        GoModules::from_head(&self.0.repo_root)
+    }
     fn read(&self, path: &Path) -> Result<Option<Vec<u8>>> {
         if self.0.should_ignore(path) {
             return Ok(None);
@@ -82,24 +122,53 @@ pub(crate) struct TreeSource {
     tree: git2::Oid,
     pub sha: String,
     ignore: Gitignore,
+    cache: Option<ParseCache>,
 }
 impl TreeSource {
-    pub fn new(root: &Path, rev: &str) -> Result<Self> {
+    pub fn new(root: &Path, rev: &str, cache_settings: Option<&CacheSettings>) -> Result<Self> {
         let repo = Repository::open(root).map_err(git)?;
-        let (tree, sha, ignore) = {
+        let (tree, sha, ignore, ignore_bytes, config_bytes) = {
             let commit = repo
                 .revparse_single(rev)
                 .and_then(|o| o.peel_to_commit())
                 .map_err(git)?;
             let tree = commit.tree().map_err(git)?;
-            let ignore = tree_ignore(&repo, &tree, root)?;
-            (tree.id(), commit.id().to_string(), ignore)
+            let (ignore, ignore_bytes) = tree_ignore(&repo, &tree, root)?;
+            let config_bytes = if cache_settings.is_some() {
+                tree_config_bytes(&repo, &tree)
+            } else {
+                TreeConfig::Absent
+            };
+            (
+                tree.id(),
+                commit.id().to_string(),
+                ignore,
+                ignore_bytes,
+                config_bytes,
+            )
         };
+        let cache = cache_settings.and_then(|settings| {
+            let repo_config = match config_bytes {
+                TreeConfig::Absent => None,
+                TreeConfig::Present(bytes) => Some(bytes),
+                TreeConfig::Unreadable => return None,
+            };
+            let config = CacheConfig {
+                ignore_rules: ignore_bytes,
+                language_options: LanguageOptions::for_indexer(
+                    SUPPORTED_EXTENSIONS,
+                    MAX_SOURCE_BYTES,
+                    repo_config,
+                ),
+            };
+            ParseCache::open(settings, &repo, config)
+        });
         Ok(Self {
             repo: Mutex::new(repo),
             tree,
             sha,
             ignore,
+            cache,
         })
     }
     fn repo(&self) -> Result<MutexGuard<'_, Repository>> {
@@ -152,6 +221,23 @@ impl TreeSource {
                 FileChange::Modified(path.to_owned())
             });
         }
+        let go_modules_changed = match &old {
+            Some(old) if !rules_changed => GoModules::differ(&repo, old, &tree)?,
+            _ => false,
+        };
+        if go_modules_changed {
+            let reported: HashSet<PathBuf> = changes.iter().map(|c| c.path().to_owned()).collect();
+            let all = repo
+                .diff_tree_to_tree(None, Some(&tree), None)
+                .map_err(git)?;
+            changes.extend(
+                all.deltas()
+                    .filter_map(|delta| delta.new_file().path().map(Path::to_owned))
+                    .filter(|path| path.extension().is_some_and(|ext| ext == "go"))
+                    .filter(|path| !reported.contains(path) && !self.excluded(path))
+                    .map(FileChange::Modified),
+            );
+        }
         if let (true, Some(old)) = (rules_changed, old) {
             // Diff rather than `Tree::walk`, whose callback rejects non-UTF-8 names.
             let reported: HashSet<PathBuf> = changes.iter().map(|c| c.path().to_owned()).collect();
@@ -171,6 +257,11 @@ impl TreeSource {
     }
 }
 impl SourceProvider for TreeSource {
+    fn go_modules(&self) -> Result<GoModules> {
+        let repo = self.repo()?;
+        let tree = repo.find_tree(self.tree).map_err(git)?;
+        GoModules::from_tree(&repo, &tree)
+    }
     fn read(&self, path: &Path) -> Result<Option<Vec<u8>>> {
         let repo = self.repo()?;
         let tree = repo.find_tree(self.tree).map_err(git)?;
@@ -181,6 +272,9 @@ impl SourceProvider for TreeSource {
         }
         let blob = repo.find_blob(entry.id()).map_err(git)?;
         Ok(Some(blob.content().to_vec()))
+    }
+    fn parse_cache(&self) -> Option<&ParseCache> {
+        self.cache.as_ref()
     }
 }
 #[cfg(test)]
@@ -444,6 +538,53 @@ mod tests {
             .added_nodes
             .iter()
             .any(|n| n.file.as_os_str() == "link.rs" || n.file.as_os_str() == "module.rs"));
+    }
+
+    #[test]
+    fn unreserved_tree_index_never_reads_reserved_blobs() {
+        const GUIDE: &str = "# Guide\n\nText\n";
+        let root = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(root.path()).unwrap();
+        let sha = raw_commit(
+            &repo,
+            None,
+            &[
+                (
+                    b".gitcortex",
+                    0o040000,
+                    Entry::Tree(vec![
+                        (&b"guide.md"[..], REGULAR, Entry::File(GUIDE)),
+                        (&b"ignore"[..], REGULAR, Entry::File("skipped.rs\n")),
+                    ]),
+                ),
+                (b"kept.rs", REGULAR, Entry::File(FN_A)),
+                (b"skipped.rs", REGULAR, Entry::File(FN_B)),
+            ],
+        );
+        let indexer = IncrementalIndexer::new(root.path()).unwrap();
+        let guide = std::path::Path::new(".gitcortex/guide.md");
+        let (full, _) = indexer.run_tree(&sha, None).unwrap();
+        assert!(full.source_hashes.iter().any(|(path, _)| path == guide));
+
+        let blob = git2::Oid::hash_object(git2::ObjectType::Blob, GUIDE.as_bytes())
+            .unwrap()
+            .to_string();
+        std::fs::remove_file(
+            repo.path()
+                .join("objects")
+                .join(&blob[..2])
+                .join(&blob[2..]),
+        )
+        .unwrap();
+        assert!(indexer.run_tree(&sha, None).is_err());
+        let (diff, actual) = indexer.run_tree_unreserved(&sha).unwrap();
+        assert_eq!(actual, sha);
+        assert!(names(&diff).contains(&"alpha"));
+        assert!(
+            !names(&diff).contains(&"beta"),
+            "committed rules were skipped"
+        );
+        assert!(diff.source_hashes.iter().all(|(path, _)| path != guide));
     }
 
     #[test]

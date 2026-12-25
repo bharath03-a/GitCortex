@@ -16,6 +16,7 @@ Complete reference for the `gcx` CLI, MCP server tools, configuration, and graph
   - [gcx hook](#gcx-hook)
   - [gcx query](#gcx-query)
   - [gcx blast-radius](#gcx-blast-radius)
+  - [gcx review cross-branch](#gcx-review-cross-branch)
   - [gcx viz](#gcx-viz)
   - [gcx export](#gcx-export)
   - [gcx status](#gcx-status)
@@ -198,7 +199,13 @@ gcx serve --full   # compact dispatch plus all individual tools
 
 ```bash
 gcx index --branch <name>
+gcx index --commit <rev>
 ```
+
+`--commit` indexes one commit's tree under its full 40-hex SHA, the key that
+exact-revision reviews (`gcx review cross-branch`, MCP `review_cross_branch`
+and `blast_radius` by SHA) read. `<rev>` goes through the same resolver as
+blast-radius, so an ambiguous name exits 2.
 
 Synchronously index a local branch from committed git objects without checking
 it out. Prints the branch's total node and edge counts, marked `unchanged` when
@@ -249,6 +256,7 @@ Every MCP tool response carries an `index` metadata envelope with `state`,
 | `unavailable` | `false` | Repository or store state could not be inspected. |
 
 **Overlay checkpoint & skipped-file rule:**
+- The watcher batches file events. After quiet checks, its fallback scan for missed events backs off from 2 to 4 to 8 seconds. A new source event resets the interval. A missed event can therefore take up to one scan interval plus processing time to reconcile. Readiness verifies disk state independently.
 - After a successful live watcher batch on a dirty checkout, the daemon atomically writes `<branch_key>.overlay` next to `<branch_key>.dirty` containing `{ head, branch_key, files: { path -> git_blob_sha1 | null }, ignore: git_blob_sha1 | null }`, where `ignore` is the hash of the working-tree `.gitcortex/ignore` the overlay was indexed under. The `.dirty` marker stays set until the working tree returns to a clean `HEAD`.
 - `readiness::inspect` certifies a dirty checkout (`state = "ready"`, `working_tree_verified = true`) only when `.dirty` is set, no watcher events are pending, the checkpoint's `head` and `branch_key` match the checkout, its path set exactly equals `changed_sources(root)`, every file's current git-blob SHA-1 on disk matches the checkpoint (`null` for deleted tracked files whose path is absent on disk), and the current `.gitcortex/ignore` hash matches `ignore`.
 - **Ignored and unsupported files** (`.gitcortex/ignore` patterns, `.git/`, `.gitcortex/`, `target/`, `node_modules/`, and non-indexed extensions) are excluded by `IncrementalIndexer::includes_path` from both `changed_sources(root)` and the checkpoint: they do not block certification and are never claimed as indexed. When a file already in the graph becomes ignored, its nodes are removed on its next change.
@@ -508,16 +516,138 @@ gcx blast-radius [OPTIONS]
 
 **Formats:**
 - `text` — human-readable terminal output
-- `json` — machine-readable `{ base, head, risk, changed_count, affected_count, changed_nodes, affected_callers }` object
+- `json` — machine-readable `{ base, head, risk, changed_count, affected_count, changed_nodes, affected_callers, coverage }` object
 - `github-comment` — Markdown suitable for posting as a sticky PR comment (used by the CI workflow)
+
+**`risk`** describes the changed symbols in the graph:
+
+| Value | Meaning |
+|-------|---------|
+| `NONE` | Nothing changed between the two commits |
+| `UNKNOWN` | Files changed, but no indexed symbol did, so nothing was assessed. Not an all-clear. These reports said `NONE` through 0.8.0. |
+| `LOW`, `MEDIUM`, `HIGH`, `CRITICAL` | Band for the affected callers. It does not cover the files listed in `coverage`. |
+
+**`coverage`** has the same shape in CLI JSON and the MCP `blast_radius` tool:
+
+| Field | Description |
+|-------|-------------|
+| `state` | `complete` when every changed file has a changed indexed symbol, otherwise `partial` |
+| `unassessed_file_count` | Exact number of changed files in which no indexed symbol changed: unsupported or ignored files, and edits outside any symbol |
+| `unassessed_files` | The first 50 of those paths, sorted. A renamed file can appear under both names. |
+| `truncated` | Whether `unassessed_files` is shorter than the count |
+
+`complete` is judged per file: an edit outside any symbol is not reported when
+the same file also has a changed symbol. Scripts that gate on risk should require
+`coverage.state == "complete"` or review the listed files.
 
 **Examples:**
 
 ```bash
 gcx blast-radius --base main --head HEAD --format text
 gcx blast-radius --base main --head feat/auth
-gcx blast-radius --base main --head HEAD --format json | jq '.risk'
+gcx blast-radius --base main --head HEAD --format json | jq '{risk, coverage}'
 gcx blast-radius --base main --head HEAD --format github-comment > /tmp/comment.md
+```
+
+### gcx review cross-branch
+
+> **Experimental.** Output and behavior may change. Known limits:
+>
+> - Only indexed call edges are joined. Calls the indexer cannot resolve produce
+>   no edge and are not reported.
+> - Indexing is partial: ignored, oversized (over 512 KiB), binary and
+>   unsupported files contribute no definitions or calls.
+> - `identified` is an indexed candidate that still needs source verification;
+>   some same-file or import matches are name-only.
+> - `potential` matches are weak (name-only, ambiguous, moved or edit-hidden).
+> - Nothing is compiled or type-checked, so no result proves or rules out a break.
+> - Accuracy on production repositories has not been established.
+
+Join the declarations branch A changed with the call sites branch B added, both
+measured against their pinned merge base. Neither branch's own comparison can
+see this interaction: A's blast radius predates B's caller, and B's predates A's
+change. The MCP tool `review_cross_branch` runs the same code and returns the
+same JSON for the same inputs.
+
+```
+gcx review cross-branch --base <REV> --head-a <REV> --head-b <REV> [OPTIONS]
+```
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--base <REV>` | required | The unique merge base of the two heads. A different base, or a criss-cross history with several merge bases, exits 2. |
+| `--head-a <REV>` | required | Head whose changed declarations are joined |
+| `--head-b <REV>` | required | Head whose new call sites are joined |
+| `--worktree-a <PATH>` / `--worktree-b <PATH>` | none | Worktrees of this repository checked out at each head. Given together; enable freshness. Any other path exits 2. |
+| `--depth <N>` | `2` | Caller hops per comparison, at most `5` |
+| `--max-interactions <N>` | `50` | Interactions and unverified declarations listed, `1`–`200`; counts stay exact |
+| `--schema gcx.evidence.v1` | none | Opt-in envelope (below); other values exit 2 |
+| `--format <FORMAT>` | `text` | `text` or `json` |
+
+Revisions are resolved once to full commit IDs; full 40-hex IDs are always
+exact, and names that could mean more than one commit (a ref that collides
+with a short ID, a branch and a tag) are rejected rather than guessed. All three
+commits must be indexed under their full SHA (`gcx index --commit <rev>`). That
+command and `gcx review cross-branch` each need exclusive ownership of the graph
+store: stop active editor MCP sessions and `gcx viz`, and wait for any busy owner
+(such as a hook) to exit. After indexing, either rerun the CLI review before
+reconnecting, or reconnect and retry the MCP tool.
+
+Every JSON reply, raw or enveloped and ready or not, carries top-level
+`stability: "experimental"`.
+
+**Exit codes** (as `gcx blast-radius`): `0` ready; `2` invalid, ambiguous or
+unauthorized input; `3` a snapshot is not indexed (with `--format json` the
+`not_ready` payload is still printed to stdout); `1` other failures.
+
+**Output (`state = "ready"`):** `base`, `head_a`, `head_b` (full IDs);
+`interactions[]` each with `label`, `change` (`removed`, `moved`, `signature`,
+`body`), `reason` (`new_call`, `existing_caller_modified`), `confidence`,
+`language`, `line`, `declaration`, `caller`; exact `interaction_count`,
+`changed_a_count`, `changed_b_count`; and the honesty fields:
+
+- `label`: `identified` is an indexed candidate that still needs source
+  verification: the graph links B's call to the declaration A changed (unique
+  qualified identity, path and language), but some same-file or import links are
+  name-only. No arity or type check is made: not a verified break. `potential`
+  covers name-only, ambiguous, moved or edit-hidden evidence. `label_meaning` repeats
+  this in every response.
+- `freshness.state`: `unknown` without worktrees; `current` when both worktrees
+  sit at their heads with clean tracked files; `expired` (with `side`,
+  `expected`, `actual`) once either HEAD moves; `dirty` while tracked files
+  differ. Untracked files are ignored.
+- `truncated` and `truncation` (`interactions`, `unverified`, `depth_a`,
+  `depth_b`, `unverified_callers`): any `true` means the evidence is incomplete.
+- `unresolved_references`, `unverified_callers`, `unverified_count` /
+  `unverified[]`: calls whose endpoints are missing from B's graph, existing
+  callers whose empty or capture-limited text hides B's edits, and declarations
+  whose captured text cannot show whether A changed them.
+  `unresolved_references` counts only stored edges. Calls that never became
+  edges are not counted, and indexing drops edges with a missing endpoint, so
+  **zero does not mean indexing is complete** or that every call was resolved.
+- `note`: unresolved calls produce no edge, so **an empty `interactions` list is
+  not a safety verdict**; build the combined checkout. Folder, File, Module and
+  Section changes are not tracked.
+
+**Output (`state = "not_ready"`):** `missing` lists the unindexed commits,
+`index.{base,head_a,head_b}` carries each snapshot's readiness (`missing`,
+`stale`, `unverified`, `unavailable`), and `next_action` says to stop active
+sessions, index them from the CLI, then rerun the CLI review or reconnect and
+retry the MCP tool. The `next_action` of each snapshot that is not ready points
+to those steps.
+No interactions are returned; an absent snapshot is never reported as empty.
+
+**`gcx.evidence.v1` envelope:** `{schema, kind: "cross_branch_review",
+stability: "experimental", state, base_oid, head_a_oid, head_b_oid, overlay_generation: null, coverage
+("partial" when ready, "none" otherwise), limitations[], truncated,
+verification: "not_run", evidence}` where `evidence` is the payload above.
+Graph evidence is always partial coverage, and nothing is compiled or run.
+
+```bash
+# Stop editor MCP sessions and gcx viz first, and reconnect only after the review:
+# both commands need exclusive ownership of the graph store.
+gcx index --commit "$BASE"; gcx index --commit agent-a; gcx index --commit agent-b
+gcx review cross-branch --base "$BASE" --head-a agent-a --head-b agent-b --format json
 ```
 
 ---
@@ -535,6 +665,15 @@ gcx viz [OPTIONS]
 | `--branch <BRANCH>` | current branch (fallback `main`) | Branch to visualise |
 | `--format <FORMAT>` | `web` | `web` (embedded interactive UI), `html` (legacy HTML + CDN), `dot` (Graphviz DOT), `svg`, `graphml`, `cypher` |
 | `--port <PORT>` | `5678` | HTTP port for `web` mode (if occupied, `gcx viz` reports the port and suggests `gcx viz --port <free-port>`) |
+| `--allow-stale` | false | Visualise a graph that would otherwise be refused (warns on stderr; `web` also records the state in its API) |
+
+**Readiness:** `gcx viz` refuses a graph that is `missing`, `stale`, `unverified`, or `unavailable`, and names the recovery command. There is one exception: when uncommitted source edits are the only difference from `HEAD`, `web` mode opens with a warning that says whether the graph includes them. If anything else is also wrong, or a check cannot be completed, the refusal stands. Static formats are always refused unless the graph is `ready`, because the files outlive the session. For `gcx viz`, `ready` means the graph matches `HEAD`.
+
+`gcx serve` indexes uncommitted edits. While those exact edits are still in the working tree, `web` mode opens with a warning that the graph includes them, and static formats are refused. If the files have changed since, or `gcx init` indexed the edits, the graph can match neither `HEAD` nor the working tree, so `gcx viz` refuses it. Commit or revert the edits and run `gcx init`, or pass `--allow-stale`.
+
+With `--allow-stale`, static formats print the same bytes as before, with the warning only on stderr. In `web` mode, `/api/graph/manifest` and `/data` include `readiness: { state, next_action, only_uncommitted_edits, includes_uncommitted_edits }`, and the status bar shows a notice when the state is not `ready`. The state is recomputed on each of those requests, so a server that started on a `ready` graph keeps serving but reports `stale` or `unverified` later. An open page checks it again when it regains focus and every 30 seconds while visible, without reloading the graph, and says so if a check fails. Other `/api/*` responses do not carry the state. Because `gcx viz` holds the graph lock, stop it before running `gcx hook` or `gcx init`.
+
+**Exit codes:** `0` success, `1` operational/store error, `2` argument error, `3` index refused as not ready (see above) unless `--allow-stale` is set.
 
 **Embedded `web` UI vs legacy `html` vs `gcx export`:**
 - `gcx viz` (`--format web`) serves the local React/Cosmograph explorer with all JS, CSS, and fonts embedded inside the `gcx` binary and readable typography (body ≥14px, UI text ≥12px, AA contrast). It holds an exclusive lock on the repository graph store while running (press `Ctrl-C` to stop; standalone CLI readers report the active owner PID and retry guidance while it runs).
@@ -645,17 +784,86 @@ gcx storage <SUBCOMMAND>
 | Subcommand | Flags | Description |
 |------------|-------|-------------|
 | `list` | `[--all] [--json]` | Show disk usage, status, and branch inventory for the current repository (or every local store with `--all`). |
-| `prune` | `[--orphaned] [--backups] [--unknown-older-than <DAYS>] [--apply]` | Plan or remove orphaned repo stores, historical `*.bak-*` / `graph.kuzu.pre-compact-*` backups, or old metadata-less stores. |
+| `summary` | | Emit path-free JSON totals by component across the local data root and model cache. |
+| `prune` | `[--orphaned] [--backups] [--unknown-older-than <DAYS>] [--apply]` | Plan or remove orphaned repo stores, historical `*.bak-*` / `graph.kuzu.pre-compact-*` backups, or metadata-less stores with an old regular `graph.kuzu` file. Unrecognized directories without a graph are preserved. A `graph.kuzu.pre-compact-*` backup or `*.bak-*` directory is removed only when its live graph can be read and returns the same rows; otherwise it is kept and the reason is printed. |
 | `gc` | `[--apply]` | Plan or drop deleted branch tables and stale detached snapshots for the current repository. |
-| `compact` | `[--apply]` | Plan or reclaim unused space inside `graph.kuzu` via atomic payload swap. |
+| `compact` | `[--apply] [--if-needed]` | Report the graph payload size, or with `--apply` reclaim unused space inside `graph.kuzu` via atomic payload swap. `--if-needed` requires `--apply` and makes one conditional, nonblocking attempt. |
 
 ```bash
 gcx storage list --all
+gcx storage summary                          # path-free support report
 gcx storage prune --orphaned --backups        # dry-run plan
 gcx storage prune --orphaned --backups --apply
 gcx storage gc                                # dry-run plan
+gcx storage compact                           # dry-run report
 gcx storage compact --apply
+gcx storage compact --if-needed --apply       # conditional, for scheduled jobs
 ```
+
+The backup comparison scans graph tables. It does not check Kuzu's index pages,
+so it cannot detect every kind of damage. Some damaged graphs also make Kuzu
+exhaust memory while opening them, which `gcx` cannot limit. That ends the prune
+run early, and the backup being compared is kept.
+
+`summary` reports apparent file length and, on Unix, filesystem blocks allocated.
+Allocated bytes reflect per-file accounting, which can count shared blocks more
+than once on copy-on-write filesystems. It groups graph files, WAL, embeddings,
+backups and compaction artifacts, models under the data and cache roots, and other files. Overlapping roots
+are counted once.
+It skips symlinks and works without opening or locking the graph database.
+
+The editor daemon checks daily for deleted branch indexes and stale detached
+snapshots. It waits until startup has settled and retries if the store is busy.
+Commit snapshots remain available. Older Git versions that reject NUL-delimited worktree listings retain all detached snapshots. An unreadable worktree inventory aborts cleanup. Retired branch tables free space inside
+`graph.kuzu` for reuse. The file returns space to the filesystem only through
+`gcx storage compact --apply` or `gcx storage compact --if-needed --apply`.
+
+`gcx storage compact` without `--apply` reads file metadata and the branch
+registry without opening the graph. It prints the apparent size of `graph.kuzu`
+and its WAL and does not estimate savings.
+
+```
+dry-run: payload <size> (<n> registered branch(es)) at <data-dir>/graph.kuzu. Re-run with `--apply` to compact.
+```
+
+`gcx storage compact --apply` takes the repository lock, replaces the graph,
+and verifies the result after the swap. It restores the previous graph if that
+verification fails.
+
+`gcx storage compact --if-needed --apply` suits a scheduled job. It never waits
+for the repository lock. It copies the graph, builds the compacted graph from
+the copy, and checks branch tables, registered branches, and per-branch row
+fingerprints before one rename publishes it. It checks again after the swap and
+restores the previous graph on failure. A completed run reports allocated bytes
+on Unix.
+
+```
+compact: <before> -> <after> (<saved> reclaimed).
+```
+
+It skips in these cases, prints `Skipped compaction: <reason>.`, and exits with
+status 0.
+
+- The repository has no local graph.
+- Another process holds the graph store.
+- Files from an interrupted operation sit next to the graph. These include
+  `compact-*` directories, `graph.kuzu.pre-compact-*` backups, a nonempty
+  `graph.kuzu.shadow`, and other `graph.kuzu.*` files apart from the WAL.
+- Allocated graph and WAL bytes total less than 32 MiB.
+- The graph is unchanged since the last finished attempt.
+- The previous attempt started less than 24 hours ago. Failed and interrupted
+  attempts count.
+- Free space is below twice the apparent graph and WAL size plus 64 MiB.
+- The verified copy would free less than 32 MiB or less than one fifth of the
+  allocated bytes. The live graph stays untouched.
+
+A schema mismatch or a graph change detected before publication ends with an
+error and leaves the live graph in place. Rollback after a failure during
+publication is best-effort and may not restore the previous graph.
+
+An `--if-needed` run interrupted before publication can leave a
+`compact-<timestamp>` directory next to the graph. Later `--if-needed` runs skip
+while it remains. GitCortex leaves it in place for recovery.
 
 ---
 
@@ -846,6 +1054,32 @@ The compact server exposes only this tool. Use it to keep per-turn schema overhe
   "params": { "function_name": "apply_diff", "depth": 2 }
 }
 ```
+
+---
+
+#### `review_cross_branch`
+
+**Experimental.** Cross-branch review evidence; the MCP form of
+[`gcx review cross-branch`](#gcx-review-cross-branch), sharing its code path,
+JSON and limits. Listed as an individual tool under `gcx serve --full`; in compact mode call
+it through `gcx` with `action: "review_cross_branch"`.
+
+| Parameter | Type | Required | Description |
+|-----------|------|----------|-------------|
+| `base` | `string` | yes | Unique merge base of the heads (full 40-hex ID or unambiguous ref) |
+| `head_a` | `string` | yes | Head whose changed declarations are joined |
+| `head_b` | `string` | yes | Head whose new call sites are joined |
+| `worktree_a`, `worktree_b` | `string` | no | Absolute paths of worktrees of the served repository, given together; enable freshness. Other paths are refused. |
+| `depth` | `integer` | no | Caller hops, default `2`, at most `5` |
+| `max_interactions` | `integer` | no | Listed items, default `50`, `1`–`200`; counts stay exact |
+| `schema` | `string` | no | `"gcx.evidence.v1"` opts into the envelope |
+
+Invalid, ambiguous or unauthorized input returns a tool error with no evidence.
+An unindexed snapshot returns `state: "not_ready"` with `missing`, never an empty
+result. A connected session owns the graph store, so stop active sessions and wait
+for busy owners to exit before running `gcx index --commit`, then reconnect and
+retry. A ready result carries `label`, `freshness`, `truncation` and `note`;
+an empty `interactions` list does not mean the branches are safe to combine.
 
 ---
 
@@ -1496,6 +1730,21 @@ Every named, referenceable syntactic entity becomes a node.
 | `throws` | Java `throws ExceptionType` — method → exception class |
 | `annotated` | Node decorated by `#[attr]`, `@decorator`, `@annotation` |
 
+**Go package calls.** A call such as `auth.Check()` is `resolved` only when
+committed `go.mod` files map its import to one repository directory holding one
+function of that name. An import without an alias is assumed to be named after
+its path; its package declaration is not read. These cases are not `resolved`:
+
+- Imports without an alias whose paths imply the same package name (`a/util` and
+  `b/util`, or `util` and `go-util`) give `inferred` name matches. An explicit
+  alias settles the name.
+- `go.work` is not used to resolve imports. An import covered by one of its
+  `replace` directives gives `inferred` name matches.
+- A `replace` in `go.mod` that points to another module or outside the repository
+  makes the import external: only a copy under `vendor/` is linked.
+- Standard library imports are external, except inside a Go source tree, where
+  `module std` has `module cmd` in its `cmd` directory.
+
 ### Node metadata
 
 Every node carries the following metadata:
@@ -1562,6 +1811,8 @@ All graph data is machine-local and never committed.
 
 Use `gcx storage list [--all]`, `gcx storage prune`, `gcx storage gc`, and `gcx storage compact` to inspect or reclaim disk usage safely (dry-run by default unless `--apply` is passed).
 
+A running daemon applies the same branch GC rules once `last_branch_gc` is older than 24 hours. It first checks 30 s after startup and then every 5 minutes. If the store is busy serving a request, it skips that check and logs it. After a failed run it waits twice as long each time, up to 6 hours, and goes back to 5 minutes after a success. Each log line gives the last attempt time, the number of failures in a row and the seconds until the next try. Log lines do not include repository paths. GC aborts without deleting anything when the worktree list is unreadable, malformed or has a detached record with no path or HEAD. Git releases that reject `worktree list -z` keep every detached snapshot.
+
 Branch names are sanitised for use as KuzuDB table prefixes: `/` → `__`, `-` → `_`, leading digits escaped.
 
 ---
@@ -1576,6 +1827,7 @@ Branch names are sanitised for use as KuzuDB table prefixes: `/` → `__`, `-` �
 | `TERM=dumb` | Disable colour (same as above). |
 | `GCX_STORE_PATH` | Override the platform data directory used for graph state. |
 | `GCX_CACHE_PATH` | Override the platform cache directory used for model weights. |
-| `GCX_DISABLE_SEMANTIC` | Disable local embedding-model initialization and use text/graph search only. Any set value enables this mode. |
+| `GCX_ENABLE_SEMANTIC` | Set to `1` to opt in to background semantic vector prewarming (embedding-model download, graph vector refreshes, vector file writes). Off by default. CLI/MCP search is lexical either way and its results do not change. Read from the repository daemon's startup environment; stop/restart an already-running daemon for a new setting to apply. |
+| `GCX_DISABLE_SEMANTIC` | Disable local embedding-model initialization and vector prewarming. Any set value enables this mode and overrides `GCX_ENABLE_SEMANTIC`. Read from the repository daemon's startup environment; stop/restart an already-running daemon for a new setting to apply. |
 | `XDG_DATA_HOME` | Linux/XDG durable data root when `GCX_STORE_PATH` is unset. |
 | `XDG_CACHE_HOME` | Linux/XDG cache root when `GCX_CACHE_PATH` is unset. |

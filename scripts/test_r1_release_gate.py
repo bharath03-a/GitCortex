@@ -234,5 +234,47 @@ class ReleaseGateTests(unittest.TestCase):
         self.assertTrue(self.check())
 
 
+    def substitute_agy(self, **overrides):
+        index = self.manifest["required_lanes"].index("codex-graph-cli")
+        self.manifest["required_lanes"][index] = "agy-mcp"
+        self.manifest["lane_substitutions"] = {"codex-graph-cli": {"lane": "agy-mcp", "reason": "Codex CLI unavailable for this release"}}
+        def to_agy(data):
+            data.update(id="agy-mcp-candidate", lane="agy-mcp", client="agy")
+            data.update(overrides)
+        self.mutate(1, to_agy)
+
+    def test_declared_agy_lane_substitutes_for_codex(self):
+        self.substitute_agy()
+        self.assertEqual(self.check(), [])
+
+    def test_agy_lane_without_declaration_does_not_replace_codex(self):
+        self.substitute_agy()
+        del self.manifest["lane_substitutions"]
+        self.assertTrue(self.check())
+
+    def test_substitution_requires_reason_and_allowed_lane(self):
+        self.substitute_agy()
+        self.manifest["lane_substitutions"]["codex-graph-cli"]["reason"] = " "
+        self.assertTrue(self.check())
+        self.manifest["lane_substitutions"] = {"codex-graph-cli": "agy-mcp"}
+        self.assertTrue(self.check())
+        self.manifest["lane_substitutions"] = {"codex-graph-cli": {"lane": "claude-code-mcp", "reason": "x"}}
+        self.assertTrue(self.check())
+        self.manifest["lane_substitutions"] = {"claude-code-mcp": {"lane": "agy-mcp", "reason": "x"}}
+        self.assertTrue(self.check())
+
+    def test_declared_substitute_lane_must_be_present(self):
+        self.substitute_agy()
+        self.manifest["results"].pop(1)
+        self.assertTrue(self.check())
+
+    def test_substitute_lane_stays_strict(self):
+        for change in [{"client": "codex"}, {"model": "none"}, {"rounds": 1}]:
+            with self.subTest(change=change):
+                self.setUp()
+                self.substitute_agy(**change)
+                self.assertTrue(self.check())
+
+
 if __name__ == "__main__":
     unittest.main()

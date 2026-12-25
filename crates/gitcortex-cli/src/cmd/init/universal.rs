@@ -29,7 +29,7 @@ const HOOK_NAMES: &[(&str, &str)] = &[
 
 fn hook_block(command: &str) -> String {
     format!(
-        "{HOOK_BLOCK_START}\nexport PATH=\"$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:$PATH\"\nif command -v gcx >/dev/null 2>&1; then\n  {command} || printf '%s\\n' 'warning: GitCortex index update deferred; run gcx doctor' >&2\nfi\n{HOOK_BLOCK_END}\n"
+        "{HOOK_BLOCK_START}\nexport PATH=\"$PATH:$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin\"\nif command -v gcx >/dev/null 2>&1; then\n  {command} || printf '%s\\n' 'warning: GitCortex index update deferred; run gcx doctor' >&2\nfi\n{HOOK_BLOCK_END}\n"
     )
 }
 
@@ -377,6 +377,13 @@ mod tests {
     }
 
     #[test]
+    fn hook_block_keeps_caller_path_ahead_of_fallback_dirs() {
+        let block = hook_block("gcx hook");
+        assert!(block.contains("export PATH=\"$PATH:$HOME/.cargo/bin:"));
+        assert!(super::super::read_hook::SCRIPT.contains("export PATH=\"$PATH:$HOME/.cargo/bin:"));
+    }
+
+    #[test]
     fn ci_workflow_indexes_exact_pr_base_and_head_revisions() {
         let temp = tempfile::tempdir().expect("tempdir");
         write_ci_workflow(temp.path()).expect("write workflow");
@@ -406,7 +413,10 @@ mod tests {
             "marocchino/sticky-pull-request-comment@773744901bac0e8cbb5a0dc842800d45e9b2b405"
         ));
         assert!(workflow.contains("persist-credentials: false"));
-        assert!(workflow.contains("cargo install gitcortex --version 0.8.0 --locked"));
+        assert!(workflow.contains(&format!(
+            "cargo install gitcortex --version {} --locked",
+            env!("CARGO_PKG_VERSION")
+        )));
         assert!(workflow.contains("comment:\n    needs: blast-radius"));
         assert!(workflow.contains("pull-requests: write"));
         assert!(workflow

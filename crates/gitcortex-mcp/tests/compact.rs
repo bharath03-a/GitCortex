@@ -15,7 +15,7 @@ use gitcortex_core::store::GraphStore;
 use gitcortex_mcp::mcp::{readiness, tree_jobs::apply_tree_index};
 use gitcortex_store::{
     branch::{self, RepositoryLock},
-    kuzu::{CompactPhase, KuzuGraphStore},
+    kuzu::{CompactPhase, KuzuGraphStore, ReclaimOutcome, ReclaimSkip},
     meta,
     usage::{data_dir_inventory, EntryClass},
 };
@@ -484,6 +484,340 @@ fn crash_between_renames_recovers_on_open() {
         inv.unknown_entries()
     );
     assert_eq!(fingerprint(&store, "main").diff(&fp_before), None);
+    // The unfinished swap proves the backup is current, so its claim stands.
+    assert!(store.last_indexed_sha("main").expect("sha").is_some());
+}
+
+/// Inode, change time, allocated bytes and contents of each live payload file.
+fn live_payload_state(repo_id: &str) -> Vec<(u64, i64, i64, u64, Vec<u8>)> {
+    branch::payload_files(repo_id)
+        .iter()
+        .filter(|path| path.exists())
+        .map(|path| {
+            let m = fs::metadata(path).expect("payload metadata");
+            let bytes = fs::read(path).expect("read payload");
+            (m.ino(), m.ctime(), m.ctime_nsec(), m.blocks() * 512, bytes)
+        })
+        .collect()
+}
+
+fn index_small_repo(repo: &TestRepo) -> String {
+    repo.write("src/lib.rs", "pub fn kept() -> i32 { 1 }\n");
+    repo.commit("init");
+    let mut store = KuzuGraphStore::open(repo.root()).expect("open");
+    apply_tree_index(repo.root(), &mut store, "main", "main").expect("index main");
+    store.repo_id().to_owned()
+}
+
+#[test]
+fn reclaim_swaps_when_savings_are_material() {
+    let repo = TestRepo::new();
+    seed_bulk_branch(&repo, "main", 8, 25);
+    for name in ["feat_a", "feat_b"] {
+        repo.git(&["checkout", "-b", name, "main"]);
+        seed_bulk_branch(&repo, name, 24, 30);
+    }
+    repo.git(&["checkout", "main"]);
+
+    let (repo_id, before) = {
+        let mut store = KuzuGraphStore::open(repo.root()).expect("open");
+        for name in ["main", "feat_a", "feat_b"] {
+            apply_tree_index(repo.root(), &mut store, name, name).expect("index branch");
+        }
+        store
+            .prune_branches(&|entry| entry.name == "main")
+            .expect("prune_branches");
+        (store.repo_id().to_owned(), fingerprint(&store, "main"))
+    };
+
+    let outcome = KuzuGraphStore::reclaim_with_hook(repo.root(), 1, |_| Ok(())).expect("reclaim");
+    let ReclaimOutcome::Reclaimed(report) = outcome else {
+        panic!("expected a swap, got {outcome:?}");
+    };
+    assert!(report.after < report.before, "{report:?}");
+    assert!(!data_dir_inventory(&repo_id)
+        .expect("inventory")
+        .has_unknown());
+    assert_eq!(
+        KuzuGraphStore::reclaim_with_hook(repo.root(), 1, |_| Ok(())).expect("second attempt"),
+        ReclaimOutcome::Skipped(ReclaimSkip::Unchanged)
+    );
+
+    let store = KuzuGraphStore::open(repo.root()).expect("reopen");
+    assert_eq!(fingerprint(&store, "main").diff(&before), None);
+}
+
+#[test]
+fn reclaim_declines_before_touching_the_live_payload() {
+    let repo = TestRepo::new();
+    let repo_id = index_small_repo(&repo);
+    let before = live_payload_state(&repo_id);
+    // A staged graph is never empty, so it cannot free every allocated byte.
+    let unreachable_savings = before.iter().map(|file| file.3).sum();
+
+    let mut visited = Vec::new();
+    let outcome = KuzuGraphStore::reclaim_with_hook(repo.root(), unreachable_savings, |phase| {
+        visited.push(phase);
+        Ok(())
+    })
+    .expect("reclaim");
+    assert_eq!(
+        outcome,
+        ReclaimOutcome::Skipped(ReclaimSkip::InsufficientSavings)
+    );
+    assert_eq!(visited, [CompactPhase::Exported, CompactPhase::Imported]);
+    assert!(live_payload_state(&repo_id) == before);
+    assert!(!data_dir_inventory(&repo_id)
+        .expect("inventory")
+        .has_unknown());
+    assert_eq!(
+        KuzuGraphStore::reclaim_with_hook(repo.root(), 1, |_| Ok(())).expect("second attempt"),
+        ReclaimOutcome::Skipped(ReclaimSkip::Unchanged)
+    );
+}
+
+#[test]
+fn reclaim_preflight_skips_leave_the_store_alone() {
+    let repo = TestRepo::new();
+    let dir = branch::data_dir(&branch::storage_repo_id(repo.root()));
+    let attempt = |min| {
+        KuzuGraphStore::reclaim_with_hook(repo.root(), min, |phase| {
+            panic!("reached {phase:?}");
+        })
+        .expect("reclaim")
+    };
+    assert_eq!(attempt(1), ReclaimOutcome::Skipped(ReclaimSkip::NoGraph));
+    assert!(!dir.exists());
+
+    let repo_id = index_small_repo(&repo);
+    let before = live_payload_state(&repo_id);
+    {
+        let _lock = RepositoryLock::try_acquire(repo.root())
+            .expect("try_acquire")
+            .expect("lock must be free");
+        assert_eq!(attempt(1), ReclaimOutcome::Skipped(ReclaimSkip::Busy));
+    }
+    assert_eq!(
+        attempt(u64::MAX),
+        ReclaimOutcome::Skipped(ReclaimSkip::PayloadTooSmall)
+    );
+    let staging = branch::staging_dir(&repo_id, 1_700_000_000);
+    fs::create_dir(&staging).expect("create leftover staging dir");
+    assert_eq!(
+        attempt(1),
+        ReclaimOutcome::Skipped(ReclaimSkip::RecoveryArtifacts)
+    );
+    assert!(staging.exists());
+    assert!(live_payload_state(&repo_id) == before);
+}
+
+#[test]
+fn failed_reclaim_rolls_back_and_cools_down() {
+    let repo = TestRepo::new();
+    seed_bulk_branch(&repo, "main", 2, 5);
+    repo.git(&["checkout", "-b", "gone"]);
+    seed_bulk_branch(&repo, "gone", 24, 30);
+    repo.git(&["checkout", "main"]);
+    let (repo_id, before) = {
+        let mut store = KuzuGraphStore::open(repo.root()).expect("open");
+        for name in ["main", "gone"] {
+            apply_tree_index(repo.root(), &mut store, name, name).expect("index branch");
+        }
+        store
+            .prune_branches(&|entry| entry.name == "main")
+            .expect("prune_branches");
+        (store.repo_id().to_owned(), fingerprint(&store, "main"))
+    };
+
+    let err = KuzuGraphStore::reclaim_with_hook(repo.root(), 1, |phase| {
+        if phase == CompactPhase::NewInPlace {
+            return Err(gitcortex_core::error::GitCortexError::Store(
+                "injected reclaim failure".to_owned(),
+            ));
+        }
+        Ok(())
+    })
+    .expect_err("injected failure must return Err");
+    assert!(err.to_string().contains("injected reclaim failure"));
+    assert!(!data_dir_inventory(&repo_id)
+        .expect("inventory")
+        .has_unknown());
+    assert_eq!(
+        KuzuGraphStore::reclaim_with_hook(repo.root(), 1, |_| Ok(())).expect("second attempt"),
+        ReclaimOutcome::Skipped(ReclaimSkip::Cooldown)
+    );
+
+    let store = KuzuGraphStore::open(repo.root()).expect("reopen");
+    assert_eq!(fingerprint(&store, "main").diff(&before), None);
+}
+
+#[test]
+fn reclaim_refuses_staged_payload_that_is_not_self_contained() {
+    let repo = TestRepo::new();
+    let repo_id = index_small_repo(&repo);
+    let dir = branch::data_dir(&repo_id);
+    let before = live_payload_state(&repo_id);
+
+    let mut visited = Vec::new();
+    let err = KuzuGraphStore::reclaim_with_hook(repo.root(), 1, |phase| {
+        visited.push(phase);
+        if phase == CompactPhase::Imported {
+            let staging = fs::read_dir(&dir)
+                .expect("read data dir")
+                .map(|e| e.expect("entry").path())
+                .find(|p| {
+                    p.is_dir()
+                        && p.file_name()
+                            .is_some_and(|n| n.to_string_lossy().starts_with("compact-"))
+                })
+                .expect("staging dir");
+            fs::write(staging.join("graph.kuzu.shadow"), b"recovery payload")
+                .expect("inject artifact");
+        }
+        Ok(())
+    })
+    .expect_err("non-self-contained staged payload must be refused");
+    assert!(err.to_string().contains("not self-contained"), "{err}");
+    assert_eq!(visited, [CompactPhase::Exported, CompactPhase::Imported]);
+    assert!(live_payload_state(&repo_id) == before);
+    assert!(!data_dir_inventory(&repo_id)
+        .expect("inventory")
+        .has_unknown());
+}
+
+fn crash_phase_from_name(name: &str) -> CompactPhase {
+    match name {
+        "OldMovedAside" => CompactPhase::OldMovedAside,
+        "NewInPlace" => CompactPhase::NewInPlace,
+        other => panic!("unsupported crash phase {other}"),
+    }
+}
+
+/// Child process for crash tests: runs a gated reclaim and aborts the process,
+/// without unwinding or rollback, right after the requested phase.
+#[test]
+fn reclaim_crash_child() {
+    let (Some(root), Some(phase)) = (
+        std::env::var_os("GCX_RECLAIM_CRASH_ROOT"),
+        std::env::var("GCX_RECLAIM_CRASH_PHASE").ok(),
+    ) else {
+        return;
+    };
+    let crash_at = crash_phase_from_name(&phase);
+    let res = KuzuGraphStore::reclaim_with_hook(Path::new(&root), 1, |phase| {
+        if phase == crash_at {
+            std::process::abort();
+        }
+        Ok(())
+    });
+    eprintln!("UNEXPECTED_RECLAIM_RETURN: {res:?}");
+    std::process::exit(0);
+}
+
+/// Index a graph with a pruned branch so a gated reclaim swaps.
+fn reclaimable_repo(repo: &TestRepo) -> (String, support::Fingerprint) {
+    seed_bulk_branch(repo, "main", 2, 5);
+    repo.git(&["checkout", "-b", "gone"]);
+    seed_bulk_branch(repo, "gone", 24, 30);
+    repo.git(&["checkout", "main"]);
+    let mut store = KuzuGraphStore::open(repo.root()).expect("open");
+    for name in ["main", "gone"] {
+        apply_tree_index(repo.root(), &mut store, name, name).expect("index branch");
+    }
+    store
+        .prune_branches(&|entry| entry.name == "main")
+        .expect("prune_branches");
+    (store.repo_id().to_owned(), fingerprint(&store, "main"))
+}
+
+fn crash_reclaim_at(repo: &TestRepo, phase: &str) {
+    let store_path = std::env::var_os("GCX_STORE_PATH").expect("GCX_STORE_PATH");
+    let output = Command::new(std::env::current_exe().expect("current_exe"))
+        .args(["--exact", "reclaim_crash_child", "--nocapture"])
+        .env("GCX_RECLAIM_CRASH_ROOT", repo.root())
+        .env("GCX_RECLAIM_CRASH_PHASE", phase)
+        .env("GCX_STORE_PATH", &store_path)
+        .stdin(Stdio::null())
+        .output()
+        .expect("spawn crashing child");
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !output.status.success() && !combined.contains("UNEXPECTED_RECLAIM_RETURN"),
+        "child must die at {phase}; output:\n{combined}"
+    );
+}
+
+fn pre_compact_backups(dir: &Path) -> Vec<PathBuf> {
+    fs::read_dir(dir)
+        .expect("read data dir")
+        .map(|e| e.expect("entry").path())
+        .filter(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("graph.kuzu.pre-compact-"))
+        })
+        .collect()
+}
+
+#[test]
+fn reclaim_killed_after_old_moved_aside_recovers_backup_on_open() {
+    let repo = TestRepo::new();
+    let (repo_id, before) = reclaimable_repo(&repo);
+    let dir = branch::data_dir(&repo_id);
+    let [live_db, _] = branch::payload_files_in_dir(&dir);
+
+    crash_reclaim_at(&repo, "OldMovedAside");
+    assert!(
+        !live_db.exists(),
+        "live graph must be moved aside by the crash"
+    );
+    assert!(!pre_compact_backups(&dir).is_empty());
+
+    let store = KuzuGraphStore::open(repo.root()).expect("open must recover");
+    assert!(live_db.exists());
+    assert!(pre_compact_backups(&dir).is_empty());
+    let inv = data_dir_inventory(&repo_id).expect("inventory");
+    assert!(!inv.has_unknown(), "{:?}", inv.unknown_entries());
+    assert_eq!(fingerprint(&store, "main").diff(&before), None);
+    // The sealed staged graph proves the backup is current, so the claim stands.
+    assert!(store.last_indexed_sha("main").expect("sha").is_some());
+}
+
+#[test]
+fn reclaim_killed_after_new_in_place_keeps_verified_graph_and_backup() {
+    let repo = TestRepo::new();
+    let (repo_id, before) = reclaimable_repo(&repo);
+    let dir = branch::data_dir(&repo_id);
+    let [live_db, live_wal] = branch::payload_files_in_dir(&dir);
+
+    crash_reclaim_at(&repo, "NewInPlace");
+    assert!(live_db.exists(), "staged graph must be in place");
+    assert!(
+        !live_wal.exists(),
+        "a sealed graph is published without a WAL"
+    );
+    let backups = pre_compact_backups(&dir);
+    assert!(!backups.is_empty());
+
+    {
+        let store = KuzuGraphStore::open(repo.root()).expect("open compacted graph");
+        assert_eq!(fingerprint(&store, "main").diff(&before), None);
+        assert!(store.last_indexed_sha("main").expect("sha").is_some());
+    }
+    for backup in &backups {
+        assert!(
+            backup.exists(),
+            "backup must survive open: {}",
+            backup.display()
+        );
+    }
+    assert_eq!(
+        KuzuGraphStore::reclaim_with_hook(repo.root(), 1, |_| Ok(())).expect("reclaim"),
+        ReclaimOutcome::Skipped(ReclaimSkip::RecoveryArtifacts)
+    );
 }
 
 /// Helper subprocess entry point used as a fallback if the `gcx` CLI binary is

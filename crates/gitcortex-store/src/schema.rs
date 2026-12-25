@@ -84,27 +84,6 @@ pub fn ensure_branch(conn: &mut Connection, branch: &str) -> Result<()> {
     ))
     .map_err(|e| GitCortexError::Store(format!("create reference table: {e}")))?;
 
-    // Secondary indexes on columns hit by every deferred-resolution WHERE clause.
-    // Best-effort: KuzuDB auto-indexes PKs; secondary index support depends on
-    // the runtime version. Warn and continue rather than fail init.
-    for (idx, col) in [
-        (format!("{nt}_name_idx"), "name"),
-        (format!("{nt}_qname_idx"), "qualified_name"),
-        (format!("{nt}_file_idx"), "file"),
-    ] {
-        if let Err(e) = conn.query(&format!("CREATE INDEX IF NOT EXISTS {idx} ON {nt}({col})")) {
-            tracing::debug!("secondary index {idx} skipped: {e}");
-        }
-    }
-    for (idx, col) in [
-        (format!("{rt}_target_name_idx"), "target_name"),
-        (format!("{rt}_src_file_idx"), "src_file"),
-    ] {
-        if let Err(e) = conn.query(&format!("CREATE INDEX IF NOT EXISTS {idx} ON {rt}({col})")) {
-            tracing::debug!("reference index {idx} skipped: {e}");
-        }
-    }
-
     Ok(())
 }
 

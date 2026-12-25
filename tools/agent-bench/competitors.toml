@@ -1,0 +1,15 @@
+# Competitor pins for the R1 release gate (scripts/r1_release_gate.py).
+# `commit` is the upstream release tag's commit; runtime_versions record the
+# environment the R1 competitor lanes were actually run in.
+
+[graphify]
+url = "https://github.com/Graphify-Labs/graphify"
+commit = "4fca621532a23f84f69c31e397b75f8105cb5390"
+install_command = "uv tool install graphifyy==0.9.44"
+runtime_versions = { graphifyy = "0.9.44", python = "3.11.15", uv = "0.6.8" }
+
+[codegraph]
+url = "https://github.com/colbymchenry/codegraph"
+commit = "ea72e1b190921232aa7bd02e96bef5bbe4fe0ab6"
+install_command = "npm install -g @colbymchenry/codegraph@1.5.0"
+runtime_versions = { "@colbymchenry/codegraph" = "1.5.0", node = "v20.20.0", npm = "10.8.2" }

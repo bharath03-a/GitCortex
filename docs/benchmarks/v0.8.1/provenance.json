@@ -1,0 +1,216 @@
+{
+  "release": "0.8.1",
+  "archived_date": "2026-12-24",
+  "candidate_commit": "321bc8401428469a0b7264ba89f8e60797c57670",
+  "binary_sha256": "7ecd3f76637e2aaf0a089c1b15760c095895c53192bf2cfcc764e587762570ad",
+  "source_tree_sha256": "87a25b508d91bbc98b395dc52e4d7308feee71bb0676b1956da2eb6d7d516170",
+  "suite": {
+    "path": "tools/agent-bench/suite.toml",
+    "name": "core-retrieval-v1",
+    "tasks": 35,
+    "sha256": "e5754f41f3c4a8b9a0ce20d97894fd7430289174782f4281fcf5ddd94b1a2fb1"
+  },
+  "competitors": {
+    "path": "tools/agent-bench/competitors.toml",
+    "sha256": "b79a1ce91868d40813a2b07f76cd705c215ae29e2fbd80264ae9e0974783701a",
+    "graphify": "0.9.44",
+    "codegraph": "1.5.0"
+  },
+  "lane_substitutions": {
+    "codex-graph-cli": {
+      "lane": "agy-mcp",
+      "reason": "Codex unavailable for v0.8.1; Antigravity agy with Gemini Helium (Low) substitutes per maintainer decision 2026-12-22"
+    }
+  },
+  "lanes": {
+    "retrieval": "Model-free CLI retrieval, 35 tasks, 1 round, cold index",
+    "claude-code-mcp": "Claude Code 2.1.356, haiku, MCP, forced, 35 tasks x 3 rounds",
+    "agy-mcp": "Antigravity agy 1.6.4, Gemini Helium (Low), MCP, forced, 35 tasks x 3 rounds",
+    "graphify": "Claude Code haiku; baseline vs GitCortex (MCP) vs graphify 0.9.44 CLI, 35 tasks x 3 rounds",
+    "codegraph": "Claude Code haiku; baseline vs GitCortex (MCP) vs CodeGraph 1.5.0 CLI, 35 tasks x 3 rounds"
+  },
+  "superseded_samples": [
+    {
+      "lane": "claude-code-mcp",
+      "task_id": "gson-refactor-begin-array",
+      "round": 1,
+      "original": "r1b-claude-gson-20261224T085001Z.agent.jsonl",
+      "rerun": "r1b-claude-gson-rerun1-20261224T212157Z.agent.jsonl"
+    },
+    {
+      "lane": "claude-code-mcp",
+      "task_id": "gson-architecture-peek",
+      "round": 3,
+      "original": "r1b-claude-gson-20261224T085001Z.agent.jsonl",
+      "rerun": "r1b-claude-gson-rerun3-20261224T212247Z.agent.jsonl"
+    },
+    {
+      "lane": "graphify",
+      "task_id": "ripgrep-impact-line-number",
+      "round": 3,
+      "original": "r1b-graphify.jsonl",
+      "rerun": "r1b-graphify-rerun.jsonl"
+    }
+  ],
+  "cpu_10wt": {
+    "build_commit": "1c4b460681ea3c25a637e8a64af7ccf119fe4fb3",
+    "binary_sha256": "73911f59ae7013419442c9f45cf0f5972324b8952e51b13c9f52fbef3e5d17a9",
+    "note": "Measured on a pre-candidate build; not re-measured on the candidate binary. Replay harness is not in this repository."
+  },
+  "manifest": {
+    "path": "tools/agent-bench/r1-release-manifest.json",
+    "bytes": 1778,
+    "sha256": "e01d3735343144cd44adfe3aa8cdc36bbe36dc14ad07077f6ecc2e62570ca637"
+  },
+  "summaries": [
+    {
+      "path": "tools/agent-bench/results/r1b-retrieval.summary.json",
+      "bytes": 12647,
+      "sha256": "4a8e8c90a800ed1bd2b9be1db5dbb9f71df14f014a496918c2054262050b827e"
+    },
+    {
+      "path": "tools/agent-bench/results/r1b-claude-code-mcp.summary.json",
+      "bytes": 34503,
+      "sha256": "61af2e114e23e3968c7423088eaff2ae24f9ac41445126336d08770ba9d89596"
+    },
+    {
+      "path": "tools/agent-bench/results/r1b-agy-mcp.summary.json",
+      "bytes": 33766,
+      "sha256": "5acabcaa4957dd886bc05688202c928cb9b31b708854dfa157edcdc82532ba10"
+    },
+    {
+      "path": "tools/agent-bench/results/r1b-graphify.summary.json",
+      "bytes": 39134,
+      "sha256": "f867f18b4b48bce42d8dd684bafe6dfadc411a42ec568e3ca11ab9dbcad80946"
+    },
+    {
+      "path": "tools/agent-bench/results/r1b-codegraph.summary.json",
+      "bytes": 38689,
+      "sha256": "af7a672969a015bb8dce7d62123b556a8e0464ad1915badaa5a15cd4f9ea142c"
+    }
+  ],
+  "traces": [
+    {
+      "path": "docs/benchmarks/v0.8.0/det-35.jsonl",
+      "bytes": 127958,
+      "sha256": "e593545f6b1c5f9aaaa1c414cfd4be2a6210adaf8d3829128be26a2f7f33baf9"
+    },
+    {
+      "path": "tools/agent-bench/results/r1b-agy-cobra-20261224T083417Z.agent.jsonl",
+      "bytes": 127243,
+      "sha256": "25d5076911a3fb08de6013b275406d47a5d4502ec1d932421d20062908d44100"
+    },
+    {
+      "path": "tools/agent-bench/results/r1b-agy-gson-20261224T085737Z.agent.jsonl",
+      "bytes": 152162,
+      "sha256": "92bde2626a357caaa914efab5e7364d98e0d13ec165d90042115d3a08af80cc5"
+    },
+    {
+      "path": "tools/agent-bench/results/r1b-agy-hono-20261224T081314Z.agent.jsonl",
+      "bytes": 126097,
+      "sha256": "ed492143cb89b09b4b9aad55ee43035de533a2fba7597af5705b66386618e1ca"
+    },
+    {
+      "path": "tools/agent-bench/results/r1b-agy-requests-20261224T075105Z.agent.jsonl",
+      "bytes": 128126,
+      "sha256": "8e90dd5bf7ff639fe3517586c13eff2241f232cf9b5ad9d02584151cde7fc3f8"
+    },
+    {
+      "path": "tools/agent-bench/results/r1b-agy-ripgrep-20261224T072716Z.agent.jsonl",
+      "bytes": 138316,
+      "sha256": "c9ab81c386ec00fdd12b67fea9d259adbb720edc20750ac57daade9c515b0b32"
+    },
+    {
+      "path": "tools/agent-bench/results/r1b-claude-cobra-20261224T082747Z.agent.jsonl",
+      "bytes": 105269,
+      "sha256": "05d287673fa0afa30915962114814d62c77a8b7c90768e5a610092b063fc51c4"
+    },
+    {
+      "path": "tools/agent-bench/results/r1b-claude-gson-20261224T085001Z.agent.jsonl",
+      "bytes": 122950,
+      "sha256": "80fbf805f60c80bb44485a8b5d89c9824bd4133b775f964ecad512dc98c1e897"
+    },
+    {
+      "path": "tools/agent-bench/results/r1b-claude-gson-rerun1-20261224T212157Z.agent.jsonl",
+      "bytes": 7433,
+      "sha256": "16fdaa910d79c41fa9d6e37563b5f6300dee09512f5e1e09ac602820f6cfb1dd"
+    },
+    {
+      "path": "tools/agent-bench/results/r1b-claude-gson-rerun3-20261224T212247Z.agent.jsonl",
+      "bytes": 8481,
+      "sha256": "6b660b4a6e5a5de5852a7c3b6948e7d00929f11d8e093e66a3b6387443e8b134"
+    },
+    {
+      "path": "tools/agent-bench/results/r1b-claude-hono-20261224T080646Z.agent.jsonl",
+      "bytes": 108151,
+      "sha256": "ce2eed860f853f868d952ed6798359a73d1e3efeb42eeed42889b84a27b3240f"
+    },
+    {
+      "path": "tools/agent-bench/results/r1b-claude-requests-20261224T074347Z.agent.jsonl",
+      "bytes": 116942,
+      "sha256": "5a0fd0937072ef999455f89aa8a19f5bbd213c8764f0a49e11bb4ce98dbc9d84"
+    },
+    {
+      "path": "tools/agent-bench/results/r1b-claude-ripgrep-20261224T071958Z.agent.jsonl",
+      "bytes": 118642,
+      "sha256": "9abd4c39f4745babcb14de2c5a136bfacac01af44480bf50ef9727ff73d38754"
+    },
+    {
+      "path": "tools/agent-bench/results/r1b-codegraph.jsonl",
+      "bytes": 833795,
+      "sha256": "846373048e9c3576ccf387be8f01f7a185943d51154fb892435d1678b00f2d5a"
+    },
+    {
+      "path": "tools/agent-bench/results/r1b-graphify-rerun.jsonl",
+      "bytes": 8588,
+      "sha256": "4684f577a093c69554b3c0fa657d3706e665e26f9624764d38a1eba685d8dccf"
+    },
+    {
+      "path": "tools/agent-bench/results/r1b-graphify.jsonl",
+      "bytes": 764542,
+      "sha256": "763a06e25dca31f77d59bdf2159055dd18eabe75a22a30f6b692f4dce6dde2bd"
+    },
+    {
+      "path": "tools/agent-bench/results/r1b-retrieval.jsonl",
+      "bytes": 123089,
+      "sha256": "67e825bf2aa22daf4e5207de7579ceb063cc593a45e063e64b4faa130996dc66"
+    }
+  ],
+  "cpu_artifacts": [
+    {
+      "path": "docs/benchmarks/v0.8.1/cpu-10wt/body-1.json",
+      "bytes": 41611,
+      "sha256": "12430db4bfd1411d90c7b7b2472caf492f6e9a68eada4fbb6bd09fb86f6cfacd"
+    },
+    {
+      "path": "docs/benchmarks/v0.8.1/cpu-10wt/body-2.json",
+      "bytes": 41681,
+      "sha256": "fd065cbbbd36fb59336b324b61b03c45213b2d81e572e6fe0019e4db2992d90b"
+    },
+    {
+      "path": "docs/benchmarks/v0.8.1/cpu-10wt/heavyrename-1.json",
+      "bytes": 41356,
+      "sha256": "f1518654d0df259c6fc726a198ac9518e749c268345ab214213141c7654799b0"
+    },
+    {
+      "path": "docs/benchmarks/v0.8.1/cpu-10wt/latency.json",
+      "bytes": 618,
+      "sha256": "1b15f204a65132e33818b50b6a3b46a5a757e4cda9c60af6656a9c771d648ba6"
+    },
+    {
+      "path": "docs/benchmarks/v0.8.1/cpu-10wt/rename-1.json",
+      "bytes": 41432,
+      "sha256": "5ddc1a237764d5a47d37fa1da7090e11df2348b29e72e532be04dcce35f9c94c"
+    },
+    {
+      "path": "docs/benchmarks/v0.8.1/cpu-10wt/rename-2.json",
+      "bytes": 41595,
+      "sha256": "04c39b8f30525680daf212579d65764ba8cc261bf30737f528cd8ea5ec4eaafa"
+    },
+    {
+      "path": "docs/benchmarks/v0.8.1/cpu-10wt/summary.log",
+      "bytes": 553,
+      "sha256": "e79043f878a6316e78a67ab212fca2ec08d0fbb56ab4641710d37812935ba6b5"
+    }
+  ]
+}

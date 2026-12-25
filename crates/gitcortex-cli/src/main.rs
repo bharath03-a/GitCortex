@@ -1,5 +1,6 @@
 mod cmd;
 pub mod exit;
+mod inert;
 pub mod style;
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -55,7 +56,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Index a local branch from committed git objects.
+    /// Index a local branch, or a commit by full SHA, from committed git objects.
     Index(cmd::index::IndexArgs),
     /// Install git hooks and run the initial index for this repo.
     Init {
@@ -126,6 +127,9 @@ enum Commands {
         /// HTTP port (web mode only).
         #[arg(long, default_value_t = 5678)]
         port: u16,
+        /// Visualise even when the branch index is not `ready` (web API responses record the state).
+        #[arg(long)]
+        allow_stale: bool,
     },
     /// Show the blast radius of changes between two branches.
     ///
@@ -146,6 +150,9 @@ enum Commands {
         #[arg(long, default_value = "text", value_enum)]
         format: BlastFormat,
     },
+    /// Experimental: review evidence across revisions (`gcx review cross-branch`).
+    #[command(subcommand)]
+    Review(cmd::review::ReviewCmd),
     /// Export the knowledge graph as a Markdown map, versioned graph JSON, DOT/SVG/GraphML/Cypher/HTML, or a CLAUDE.md symbol block.
     Export {
         /// Branch to export (defaults to current branch).
@@ -399,13 +406,15 @@ fn main() {
             branch,
             format,
             port,
-        } => gitcortex_viz::run(branch, port, format),
+            allow_stale,
+        } => cmd::viz::run(branch, port, format, allow_stale),
         Commands::BlastRadius {
             base,
             head,
             depth,
             format,
         } => cmd::blast_radius::run(base, head, depth, format),
+        Commands::Review(r) => cmd::review::run(r),
         Commands::Export {
             branch,
             format,

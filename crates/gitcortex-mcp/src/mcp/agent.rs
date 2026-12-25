@@ -565,18 +565,8 @@ pub fn get_subgraph<S: GraphStore + ?Sized>(
             is_test: is_test_file(&other.file),
         });
     }
-    evidence.sort_by(|a, b| {
-        relation_rank(&a.relation)
-            .cmp(&relation_rank(&b.relation))
-            .then_with(|| a.is_test.cmp(&b.is_test))
-            .then_with(|| {
-                confidence_label_rank(&a.confidence).cmp(&confidence_label_rank(&b.confidence))
-            })
-            .then_with(|| a.file.cmp(&b.file))
-            .then_with(|| a.qualified_name.cmp(&b.qualified_name))
-    });
     let direct_relations = evidence.len();
-    evidence.truncate(options.limit);
+    let evidence = rank_subgraph_evidence(evidence, options.limit);
     let count_summary = counts
         .iter()
         .map(|(relation, count)| format!("{relation}={count}"))
@@ -844,6 +834,54 @@ fn diversify_relation_evidence(bucket: &mut Vec<RelationEvidence>, target_file: 
     }
 }
 
+/// Rank direct relations, then greedily pick up to `limit` rows: production
+/// before tests, then by relation rank; within a tier every file gets one row
+/// before any file gets a second, and incoming/outgoing rows alternate.
+/// Budget trimming pops from the end, so the spread survives it too.
+fn rank_subgraph_evidence(
+    mut evidence: Vec<RelationEvidence>,
+    limit: usize,
+) -> Vec<RelationEvidence> {
+    evidence.sort_by(|a, b| {
+        relation_rank(&a.relation)
+            .cmp(&relation_rank(&b.relation))
+            .then_with(|| a.is_test.cmp(&b.is_test))
+            .then_with(|| {
+                confidence_label_rank(&a.confidence).cmp(&confidence_label_rank(&b.confidence))
+            })
+            .then_with(|| a.file.cmp(&b.file))
+            .then_with(|| a.qualified_name.cmp(&b.qualified_name))
+    });
+
+    let mut remaining: Vec<Option<RelationEvidence>> = evidence.into_iter().map(Some).collect();
+    let mut per_file: HashMap<String, usize> = HashMap::new();
+    let mut last_direction: Option<String> = None;
+    let mut picked = Vec::with_capacity(limit.min(remaining.len()));
+    while picked.len() < limit {
+        let best = remaining
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, item)| item.as_ref().map(|item| (idx, item)))
+            .min_by_key(|(idx, item)| {
+                (
+                    item.is_test,
+                    relation_rank(&item.relation),
+                    per_file.get(&item.file).copied().unwrap_or(0),
+                    last_direction.as_deref() == Some(item.direction.as_str()),
+                    *idx,
+                )
+            })
+            .map(|(idx, _)| idx);
+        let Some(item) = best.and_then(|idx| remaining[idx].take()) else {
+            break;
+        };
+        *per_file.entry(item.file.clone()).or_insert(0) += 1;
+        last_direction = Some(item.direction.clone());
+        picked.push(item);
+    }
+    picked
+}
+
 /// Reorder single-hop caller evidence (already ordered by `rank_callers`) so
 /// cross-file production callers precede same-file helpers and tests, and
 /// round-robin across distinct files within each tier so one high-fanout file
@@ -1050,9 +1088,8 @@ fn rank_callers(
 }
 
 /// Confidence-weighted risk band for a caller set, given its `EdgeConfidence`
-/// mix. Kept in sync with `gitcortex_cli::cmd::blast_radius::weighted_risk_band`
-/// and `gitcortex_viz`'s inline copy — all three must move together so a risk
-/// label means the same thing everywhere GitCortex reports one.
+/// mix. Shared by symbol impact and exact-revision blast radius. Keep the
+/// visualizer's copy aligned with these thresholds.
 ///
 /// Score = extracted*1.0 + resolved*0.6 + inferred*0.3 — an `Inferred` edge
 /// (unqualified name match only) counts for less than a `Resolved` edge
@@ -1076,7 +1113,11 @@ fn rank_callers(
 ///   backed by materially more confident evidence (e.g. 50+ `Extracted`/
 ///   `Resolved` callers on top of a large `Inferred` tail) still clears
 ///   into CRITICAL.
-fn weighted_risk_band(extracted: usize, resolved: usize, inferred: usize) -> (f64, &'static str) {
+pub(super) fn weighted_risk_band(
+    extracted: usize,
+    resolved: usize,
+    inferred: usize,
+) -> (f64, &'static str) {
     let score = extracted as f64 + resolved as f64 * 0.6 + inferred as f64 * 0.3;
     let band = if score < 3.0 {
         "LOW"
@@ -1826,6 +1867,85 @@ mod tests {
                 "tests/search_test.rs",
             ]
         );
+    }
+
+    #[test]
+    fn rank_subgraph_evidence_keeps_other_file_callers_under_tight_limit() {
+        let mk = |relation: &str, direction: &str, file: &str, sym: &str| RelationEvidence {
+            relation: relation.to_owned(),
+            direction: direction.to_owned(),
+            symbol: sym.to_owned(),
+            qualified_name: format!("cobra.{sym}"),
+            kind: "function".to_owned(),
+            file: file.to_owned(),
+            line: 10,
+            confidence: "extracted".to_owned(),
+            is_test: false,
+        };
+        // Cobra `Command.ParseFlags`: outgoing calls in its own file sort first.
+        let evidence = vec![
+            mk("calls", "out", "command.go", "Flags"),
+            mk("calls", "out", "command.go", "PersistentFlags"),
+            mk("calls", "out", "command.go", "InheritedFlags"),
+            mk("calls", "out", "command.go", "LocalFlags"),
+            mk("calls", "out", "command.go", "mergePersistentFlags"),
+            mk("called_by", "in", "completions.go", "getCompletions"),
+            mk("called_by", "in", "completions.go", "initCompleteCmd"),
+            mk("called_by", "in", "command.go", "execute"),
+            mk("contained_by", "in", "command.go", "Command"),
+        ];
+
+        let top = rank_subgraph_evidence(evidence.clone(), 2);
+        let files: Vec<&str> = top.iter().map(|e| e.file.as_str()).collect();
+        assert_eq!(files, vec!["command.go", "completions.go"]);
+        assert_eq!(top[1].direction, "in");
+
+        let all = rank_subgraph_evidence(evidence, 9);
+        let order: Vec<(&str, &str)> = all
+            .iter()
+            .map(|e| (e.direction.as_str(), e.file.as_str()))
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                ("out", "command.go"),
+                ("in", "completions.go"),
+                ("out", "command.go"),
+                ("in", "completions.go"),
+                ("out", "command.go"),
+                ("in", "command.go"),
+                ("out", "command.go"),
+                ("out", "command.go"),
+                ("in", "command.go"),
+            ]
+        );
+    }
+
+    #[test]
+    fn rank_subgraph_evidence_keeps_production_rows_ahead_of_test_files() {
+        let mk = |file: &str, sym: &str, is_test: bool| RelationEvidence {
+            relation: "called_by".to_owned(),
+            direction: "in".to_owned(),
+            symbol: sym.to_owned(),
+            qualified_name: format!("pkg.{sym}"),
+            kind: "function".to_owned(),
+            file: file.to_owned(),
+            line: 10,
+            confidence: "extracted".to_owned(),
+            is_test,
+        };
+        let mut evidence = vec![
+            mk("a.go", "a1", false),
+            mk("a.go", "a2", false),
+            mk("a.go", "a3", false),
+            mk("b.go", "b1", false),
+        ];
+        evidence.extend((0..5).map(|i| mk(&format!("t{i}_test.go"), &format!("t{i}"), true)));
+
+        let top = rank_subgraph_evidence(evidence, 4);
+        assert!(top.iter().all(|e| !e.is_test));
+        let files: Vec<&str> = top.iter().map(|e| e.file.as_str()).collect();
+        assert_eq!(files, vec!["a.go", "b.go", "a.go", "a.go"]);
     }
 
     #[test]
