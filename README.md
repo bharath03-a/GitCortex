@@ -79,6 +79,20 @@ callees. A 30-second 1080p before-vs-after coding walkthrough is also embedded o
 
 ## Benchmark
 
+### v0.8.1 headline results (MCP transport)
+
+First archived MCP-transport agent evidence. Not comparable to the v0.8.0 CLI numbers below. Candidate `321bc84`, 35 tasks x 3 rounds per lane, forced trials. Artifacts and checksums: [`docs/benchmarks/v0.8.1/`](docs/benchmarks/v0.8.1/README.md).
+
+| Lane | Transport | Result |
+| ---- | --------- | ------ |
+| **Claude Code (haiku)** | MCP | Quality **0.838 → 0.981** (105/105 valid); total tokens **-10.4%**, uncached **-34.8%** |
+| **Antigravity `agy` (Gemini Helium Low)** | MCP | Quality **0.905 → 0.990** (105/105 valid); total tokens **-7.7%**, uncached **+2.1%** |
+| **vs. graphify `0.9.44`** | GitCortex MCP vs. graphify CLI (Claude Code, haiku) | GitCortex **0.971** vs. graphify **0.633**; graphify used 7.2% fewer total tokens and 84.6% more uncached |
+| **vs. CodeGraph `1.5.0`** | GitCortex MCP vs. CodeGraph CLI (Claude Code, haiku) | GitCortex **0.971** vs. CodeGraph **0.867**; CodeGraph used 9.6% more total tokens and 135.8% more uncached |
+| **Model-free retrieval** | CLI | **35/35** pass, quality 1.000 |
+
+Over MCP, search tasks cost Claude more tokens than the baseline (+46.9% total). The Codex lane is replaced by `agy` for this release. Three invalid samples were rerun once; see the [archive](docs/benchmarks/v0.8.1/README.md#superseded-samples).
+
 All v0.8.0 results come from pinned commits, assistant-reported token usage (no chars/4 proxies), and retained negative/caveat cases. Full machine-readable artifacts and SHA-256 checksums live in [`docs/benchmarks/v0.8.0/`](docs/benchmarks/v0.8.0/README.md) and on the **[interactive benchmarks page](https://bharath03-a.github.io/GitCortex/benchmarks.html)**.
 
 ### v0.8.0 headline results

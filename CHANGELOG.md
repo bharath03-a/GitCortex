@@ -34,6 +34,9 @@ Storage reclamation, verified startup reuse, and lower save-path CPU. The graph 
 - **`get_subgraph` fits more relations:** The response budget is 800 tokens instead of 400, so used types and callers in other files are no longer cut to one or two rows (a Hono `dispatch` query returned 2 of 8 relations and a Gson `peek` query 1 of 44).
 - **Git hooks no longer let fallback directories shadow your `PATH`:** Hooks append `~/.cargo/bin`, `~/.local/bin`, and `/usr/local/bin` after your `PATH` instead of before it, so a stale `gcx` or an old `git` there cannot override yours. `gcx init` keeps an existing managed hook block unchanged; to refresh a hook, run `gcx deinit` and then `gcx init`.
 
+### Evidence
+- **First archived MCP-transport benchmark evidence:** [`docs/benchmarks/v0.8.1/`](docs/benchmarks/v0.8.1/README.md) archives Claude Code (haiku) and Antigravity `agy` (Gemini Helium Low) agent trials over MCP, graphify 0.9.44 and CodeGraph 1.5.0 head-to-head lanes, and the ten-worktree CPU replay. Claude: quality 0.838 → 0.981, total tokens -10.4%, uncached -34.8%. `agy`: quality 0.905 → 0.990, total tokens -7.7%, uncached +2.1%. Head-to-head quality: GitCortex 0.971 vs graphify 0.633 and CodeGraph 0.867. v0.8.0's archived agent evidence used the command line (Codex), not MCP. Total-token savings over MCP are smaller than in v0.8.0's CLI lane because every MCP session pays a fixed tool-discovery cost; the larger gains are in answer quality and, for Claude, uncached tokens. The Codex lane is replaced by `agy` because Codex was unavailable for this release. Three invalid samples were rerun once on the same binary; the originals are retained.
+
 ## [0.8.0] - 2026-11-25
 
 **Upgrade note (schema v15):** Existing pre-0.8.0 stores require a one-time rebuild via `gcx init` (or `gcx init --editor none` for CLI-only).
