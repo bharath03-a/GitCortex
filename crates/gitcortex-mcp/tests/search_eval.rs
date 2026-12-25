@@ -11,7 +11,10 @@ use std::sync::{Mutex, OnceLock};
 use gitcortex_core::store::GraphStore;
 use gitcortex_indexer::IncrementalIndexer;
 use gitcortex_mcp::mcp::{
-    agent::{format_search, format_search_page, AgentStatus, SearchDetail},
+    agent::{
+        format_search, format_search_page, get_subgraph, symbol_context, AgentQueryOptions,
+        AgentStatus, SearchDetail,
+    },
     search::{filter_hits, search},
 };
 use gitcortex_store::kuzu::KuzuGraphStore;
@@ -407,5 +410,21 @@ fn search_budget_handles_maximum_cli_value_without_overflow() {
         )
         .expect("budgeted response");
         assert_eq!(response.coverage.returned, 1);
+    });
+}
+
+#[test]
+fn small_target_context_and_subgraph_inline_the_body() {
+    with_store(|store| {
+        let options = AgentQueryOptions {
+            limit: 10,
+            budget_tokens: 2000,
+        };
+        let ctx = symbol_context(store, "main", "compute_value", options).expect("context");
+        let body = ctx.body.expect("small body inlined");
+        assert!(body.contains("fn compute_value"), "{body}");
+        let graph =
+            get_subgraph(store, "main", "compute_value", 1, "both", options).expect("subgraph");
+        assert_eq!(graph.body.as_deref(), Some(body.as_str()));
     });
 }
