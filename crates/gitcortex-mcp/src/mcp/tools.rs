@@ -64,6 +64,8 @@ pub struct GitCortexServer {
     /// `Arc<Mutex<…>>` so the background task and all clone'd handler instances
     /// share the same index.
     pub semantic: Arc<Mutex<SemanticState>>,
+    /// Per-session: fresh for each MCP connection (see `clone_with_mode`).
+    index_memo: Arc<super::index_memo::ReadyIndexMemo>,
 }
 
 /// Default per-tool response token budget when `GCX_RESPONSE_BUDGET` is unset.
@@ -119,6 +121,7 @@ impl GitCortexServer {
             ),
             response_budget,
             semantic: Arc::new(Mutex::new(SemanticState::Pending)),
+            index_memo: Arc::default(),
         })
     }
 
@@ -128,6 +131,7 @@ impl GitCortexServer {
     pub fn clone_with_mode(&self, compact: bool) -> Self {
         let mut cloned = self.clone();
         cloned.compact = compact;
+        cloned.index_memo = Arc::default();
         cloned
     }
 
@@ -2333,6 +2337,7 @@ impl GitCortexServer {
                             == "A branch index is being written to the graph; retry shortly."
                 }));
         if blocked || (diagnostic && store_busy) {
+            self.index_memo.reset();
             let blocking_state = before
                 .iter()
                 .map(|scope| scope.state)
@@ -2356,6 +2361,7 @@ impl GitCortexServer {
                 CallToolResult::structured(payload)
             });
         }
+        let cancelled = context.ct.clone();
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
         let mut result = self.active_tool_router().call(tcc).await?;
         if diagnostic
@@ -2366,10 +2372,12 @@ impl GitCortexServer {
                 .and_then(|v| v.as_str())
                 == Some("index_not_ready")
         {
+            self.index_memo.reset();
             return Ok(result);
         }
         let after = inspect().await?;
         if before != after || generation != self.graph_revision.load(Ordering::Acquire) {
+            self.index_memo.reset();
             return Ok(CallToolResult::structured_error(json!({
                 "status": "index_changed", "index": index,
                 "message": "Checkout or graph changed during the query; retry before relying on this evidence."
@@ -2403,7 +2411,14 @@ impl GitCortexServer {
                 .find(|state| *state != "ready")
                 .unwrap_or("ready")
         };
-        data.insert("index".to_owned(), index);
+        // Diagnostics keep the full block: the daemon readiness probe reads it.
+        let compactable = effective_state == "ready" && !diagnostic && result.is_error != Some(true)
+            // A cancelled response is never delivered, so the client has not seen this block.
+            && !cancelled.is_cancelled();
+        data.insert(
+            "index".to_owned(),
+            self.index_memo.apply(index, compactable),
+        );
         data.insert("graph_generation".to_owned(), json!(generation));
         if result.is_error != Some(true) {
             if !data.contains_key("next") {

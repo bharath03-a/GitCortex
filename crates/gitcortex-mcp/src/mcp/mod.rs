@@ -10,6 +10,7 @@ pub mod guidance;
 pub(crate) mod helpers;
 pub mod ignore_rules;
 pub mod impact;
+pub(crate) mod index_memo;
 pub(crate) mod maintenance;
 
 pub(crate) mod params;
