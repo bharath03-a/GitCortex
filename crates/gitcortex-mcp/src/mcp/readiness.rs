@@ -57,16 +57,6 @@ pub struct IndexReadiness {
     pub only_uncommitted_edits: bool,
 }
 
-/// `reason` of a graph built by an older extractor (`INDEX_DERIVATION_VERSION`).
-pub const DERIVATION_OUTDATED: &str = "index_derivation_outdated";
-
-/// Whether `key` was indexed by an older extractor and needs a full rebuild.
-fn derivation_outdated(store: &dyn GraphStore, key: &str) -> gitcortex_core::error::Result<bool> {
-    store
-        .index_derivation_version(key)
-        .map(|recorded| !gitcortex_indexer::is_derivation_current(recorded))
-}
-
 /// Path to the persisted overlay checkpoint next to `<sanitize(branch)>.dirty`
 /// in the repository's store data directory.
 pub fn overlay_checkpoint_path(root: &Path, branch: &str) -> PathBuf {
@@ -312,7 +302,7 @@ pub fn inspect_with_pending(
         branch_commit(root, branch)
     };
     let indexed = store.last_indexed_sha(branch);
-    let outdated = derivation_outdated(store, branch);
+    let outdated = super::derivation::outdated(store, branch);
     let persisted_dirty = store.working_tree_dirty(branch);
     let changed = changed_sources(root).ok();
     let clean = changed.as_ref().map(|paths| paths.is_empty());
@@ -372,10 +362,10 @@ pub fn inspect_with_pending(
         target_revision,
         indexed_revision: indexed.ok().flatten(),
         working_tree_verified,
-        reason: (state == "degraded").then_some(DERIVATION_OUTDATED),
+        reason: (state == "degraded").then_some(super::derivation::OUTDATED),
         next_action: match state {
             "ready" => "Verify source and tests; ignored, oversized, unsupported, and dynamic code can be absent from the static graph.",
-            "degraded" => "The graph was built by an older gcx extractor and can hold wrong edges. Run gcx init on this checkout to rebuild it, then retry.",
+            "degraded" => super::derivation::CHECKOUT_ACTION,
             "unverified" => "Working tree has edits; verify source and tests. Graph evidence cannot establish safety.",
             "missing" => "Run gcx init on the requested checkout. An empty index does not mean no dependencies.",
             "stale" => "Synchronize the requested checkout with gcx hook or gcx init, then retry.",
@@ -443,7 +433,7 @@ pub(crate) fn store_busy(root: &Path, branch: &str) -> IndexReadiness {
 pub fn inspect_commit(store: &dyn GraphStore, key: &str, sha: &str) -> IndexReadiness {
     let indexed = store.last_indexed_sha(key);
     let dirty = store.working_tree_dirty(key);
-    let outdated = derivation_outdated(store, key);
+    let outdated = super::derivation::outdated(store, key);
     let state = match (&indexed, &dirty) {
         (Err(_), _) | (_, Err(_)) => "unavailable",
         (_, Ok(true)) => "unverified",
@@ -461,10 +451,10 @@ pub fn inspect_commit(store: &dyn GraphStore, key: &str, sha: &str) -> IndexRead
         target_revision: Some(sha.to_owned()),
         indexed_revision: indexed.ok().flatten(),
         working_tree_verified: false,
-        reason: (state == "degraded").then_some(DERIVATION_OUTDATED),
+        reason: (state == "degraded").then_some(super::derivation::OUTDATED),
         next_action: match state {
             "ready" => "Verify source and tests; static graph coverage is limited.",
-            "degraded" => "The graph was built by an older gcx extractor and can hold wrong edges. Rebuild it with gcx index --branch or --commit (gcx init for the checkout), then retry.",
+            "degraded" => super::derivation::COMMIT_ACTION,
             "unverified" => {
                 "Commit apply is incomplete; retry indexing before relying on graph evidence."
             }

@@ -125,7 +125,7 @@ fn incremental_commit_sync_keeps_outdated_version() {
 }
 
 #[test]
-fn reconcile_records_version_only_for_a_fresh_key() {
+fn reconcile_records_version_for_fresh_and_outdated_keys() {
     let _stores = lock_stores();
     let repo = TempRepo::init();
     let head = commit_file(repo.path(), "a.rs", "pub fn original() {}\n", "first");
@@ -150,11 +150,57 @@ fn reconcile_records_version_only_for_a_fresh_key() {
     );
     forget(&store.lock().expect("lock"), "main");
     reconcile();
-    assert_eq!(version(&store.lock().expect("lock"), "main"), None);
+    let store = store.lock().expect("lock");
+    assert_eq!(version(&store, "main"), Some(INDEX_DERIVATION_VERSION));
+    assert_eq!(inspect(repo.path(), &*store, "main").state, "ready");
 }
 
 #[test]
-fn outdated_block_is_never_compacted() {
+fn failed_reconcile_does_not_record_version() {
+    let _stores = lock_stores();
+    let repo = TempRepo::init();
+    commit_file(repo.path(), "a.rs", "pub fn original() {}\n", "first");
+    let store = Arc::new(Mutex::new(
+        KuzuGraphStore::open(repo.path()).expect("store"),
+    ));
+    let wrong_head = "0".repeat(40);
+    let result = reconcile_disk(
+        repo.path(),
+        &store,
+        "main",
+        &wrong_head,
+        &AtomicU64::new(0),
+        &mut HashMap::new(),
+    );
+    assert!(
+        result.is_err(),
+        "a reconcile against another head must fail"
+    );
+    assert_eq!(version(&store.lock().expect("lock"), "main"), None);
+}
+
+fn call(
+    client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+    action: &'static str,
+) -> impl std::future::Future<Output = serde_json::Value> {
+    let request = rmcp::model::CallToolRequestParams::new("gcx").with_arguments(
+        json!({"action": action, "params": {"name": "present"}})
+            .as_object()
+            .cloned()
+            .unwrap_or_default(),
+    );
+    let peer = client.peer().clone();
+    async move {
+        peer.call_tool(request)
+            .await
+            .expect("call")
+            .structured_content
+            .expect("structured")
+    }
+}
+
+#[test]
+fn outdated_answers_with_incomplete_evidence_and_full_block() {
     use crate::mcp::tools::GitCortexServer;
     use rmcp::ServiceExt;
     run_async(|repo| async move {
@@ -174,23 +220,24 @@ fn outdated_block_is_never_compacted() {
         });
         let client = ().serve(client_io).await.expect("client");
         for _ in 0..2 {
-            let request = rmcp::model::CallToolRequestParams::new("gcx").with_arguments(
-                json!({"action": "lookup_symbol", "params": {"name": "present"}})
-                    .as_object()
-                    .cloned()
-                    .unwrap_or_default(),
+            let data = call(&client, "lookup_symbol").await;
+            assert_ne!(data["status"], "index_not_ready", "{data}");
+            assert_eq!(data["evidence_complete"], false, "{data}");
+            assert!(
+                data["warning"]
+                    .as_str()
+                    .is_some_and(|w| w.contains("gcx init")),
+                "{data}"
             );
-            let data = client
-                .peer()
-                .call_tool(request)
-                .await
-                .expect("call")
-                .structured_content
-                .expect("structured");
-            assert_eq!(data["status"], "index_not_ready", "{data}");
+            assert!(
+                !data["items"].as_array().expect("items").is_empty(),
+                "{data}"
+            );
             assert_eq!(data["index"]["state"], "degraded", "{data}");
             assert_eq!(data["index"]["reason"], OUTDATED, "{data}");
             assert!(data["index"].get("unchanged").is_none(), "{data}");
         }
+        let unused = call(&client, "find_unused_symbols").await;
+        assert_eq!(unused["status"], "index_not_ready", "{unused}");
     });
 }

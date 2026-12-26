@@ -114,7 +114,7 @@ pub fn run(branch_switch: bool) -> Result<()> {
             last_sha.as_deref()
         })
         .context("incremental index failed")?;
-    if rules_mismatch {
+    if from_scratch {
         diff.removed_files.extend(
             store
                 .list_all_nodes(&branch)?

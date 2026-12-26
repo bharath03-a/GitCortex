@@ -395,6 +395,13 @@ mod tests {
         ) -> gitcortex_core::error::Result<()> {
             Ok(())
         }
+        fn set_index_derivation_version(
+            &mut self,
+            _branch: &str,
+            _version: u32,
+        ) -> gitcortex_core::error::Result<()> {
+            Ok(())
+        }
         fn index_derivation_version(
             &self,
             _branch: &str,

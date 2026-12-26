@@ -810,6 +810,7 @@ pub fn read_derivation_version(repo_id: &str, branch: &str) -> Result<Option<u32
     }
 }
 
+/// Atomically record the extractor derivation version for `branch`.
 pub fn write_derivation_version(repo_id: &str, branch: &str, version: u32) -> Result<()> {
     let path = derivation_version_path(repo_id, branch);
     write_atomic(&path, version.to_string().as_bytes())

@@ -5,6 +5,7 @@ pub mod centrality;
 pub mod clustering;
 pub mod coverage;
 pub mod cross_branch;
+pub mod derivation;
 pub(crate) mod git_helpers;
 pub mod guidance;
 pub(crate) mod helpers;

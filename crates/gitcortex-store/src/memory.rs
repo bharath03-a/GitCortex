@@ -120,4 +120,12 @@ impl GraphStore for MemoryGraphStore {
     fn set_last_indexed_sha(&mut self, _branch: &str, _sha: &str) -> Result<()> {
         Ok(())
     }
+
+    fn index_derivation_version(&self, _branch: &str) -> Result<Option<u32>> {
+        Ok(None)
+    }
+
+    fn set_index_derivation_version(&mut self, _branch: &str, _version: u32) -> Result<()> {
+        Ok(())
+    }
 }

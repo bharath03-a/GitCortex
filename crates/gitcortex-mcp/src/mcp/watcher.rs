@@ -1035,7 +1035,7 @@ pub(crate) fn reconcile_disk(
         .filter(|path| should_watch(path))
         .collect();
     {
-        let mut store = store
+        let store = store
             .lock()
             .map_err(|_| anyhow::anyhow!("store mutex poisoned"))?;
         paths.extend(
@@ -1046,13 +1046,6 @@ pub(crate) fn reconcile_disk(
                 .map(|node| root.join(node.file))
                 .filter(|path| should_watch(path)),
         );
-        // A never-indexed key holds only what this batch re-extracts.
-        if store.last_indexed_sha(branch)?.is_none() {
-            store.set_index_derivation_version(
-                branch,
-                gitcortex_indexer::INDEX_DERIVATION_VERSION,
-            )?;
-        }
     }
     let mut paths: Vec<_> = paths.into_iter().collect();
     paths.sort();
@@ -1152,6 +1145,12 @@ fn apply_disk_batch_inner(
     store.bump_mutation_epoch(branch)?;
     store.set_working_tree_dirty(branch, true)?;
     store.apply_diff(branch, &diff)?;
+    // A reconcile re-extracts every watched path on disk and in the graph.
+    // Nodes under unwatched paths (`target/`, `node_modules/`) are not
+    // re-extracted, but the indexer never produces them either.
+    if full_reconcile {
+        store.set_index_derivation_version(branch, gitcortex_indexer::INDEX_DERIVATION_VERSION)?;
+    }
     // Drop snapshots for files that became untracked+git-ignored or excluded by
     // `.gitcortex/ignore`, otherwise stale entries keep `snapshots.len()` out
     // of sync with `changed_after.len()` and block overlay certification.

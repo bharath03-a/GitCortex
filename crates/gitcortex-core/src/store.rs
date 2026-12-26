@@ -774,15 +774,11 @@ pub trait GraphStore: Send + Sync {
 
     /// Extractor derivation version recorded by the last full index of
     /// `branch`. `None` when never recorded.
-    fn index_derivation_version(&self, _branch: &str) -> Result<Option<u32>> {
-        Ok(None)
-    }
+    fn index_derivation_version(&self, branch: &str) -> Result<Option<u32>>;
 
     /// Record the extractor derivation version. Call only after a full
     /// index: an incremental update leaves older edges in unchanged files.
-    fn set_index_derivation_version(&mut self, _branch: &str, _version: u32) -> Result<()> {
-        Ok(())
-    }
+    fn set_index_derivation_version(&mut self, branch: &str, version: u32) -> Result<()>;
 
     /// Whether this branch contains an unverified working-tree overlay. Kept
     /// separate from the indexed commit so callers can still use a real SHA.

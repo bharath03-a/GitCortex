@@ -32,20 +32,24 @@ pub fn run(cmd: QueryCmd) -> Result<()> {
         | QueryCmd::FindClusters { branch, .. } => branch,
     };
     let index = gitcortex_mcp::mcp::readiness::inspect(&repo_root, &store, branch);
+    let outdated = gitcortex_mcp::mcp::derivation::is_outdated(&index);
+    let state = match index.reason {
+        Some(reason) => format!("{} ({reason})", index.state),
+        None => index.state.to_owned(),
+    };
     if matches!(index.state, "missing" | "stale" | "unavailable")
-        || (index.state == "unverified" && matches!(cmd, QueryCmd::FindUnused { .. }))
+        || ((index.state == "unverified" || outdated) && matches!(cmd, QueryCmd::FindUnused { .. }))
     {
         anyhow::bail!(
-            "index {} on branch '{}': {}",
-            index.state,
+            "index {state} on branch '{}': {}",
             index.branch,
             index.next_action
         );
     }
     if index.state != "ready" {
         eprintln!(
-            "index {} on branch '{}': {}",
-            index.state, index.branch, index.next_action
+            "index {state} on branch '{}': {}",
+            index.branch, index.next_action
         );
     }
 

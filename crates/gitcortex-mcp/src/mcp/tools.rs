@@ -274,7 +274,7 @@ impl GitCortexServer {
             }
         };
         let mut state = super::readiness::inspect_commit(store, branch, &sha);
-        let outdated = state.reason == Some(super::readiness::DERIVATION_OUTDATED);
+        let outdated = super::derivation::is_outdated(&state);
         if !matches!(state.state, "missing" | "stale" | "unverified") && !outdated {
             return state;
         }
@@ -2318,12 +2318,16 @@ impl GitCortexServer {
         let before = inspect().await?;
         let generation = self.graph_revision.load(Ordering::Acquire);
         let safety_sensitive = matches!(action.as_str(), "find_unused_symbols" | "detect_changes");
+        // An outdated graph still answers, like `unverified`: its evidence is
+        // incomplete but not absent.
         let blocked = !diagnostic
             && before.iter().any(|scope| {
-                matches!(
+                let outdated = super::derivation::is_outdated(scope);
+                (matches!(
                     scope.state,
                     "missing" | "stale" | "unavailable" | "degraded" | "indexing"
-                ) || (safety_sensitive && scope.state == "unverified")
+                ) && !outdated)
+                    || (safety_sensitive && (scope.state == "unverified" || outdated))
             });
         let index = if before.len() == 1 {
             json!(before[0])
@@ -2394,15 +2398,24 @@ impl GitCortexServer {
             None => serde_json::Map::from_iter([("content".to_owned(), json!(result.content))]),
         };
         let unverified = before.iter().any(|scope| scope.state == "unverified");
-        if unverified {
+        let outdated = before.iter().any(super::derivation::is_outdated);
+        if unverified || outdated {
+            let (warning, answer) = if outdated {
+                (
+                    super::derivation::WARNING,
+                    "Observed graph evidence only; the graph was built by an older extractor.",
+                )
+            } else {
+                (
+                    "Working-tree evidence is unverified. Missing relationships do not establish safety; inspect source and relevant tests.",
+                    "Observed graph evidence only; working-tree coverage is unverified.",
+                )
+            };
             data.insert("evidence_complete".to_owned(), json!(false));
-            data.insert("warning".to_owned(), json!("Working-tree evidence is unverified. Missing relationships do not establish safety; inspect source and relevant tests."));
+            data.insert("warning".to_owned(), json!(warning));
             if data.contains_key("risk_level") {
                 data.insert("risk_level".to_owned(), json!("UNKNOWN"));
-                data.insert(
-                    "answer".to_owned(),
-                    json!("Observed graph evidence only; working-tree coverage is unverified."),
-                );
+                data.insert("answer".to_owned(), json!(answer));
             }
         }
         let effective_state = if unverified {
