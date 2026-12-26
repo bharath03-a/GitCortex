@@ -5,6 +5,7 @@ pub mod centrality;
 pub mod clustering;
 pub mod coverage;
 pub mod cross_branch;
+pub mod derivation;
 pub(crate) mod git_helpers;
 pub mod guidance;
 pub(crate) mod helpers;
@@ -27,6 +28,8 @@ pub mod wiki;
 
 pub mod tree_jobs;
 
+#[cfg(test)]
+mod derivation_tests;
 #[cfg(test)]
 pub(crate) mod test_support;
 #[cfg(test)]

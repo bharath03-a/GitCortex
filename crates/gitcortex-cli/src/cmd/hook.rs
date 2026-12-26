@@ -2,7 +2,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use gitcortex_core::store::GraphStore;
-use gitcortex_indexer::IncrementalIndexer;
+use gitcortex_indexer::{IncrementalIndexer, INDEX_DERIVATION_VERSION};
 use gitcortex_mcp::mcp::branch_gc::{prune_stale_branches, GitKeepState};
 use gitcortex_store::{branch as store_branch, kuzu::KuzuGraphStore, meta};
 
@@ -104,6 +104,8 @@ pub fn run(branch_switch: bool) -> Result<()> {
             .unwrap_or(false)
     });
     let indexer = IncrementalIndexer::new(&repo_root).context("failed to create indexer")?;
+    // Only a from-scratch extraction may certify the current derivation version.
+    let from_scratch = rules_mismatch || last_sha.is_none();
 
     let (mut diff, head_sha) = indexer
         .run(if rules_mismatch {
@@ -112,7 +114,7 @@ pub fn run(branch_switch: bool) -> Result<()> {
             last_sha.as_deref()
         })
         .context("incremental index failed")?;
-    if rules_mismatch {
+    if from_scratch {
         diff.removed_files.extend(
             store
                 .list_all_nodes(&branch)?
@@ -125,6 +127,9 @@ pub fn run(branch_switch: bool) -> Result<()> {
     if diff.is_empty() {
         // Empty commits still advance the indexed revision.
         store.bump_mutation_epoch(&branch)?;
+        if from_scratch {
+            store.set_index_derivation_version(&branch, INDEX_DERIVATION_VERSION)?;
+        }
         if let Some(rules) = rules_before.as_ref() {
             if gitcortex_mcp::mcp::ignore_rules::rules_hash(&repo_root).ok() == rules_before {
                 gitcortex_mcp::mcp::ignore_rules::persist_indexed_rules(
@@ -149,6 +154,9 @@ pub fn run(branch_switch: bool) -> Result<()> {
     store
         .apply_diff(&branch, &diff)
         .context("failed to apply diff")?;
+    if from_scratch {
+        store.set_index_derivation_version(&branch, INDEX_DERIVATION_VERSION)?;
+    }
     if let Some(rules) = rules_before.as_ref() {
         if gitcortex_mcp::mcp::ignore_rules::rules_hash(&repo_root).ok() == rules_before {
             gitcortex_mcp::mcp::ignore_rules::persist_indexed_rules(

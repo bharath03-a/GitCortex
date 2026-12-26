@@ -74,7 +74,14 @@ pub fn run() -> Result<()> {
                 });
                 match scope {
                     Ok(index) if index.state != "ready" => fail(
-                        &format!("index readiness is {}", index.state),
+                        &format!(
+                            "index readiness is {}{}",
+                            index.state,
+                            index
+                                .reason
+                                .map(|reason| format!(" ({reason})"))
+                                .unwrap_or_default()
+                        ),
                         &index.next_action,
                         &mut all_ok,
                     ),
@@ -196,8 +203,12 @@ fn check_active_server(repo_root: &Path, all_ok: &mut bool) {
             } else {
                 fail(
                     &format!(
-                        "active MCP index is {}",
-                        index["state"].as_str().unwrap_or("unverified")
+                        "active MCP index is {}{}",
+                        index["state"].as_str().unwrap_or("unverified"),
+                        index["reason"]
+                            .as_str()
+                            .map(|reason| format!(" ({reason})"))
+                            .unwrap_or_default()
                     ),
                     index["next_action"]
                         .as_str()

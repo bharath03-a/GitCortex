@@ -43,6 +43,9 @@ async fn protocol_reports_scope_and_rejects_missing_or_stale_impact() {
         let head = git(root, &["rev-parse", "HEAD"]);
         let mut store = KuzuGraphStore::open(root).unwrap();
         store.set_last_indexed_sha("main", &head).unwrap();
+        store
+            .set_index_derivation_version("main", gitcortex_indexer::INDEX_DERIVATION_VERSION)
+            .unwrap();
         drop(store);
         let server = GitCortexServer::new_with_mode(root, compact).unwrap();
         let (server_io, client_io) = tokio::io::duplex(65536);
@@ -241,6 +244,9 @@ async fn protocol_enforces_response_budget_including_index_envelope() {
     let mut store = KuzuGraphStore::open(root).unwrap();
     store.apply_diff("main", &diff).unwrap();
     store.set_last_indexed_sha("main", &head).unwrap();
+    store
+        .set_index_derivation_version("main", gitcortex_indexer::INDEX_DERIVATION_VERSION)
+        .unwrap();
     drop(store);
 
     let server = GitCortexServer::new_with_mode(root, false).unwrap();

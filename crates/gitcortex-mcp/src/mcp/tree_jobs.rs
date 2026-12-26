@@ -111,15 +111,17 @@ fn begin_tree_apply(
     key: &str,
     sha: String,
 ) -> anyhow::Result<TreeApply> {
-    // A dirty key may hold a partial apply or a working-tree overlay, so its
-    // SHA is not a trustworthy incremental baseline.
+    // A dirty key may hold a partial apply or a working-tree overlay, and an
+    // older extractor's graph keeps wrong edges in unchanged files, so neither
+    // SHA is a trustworthy incremental baseline.
     let dirty = store.working_tree_dirty(key)?;
+    let current = gitcortex_indexer::is_derivation_current(store.index_derivation_version(key)?);
     let previous = store.last_indexed_sha(key)?;
     let epoch = store.mutation_epoch(key)?;
     store.set_working_tree_dirty(key, true)?;
     Ok(TreeApply {
         sha,
-        baseline: previous.clone().filter(|_| !dirty),
+        baseline: previous.clone().filter(|_| !dirty && current),
         previous,
         epoch,
     })
@@ -152,6 +154,9 @@ fn finish_tree_apply(
     let tree_rules = super::ignore_rules::committed_rules_hash(root, &plan.sha)?;
     store.bump_mutation_epoch(key)?;
     store.apply_diff(key, &diff)?;
+    if plan.baseline.is_none() {
+        store.set_index_derivation_version(key, gitcortex_indexer::INDEX_DERIVATION_VERSION)?;
+    }
     super::ignore_rules::persist_indexed_rules(root, key, tree_rules.as_deref())?;
     store.set_last_indexed_sha(key, &plan.sha)?;
     store.set_working_tree_dirty(key, false)?;

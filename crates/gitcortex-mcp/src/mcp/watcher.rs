@@ -1145,6 +1145,13 @@ fn apply_disk_batch_inner(
     store.bump_mutation_epoch(branch)?;
     store.set_working_tree_dirty(branch, true)?;
     store.apply_diff(branch, &diff)?;
+    // A reconcile re-extracts every watched path on disk and in the graph.
+    // Limitation: `ignored_path` skips any `target`/`node_modules` component,
+    // so tracked files such as `src/target/*.rs` are not re-extracted yet the
+    // key is still stamped. Tracked by the hard-coded watcher ignore-list gap.
+    if full_reconcile {
+        store.set_index_derivation_version(branch, gitcortex_indexer::INDEX_DERIVATION_VERSION)?;
+    }
     // Drop snapshots for files that became untracked+git-ignored or excluded by
     // `.gitcortex/ignore`, otherwise stale entries keep `snapshots.len()` out
     // of sync with `changed_after.len()` and block overlay certification.
@@ -1297,6 +1304,9 @@ pub(crate) fn sync_commit(
     store.bump_mutation_epoch(branch)?;
     store.set_working_tree_dirty(branch, true)?;
     store.apply_diff(branch, &diff)?;
+    if base.is_none() {
+        store.set_index_derivation_version(branch, gitcortex_indexer::INDEX_DERIVATION_VERSION)?;
+    }
     if let Some(rules) = rules_before.as_ref() {
         if super::ignore_rules::rules_hash(root).ok() == rules_before
             && !super::ignore_rules::rules_modified(root, head).unwrap_or(true)

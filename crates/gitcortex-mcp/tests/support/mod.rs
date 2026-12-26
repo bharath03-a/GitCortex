@@ -129,6 +129,11 @@ pub fn index_hook_path(repo: &TestRepo, store: &mut KuzuGraphStore, branch: &str
         .unwrap()
         .run(sha.as_deref())
         .unwrap();
+    if sha.is_none() {
+        store
+            .set_index_derivation_version(branch, gitcortex_indexer::INDEX_DERIVATION_VERSION)
+            .unwrap();
+    }
     if !diff.is_empty() {
         let snapshots = diff.source_hashes.iter().cloned().collect();
         let verified =

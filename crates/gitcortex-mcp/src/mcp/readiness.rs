@@ -48,6 +48,9 @@ pub struct IndexReadiness {
     pub indexed_revision: Option<String>,
     pub working_tree_verified: bool,
     pub next_action: String,
+    /// Machine-readable cause of a `degraded` state.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<&'static str>,
     /// The graph matches HEAD and uncommitted edits are the sole problem.
     /// Any other problem, or any check that could not be completed, gives `false`.
     #[serde(skip)]
@@ -299,6 +302,7 @@ pub fn inspect_with_pending(
         branch_commit(root, branch)
     };
     let indexed = store.last_indexed_sha(branch);
+    let outdated = super::derivation::outdated(store, branch);
     let persisted_dirty = store.working_tree_dirty(branch);
     let changed = changed_sources(root).ok();
     let clean = changed.as_ref().map(|paths| paths.is_empty());
@@ -323,6 +327,8 @@ pub fn inspect_with_pending(
         (Err(_), _, _, _) | (_, None, _, _) | (_, _, None, _) | (_, _, _, None) => "unavailable",
         (Ok(None), _, _, _) => "missing",
         (Ok(Some(indexed)), Some(target), _, _) if indexed != target => "stale",
+        _ if outdated.is_err() => "unavailable",
+        _ if matches!(outdated, Ok(true)) => "degraded",
         (_, _, _, Some(false)) if checkout_scope => {
             if overlay_verified {
                 "ready"
@@ -356,8 +362,10 @@ pub fn inspect_with_pending(
         target_revision,
         indexed_revision: indexed.ok().flatten(),
         working_tree_verified,
+        reason: (state == "degraded").then_some(super::derivation::OUTDATED),
         next_action: match state {
             "ready" => "Verify source and tests; ignored, oversized, unsupported, and dynamic code can be absent from the static graph.",
+            "degraded" => super::derivation::CHECKOUT_ACTION,
             "unverified" => "Working tree has edits; verify source and tests. Graph evidence cannot establish safety.",
             "missing" => "Run gcx init on the requested checkout. An empty index does not mean no dependencies.",
             "stale" => "Synchronize the requested checkout with gcx hook or gcx init, then retry.",
@@ -403,6 +411,7 @@ pub(crate) fn without_evidence(
         indexed_revision: None,
         working_tree_verified: false,
         next_action,
+        reason: None,
         only_uncommitted_edits: false,
     }
 }
@@ -424,11 +433,14 @@ pub(crate) fn store_busy(root: &Path, branch: &str) -> IndexReadiness {
 pub fn inspect_commit(store: &dyn GraphStore, key: &str, sha: &str) -> IndexReadiness {
     let indexed = store.last_indexed_sha(key);
     let dirty = store.working_tree_dirty(key);
+    let outdated = super::derivation::outdated(store, key);
     let state = match (&indexed, &dirty) {
         (Err(_), _) | (_, Err(_)) => "unavailable",
         (_, Ok(true)) => "unverified",
         (Ok(None), _) => "missing",
         (Ok(Some(actual)), _) if actual != sha => "stale",
+        _ if outdated.is_err() => "unavailable",
+        _ if matches!(outdated, Ok(true)) => "degraded",
         _ => "ready",
     };
     IndexReadiness {
@@ -439,8 +451,10 @@ pub fn inspect_commit(store: &dyn GraphStore, key: &str, sha: &str) -> IndexRead
         target_revision: Some(sha.to_owned()),
         indexed_revision: indexed.ok().flatten(),
         working_tree_verified: false,
+        reason: (state == "degraded").then_some(super::derivation::OUTDATED),
         next_action: match state {
             "ready" => "Verify source and tests; static graph coverage is limited.",
+            "degraded" => super::derivation::COMMIT_ACTION,
             "unverified" => {
                 "Commit apply is incomplete; retry indexing before relying on graph evidence."
             }

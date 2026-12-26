@@ -2055,6 +2055,7 @@ impl KuzuGraphStore {
                 dir.join(format!("{}.overlay", entry.key)),
                 dir.join(format!("{}.ignore", entry.key)),
                 dir.join(format!("{}.epoch", entry.key)),
+                dir.join(format!("{}.derivation", entry.key)),
                 dir.join(format!("embeddings_{}.bin", entry.key)),
             ] {
                 remove_if_exists(&sidecar)?;
@@ -3531,6 +3532,14 @@ impl GraphStore for KuzuGraphStore {
             set.insert(branch::sanitize(branch_name));
         }
         Ok(())
+    }
+
+    fn index_derivation_version(&self, branch_name: &str) -> Result<Option<u32>> {
+        branch::read_derivation_version(&self.repo_id, branch_name)
+    }
+
+    fn set_index_derivation_version(&mut self, branch_name: &str, version: u32) -> Result<()> {
+        branch::write_derivation_version(&self.repo_id, branch_name, version)
     }
 
     fn working_tree_dirty(&self, branch_name: &str) -> Result<bool> {

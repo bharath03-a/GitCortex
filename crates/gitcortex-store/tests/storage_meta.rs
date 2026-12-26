@@ -218,6 +218,7 @@ fn inventory_classifies_every_known_entry() {
         "main.overlay",
         "main.ignore",
         "main.epoch",
+        "main.derivation",
         "embeddings_main.bin",
         "editor_prompted",
         "repo.json",
@@ -262,6 +263,7 @@ fn inventory_classifies_every_known_entry() {
         "main.overlay",
         "main.ignore",
         "main.epoch",
+        "main.derivation",
         "embeddings_main.bin",
         "editor_prompted",
         "repo.json",
@@ -285,7 +287,7 @@ fn inventory_classifies_every_known_entry() {
 
     // Closed snapshot contract: returns only Payload + Durable, never Runtime.
     let snap = inv.snapshot_entries().expect("snapshot entries");
-    assert_eq!(snap.len(), 13);
+    assert_eq!(snap.len(), 14);
     for p in snap {
         let rel = p.strip_prefix(&dir).unwrap();
         assert_ne!(by_rel[rel], EntryClass::Runtime);
@@ -664,4 +666,23 @@ fn identity_v2_rejects_bare_repo_at_dot_git() {
     run_git(&dot_git, &["init", "--bare"]);
 
     assert!(branch::resolve_worktree_identity_v2(&repo).is_err());
+}
+
+#[test]
+fn derivation_version_round_trips_per_branch() {
+    let _guard = StoreRootGuard::new();
+    let repo = tempfile::tempdir().expect("repo");
+    let mut store = KuzuGraphStore::open(repo.path()).expect("store");
+    assert_eq!(store.index_derivation_version("main").expect("read"), None);
+    store
+        .set_index_derivation_version("main", 7)
+        .expect("write");
+    assert_eq!(
+        store.index_derivation_version("main").expect("read"),
+        Some(7)
+    );
+    assert_eq!(store.index_derivation_version("other").expect("read"), None);
+    let path = branch::derivation_version_path(store.repo_id(), "main");
+    fs::write(&path, b"garbage").expect("corrupt");
+    assert_eq!(store.index_derivation_version("main").expect("read"), None);
 }
