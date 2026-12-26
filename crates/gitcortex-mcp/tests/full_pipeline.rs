@@ -1247,6 +1247,7 @@ fn agent_callers_returns_ranked_exact_evidence() {
         AgentQueryOptions {
             limit: 10,
             budget_tokens: 400,
+            ..Default::default()
         },
     )
     .expect("agent find_callers");
@@ -1289,6 +1290,7 @@ fn agent_subgraph_returns_compact_relation_digest() {
         AgentQueryOptions {
             limit: 10,
             budget_tokens: 400,
+            ..Default::default()
         },
     )
     .expect("agent get_subgraph");
@@ -1350,6 +1352,7 @@ fn agent_symbol_context_returns_relations_for_exact_match() {
         AgentQueryOptions {
             limit: 10,
             budget_tokens: 400,
+            include_inferred: true,
         },
     )
     .expect("agent symbol_context");
@@ -1359,10 +1362,13 @@ fn agent_symbol_context_returns_relations_for_exact_match() {
     assert_eq!(response.coverage.total, response.callers.len());
     assert_eq!(response.coverage.returned, response.coverage.total);
     assert!(!response.coverage.truncated);
-    assert!(response
-        .callers
-        .iter()
-        .any(|item| item.qualified_name.ends_with("run")));
+    assert!(
+        response
+            .callers
+            .iter()
+            .any(|item| item.qualified_name.ends_with("run")),
+        "{response:?}"
+    );
 }
 
 #[test]

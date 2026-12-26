@@ -2418,6 +2418,68 @@ impl Drop for RecoverOnUnwind<'_, '_> {
 
 // ── GraphStore impl ───────────────────────────────────────────────────────────
 
+impl KuzuGraphStore {
+    /// IDs of nodes named `name` (short) or whose qualified name equals it
+    /// (when it contains `::` or `.`), capped at `limit`.
+    fn node_ids_matching(&self, branch: &str, name: &str, limit: usize) -> Result<Vec<String>> {
+        self.ensure_branch(branch)?;
+        let nt = db_schema::node_table(branch);
+        let field = if name.contains("::") || name.contains('.') {
+            "qualified_name"
+        } else {
+            "name"
+        };
+        let name_esc = esc(name);
+        let conn = self.conn()?;
+        let mut result = conn
+            .query(&format!(
+                "MATCH (n:{nt}) WHERE n.{field} = '{name_esc}' \
+                 AND n.kind <> 'file' AND n.kind <> 'folder' AND n.kind <> 'module' \
+                 RETURN {NODE_COLS} LIMIT {limit}"
+            ))
+            .map_err(|e| GitCortexError::Store(e.to_string()))?;
+        Ok(rows_to_nodes(&mut result)?
+            .into_iter()
+            .map(|n| n.id.as_str())
+            .collect())
+    }
+
+    /// Direct callees of one exact node ID with edge confidence, resolved
+    /// edges first.
+    fn callees_by_id_with_confidence(
+        &self,
+        branch: &str,
+        caller_id: &str,
+    ) -> Result<Vec<(Node, EdgeConfidence)>> {
+        self.ensure_branch(branch)?;
+        let nt = db_schema::node_table(branch);
+        let et = db_schema::edge_table(branch);
+        let id_esc = esc(caller_id);
+        let conn = self.conn()?;
+        let result = conn
+            .query(&format!(
+                "MATCH (caller:{nt})-[e:{et} {{kind: 'calls'}}]->(n:{nt}) \
+                 WHERE caller.id = '{id_esc}' \
+                 RETURN {NODE_COLS}, e.confidence"
+            ))
+            .map_err(|e| GitCortexError::Store(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in result {
+            if row.len() <= NODE_COL_COUNT {
+                continue;
+            }
+            let confidence =
+                EdgeConfidence::from_label(&str_val(&row[NODE_COL_COUNT]).unwrap_or_default());
+            match row_to_node(row) {
+                Ok(node) => out.push((node, confidence)),
+                Err(e) => tracing::debug!("skipping malformed row in callees_by_id: {e}"),
+            }
+        }
+        out.sort_by_key(|(_, conf)| *conf == EdgeConfidence::Inferred);
+        Ok(out)
+    }
+}
+
 impl GraphStore for KuzuGraphStore {
     // ── Write path ────────────────────────────────────────────────────────────
 
@@ -2597,29 +2659,22 @@ impl GraphStore for KuzuGraphStore {
         self.ensure_branch(branch)?;
         let depth = depth.min(5);
         let mut hops: Vec<Vec<Node>> = Vec::new();
-        // Track seen node IDs to avoid cycles.
-        let mut seen: HashSet<String> = HashSet::new();
-        // The frontier holds the *names* of nodes whose callers we search next.
-        let mut frontier: Vec<String> = vec![function_name.to_owned()];
-        seen.insert(function_name.to_owned());
+        let mut frontier: Vec<String> = self.node_ids_matching(branch, function_name, 50)?;
+        // Seeds are the target, never their own callers.
+        let mut seen: HashSet<String> = frontier.iter().cloned().collect();
 
         for _ in 0..depth {
             if frontier.is_empty() {
                 break;
             }
-            let mut hop_nodes: Vec<Node> = Vec::new();
-            let mut next_frontier: Vec<String> = Vec::new();
-            for target in &frontier {
-                for caller in self.find_callers(branch, target)? {
-                    let id = caller.id.as_str().to_owned();
-                    if seen.insert(id) {
-                        next_frontier.push(caller.name.clone());
-                        hop_nodes.push(caller);
-                    }
-                }
+            let mut pairs: Vec<(Node, EdgeConfidence)> = Vec::new();
+            for target_id in &frontier {
+                pairs.extend(self.find_callers_by_id_with_confidence(branch, target_id)?);
             }
-            hops.push(hop_nodes);
-            frontier = next_frontier;
+            pairs.retain(|(node, _)| seen.insert(node.id.as_str()));
+            pairs.sort_by_key(|(_, conf)| *conf == EdgeConfidence::Inferred);
+            frontier = pairs.iter().map(|(n, _)| n.id.as_str()).collect();
+            hops.push(pairs.into_iter().map(|(n, _)| n).collect());
         }
 
         let total_affected: usize = hops.iter().map(|h| h.len()).sum();
@@ -3202,67 +3257,72 @@ impl GraphStore for KuzuGraphStore {
     }
 
     fn trace_path(&self, branch: &str, from: &str, to: &str) -> Result<Vec<Node>> {
-        self.ensure_branch(branch)?;
-        let nt = db_schema::node_table(branch);
-        let et = db_schema::edge_table(branch);
+        const MAX_ENDPOINTS: usize = 10;
+        let sources = self.node_ids_matching(branch, from, MAX_ENDPOINTS)?;
+        let targets = self.node_ids_matching(branch, to, MAX_ENDPOINTS)?;
+        let mut best: Vec<Node> = Vec::new();
+        for src in &sources {
+            for dst in &targets {
+                let path = self.trace_path_by_id(branch, src, dst, false)?;
+                if !path.is_empty() && (best.is_empty() || path.len() < best.len()) {
+                    best = path.into_iter().map(|(n, _)| n).collect();
+                }
+            }
+        }
+        Ok(best)
+    }
 
-        // BFS from `from` to `to` following Calls edges.
-        let from_esc = esc(from);
-        let conn = self.conn()?;
-        let mut start_result = conn
-            .query(&format!(
-                "MATCH (n:{nt}) WHERE n.name = '{from_esc}' RETURN {NODE_COLS} LIMIT 1"
-            ))
-            .map_err(|e| GitCortexError::Store(e.to_string()))?;
-        let start_nodes = rows_to_nodes(&mut start_result)?;
-        if start_nodes.is_empty() {
+    fn trace_path_by_id(
+        &self,
+        branch: &str,
+        from_id: &str,
+        to_id: &str,
+        include_inferred: bool,
+    ) -> Result<Vec<(Node, EdgeConfidence)>> {
+        use gitcortex_core::store::TRACE_PATH_MAX_HOPS;
+        if from_id == to_id {
             return Ok(Vec::new());
         }
-
-        // BFS: queue of (current_name, path_so_far)
-        let mut queue: std::collections::VecDeque<(String, Vec<String>)> =
-            std::collections::VecDeque::new();
-        queue.push_back((from.to_owned(), vec![from.to_owned()]));
-        let mut visited: HashSet<String> = HashSet::new();
-        visited.insert(from.to_owned());
-
-        const MAX_HOPS: usize = 6;
-        while let Some((current, path)) = queue.pop_front() {
-            if path.len() > MAX_HOPS {
-                continue;
-            }
-            let cur_esc = esc(&current);
-            let conn2 = self.conn()?;
-            let mut callee_result = conn2
-                .query(&format!(
-                    "MATCH (caller:{nt})-[:{et} {{kind: 'calls'}}]->(n:{nt}) \
-                     WHERE caller.name = '{cur_esc}' \
-                     RETURN {NODE_COLS}"
-                ))
-                .map_err(|e| GitCortexError::Store(e.to_string()))?;
-            for node in rows_to_nodes(&mut callee_result)? {
-                let node_name = node.name.clone();
-                if node_name == to {
-                    // Found — resolve full path names to nodes
-                    let mut result_nodes = Vec::new();
-                    for name in &path {
-                        let conn3 = self.conn()?;
-                        let n_esc = esc(name);
-                        let mut r = conn3
-                            .query(&format!(
-                                "MATCH (n:{nt}) WHERE n.name = '{n_esc}' RETURN {NODE_COLS} LIMIT 1"
-                            ))
-                            .map_err(|e| GitCortexError::Store(e.to_string()))?;
-                        result_nodes.extend(rows_to_nodes(&mut r)?);
+        let passes: &[bool] = if include_inferred {
+            &[false, true]
+        } else {
+            &[false]
+        };
+        for &allow_inferred in passes {
+            let mut parent: HashMap<String, (String, Node, EdgeConfidence)> = HashMap::new();
+            let mut seen: HashSet<String> = HashSet::from([from_id.to_owned()]);
+            let mut level = vec![from_id.to_owned()];
+            for _ in 0..TRACE_PATH_MAX_HOPS {
+                let mut next = Vec::new();
+                for cur in &level {
+                    for (node, conf) in self.callees_by_id_with_confidence(branch, cur)? {
+                        if (conf == EdgeConfidence::Inferred && !allow_inferred)
+                            || !seen.insert(node.id.as_str())
+                        {
+                            continue;
+                        }
+                        next.push(node.id.as_str());
+                        parent.insert(node.id.as_str(), (cur.clone(), node, conf));
                     }
-                    result_nodes.push(node);
-                    return Ok(result_nodes);
                 }
-                if visited.insert(node_name.clone()) {
-                    let mut new_path = path.clone();
-                    new_path.push(node_name.clone());
-                    queue.push_back((node_name, new_path));
+                if parent.contains_key(to_id) || next.is_empty() {
+                    break;
                 }
+                level = next;
+            }
+            if parent.contains_key(to_id) {
+                let mut rev = Vec::new();
+                let mut cur = to_id.to_owned();
+                while let Some((prev, node, conf)) = parent.get(&cur) {
+                    rev.push((node.clone(), *conf));
+                    cur = prev.clone();
+                }
+                let start = self.get_nodes_by_ids(branch, &[from_id.to_owned()])?;
+                if let Some(start) = start.into_iter().next() {
+                    rev.push((start, EdgeConfidence::Extracted));
+                }
+                rev.reverse();
+                return Ok(rev);
             }
         }
         Ok(Vec::new())

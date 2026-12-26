@@ -258,12 +258,12 @@ async fn protocol_enforces_response_budget_including_index_envelope() {
     let checks: [(&str, Value, usize); 5] = [
         (
             "find_callers",
-            json!({"function_name": "crate::HubTarget::target_method", "depth": 1}),
+            json!({"function_name": "crate::HubTarget::target_method", "depth": 1, "include_inferred": true}),
             600,
         ),
         (
             "pre_edit_impact",
-            json!({"function_name": "crate::HubTarget::target_method", "depth": 1}),
+            json!({"function_name": "crate::HubTarget::target_method", "depth": 1, "include_inferred": true}),
             600,
         ),
         (
@@ -273,7 +273,7 @@ async fn protocol_enforces_response_budget_including_index_envelope() {
         ),
         (
             "symbol_context",
-            json!({"name": "crate::HubTarget::target_method"}),
+            json!({"name": "crate::HubTarget::target_method", "include_inferred": true}),
             800,
         ),
         (

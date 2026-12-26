@@ -6,6 +6,9 @@ use crate::{
     schema::{EdgeConfidence, EdgeKind, NodeKind, Visibility},
 };
 
+/// Hop cap shared by every `trace_path` implementation.
+pub const TRACE_PATH_MAX_HOPS: usize = 6;
+
 /// Structural predicate set for `search_by_attributes`. All fields are
 /// optional; a `None` field imposes no constraint. Set fields are ANDed.
 #[derive(Debug, Default, Clone)]
@@ -627,8 +630,89 @@ pub trait GraphStore: Send + Sync {
         })
     }
 
-    /// Find all call paths between `from` and `to` using BFS.
-    /// Returns at most one path (the shortest), as a sequence of nodes.
+    /// Shortest `Calls` path between two exact node IDs, as a sequence of
+    /// nodes, each paired with the confidence of the edge that reaches it
+    /// (empty when unreachable within 6 hops). Edges below `Resolved`
+    /// confidence (`Inferred`, name-only matches) are followed only when
+    /// `include_inferred` is set, and resolved paths are preferred over paths
+    /// that need them.
+    ///
+    /// The default walks the full edge list in memory; stores should override
+    /// with an indexed query.
+    fn trace_path_by_id(
+        &self,
+        branch: &str,
+        from_id: &str,
+        to_id: &str,
+        include_inferred: bool,
+    ) -> Result<Vec<(Node, EdgeConfidence)>> {
+        let nodes: std::collections::HashMap<String, Node> = self
+            .list_all_nodes(branch)?
+            .into_iter()
+            .map(|n| (n.id.as_str(), n))
+            .collect();
+        let mut adjacency: std::collections::HashMap<String, Vec<(String, EdgeConfidence)>> =
+            std::collections::HashMap::new();
+        for edge in self.list_all_edges(branch)? {
+            if edge.kind == EdgeKind::Calls {
+                adjacency
+                    .entry(edge.src.as_str())
+                    .or_default()
+                    .push((edge.dst.as_str(), edge.confidence));
+            }
+        }
+        let passes: &[bool] = if include_inferred {
+            &[false, true]
+        } else {
+            &[false]
+        };
+        for &allow_inferred in passes {
+            let mut parent: std::collections::HashMap<String, (String, EdgeConfidence)> =
+                std::collections::HashMap::new();
+            let mut seen = std::collections::HashSet::from([from_id.to_owned()]);
+            let mut level = vec![from_id.to_owned()];
+            for _ in 0..TRACE_PATH_MAX_HOPS {
+                let mut next = Vec::new();
+                for cur in &level {
+                    for (dst, conf) in adjacency.get(cur).into_iter().flatten() {
+                        if (*conf == EdgeConfidence::Inferred && !allow_inferred)
+                            || !seen.insert(dst.clone())
+                        {
+                            continue;
+                        }
+                        parent.insert(dst.clone(), (cur.clone(), *conf));
+                        next.push(dst.clone());
+                    }
+                }
+                if seen.contains(to_id) || next.is_empty() {
+                    break;
+                }
+                level = next;
+            }
+            if from_id != to_id && parent.contains_key(to_id) {
+                let mut rev = Vec::new();
+                let mut cur = to_id.to_owned();
+                while let Some((prev, conf)) = parent.get(&cur) {
+                    if let Some(n) = nodes.get(&cur) {
+                        rev.push((n.clone(), *conf));
+                    }
+                    cur = prev.clone();
+                }
+                if let Some(n) = nodes.get(from_id) {
+                    rev.push((n.clone(), EdgeConfidence::Extracted));
+                }
+                rev.reverse();
+                return Ok(rev);
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    /// Shortest call path between two symbols named by short or exact
+    /// qualified name. Every same-named definition is a candidate endpoint and
+    /// traversal is by node ID, so unrelated same-named symbols never merge.
+    /// Agent-facing callers should resolve to IDs first and use
+    /// [`GraphStore::trace_path_by_id`].
     fn trace_path(&self, branch: &str, from: &str, to: &str) -> Result<Vec<Node>>;
 
     /// Find all nodes in `file` whose span overlaps `[start_line, end_line]`.

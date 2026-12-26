@@ -419,6 +419,7 @@ fn small_target_context_and_subgraph_inline_the_body() {
         let options = AgentQueryOptions {
             limit: 10,
             budget_tokens: 2000,
+            ..Default::default()
         };
         let ctx = symbol_context(store, "main", "compute_value", options).expect("context");
         let body = ctx.body.expect("small body inlined");

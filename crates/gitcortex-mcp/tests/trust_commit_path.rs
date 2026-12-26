@@ -251,6 +251,7 @@ def build_client():
         AgentQueryOptions {
             limit: 20,
             budget_tokens: 1200,
+            ..Default::default()
         },
     )
     .expect("get_subgraph");

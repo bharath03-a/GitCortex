@@ -473,6 +473,7 @@ impl GitCortexServer {
             PlannedAction::FindCallers => self.find_callers(Parameters(FindCallersParams {
                 function_name: symbol,
                 depth: p.depth,
+                include_inferred: None,
                 branch: p.branch,
             })),
             PlannedAction::FindCallees => self.find_callees(Parameters(FindCalleesParams {
@@ -488,6 +489,7 @@ impl GitCortexServer {
             PlannedAction::PreEditImpact => self.pre_edit_impact(Parameters(FindCallersParams {
                 function_name: symbol,
                 depth: p.depth,
+                include_inferred: None,
                 branch: p.branch,
             })),
             PlannedAction::FindTypeUsages => {
@@ -498,6 +500,7 @@ impl GitCortexServer {
             }
             PlannedAction::SymbolContext => self.symbol_context(Parameters(SymbolContextParams {
                 name: symbol,
+                include_inferred: None,
                 branch: p.branch,
             })),
             PlannedAction::FindImplementors => {
@@ -577,6 +580,7 @@ impl GitCortexServer {
         let options = super::agent::AgentQueryOptions {
             limit: 25,
             budget_tokens: self.response_budget.min(600),
+            include_inferred: p.include_inferred.unwrap_or(false),
         };
         match super::agent::find_callers(
             &*store,
@@ -611,6 +615,7 @@ impl GitCortexServer {
         let options = super::agent::AgentQueryOptions {
             limit: 25,
             budget_tokens: self.response_budget.min(600),
+            include_inferred: p.include_inferred.unwrap_or(false),
         };
         match super::agent::find_callers(
             &*store,
@@ -641,6 +646,7 @@ impl GitCortexServer {
         let options = super::agent::AgentQueryOptions {
             limit: 25,
             budget_tokens: self.response_budget.min(800),
+            include_inferred: p.include_inferred.unwrap_or(false),
         };
         match super::agent::symbol_context(&*store, &branch, &p.name, options) {
             Ok(response) => CallToolResult::structured(json!(response)),
@@ -1309,8 +1315,9 @@ impl GitCortexServer {
 
     /// Find a call path between two symbols in the codebase.
     #[tool(
-        description = "Use when asked how function A reaches function B across files. Find a call path from one function to another. Returns the shortest chain of \
-        calls connecting `from` to `to`. Returns an empty array if no path exists within 6 hops."
+        description = "Use when asked how function A reaches function B across files. Find the shortest call path from one exact function to another, traversed by node ID \
+        over resolved call edges (name-only inferred edges only with include_inferred). Accepts short or qualified names; ambiguous names return qualified candidates \
+        instead of a path. found=false if no path exists within 6 hops."
     )]
     fn trace_path(&self, Parameters(p): Parameters<TracePathParams>) -> CallToolResult {
         let branch = self.resolve_branch(p.branch.as_deref());
@@ -1320,26 +1327,12 @@ impl GitCortexServer {
                 return CallToolResult::error(vec![ContentBlock::text("store mutex poisoned")])
             }
         };
-        match store.trace_path(&branch, &p.from, &p.to) {
-            Ok(path) => {
-                let nodes: Vec<_> = path
-                    .iter()
-                    .map(|n| {
-                        json!({
-                            "kind": n.kind.to_string(),
-                            "name": n.name,
-                            "file": n.file.display().to_string(),
-                            "start_line": n.span.start_line,
-                        })
-                    })
-                    .collect();
-                CallToolResult::structured(json!({
-                    "from": p.from,
-                    "to": p.to,
-                    "found": !path.is_empty(),
-                    "path": nodes,
-                }))
-            }
+        let options = super::agent::AgentQueryOptions {
+            include_inferred: p.include_inferred.unwrap_or(false),
+            ..Default::default()
+        };
+        match super::agent::trace_path(&*store, &branch, &p.from, &p.to, options) {
+            Ok(response) => CallToolResult::structured(json!(response)),
             Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("query failed: {e}"))]),
         }
     }
@@ -1468,6 +1461,7 @@ impl GitCortexServer {
         let options = super::agent::AgentQueryOptions {
             limit: p.limit.unwrap_or(20),
             budget_tokens: self.response_budget.min(800),
+            ..Default::default()
         };
         match super::agent::get_subgraph(
             &*store,
@@ -1917,6 +1911,7 @@ impl GitCortexServer {
                     .get("depth")
                     .and_then(|v| v.as_u64())
                     .map(|n| n as u8),
+                include_inferred: p.params.get("include_inferred").and_then(|v| v.as_bool()),
                 branch: branch_val,
             })),
             "blast_radius" => {
@@ -1942,6 +1937,7 @@ impl GitCortexServer {
                     .get("depth")
                     .and_then(|v| v.as_u64())
                     .map(|n| n as u8),
+                include_inferred: p.params.get("include_inferred").and_then(|v| v.as_bool()),
                 branch: branch_val,
             })),
             "find_callees" => self.find_callees(Parameters(FindCalleesParams {
@@ -2044,6 +2040,7 @@ impl GitCortexServer {
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_owned())
                     .unwrap_or_default(),
+                include_inferred: p.params.get("include_inferred").and_then(|v| v.as_bool()),
                 branch: branch_val,
             })),
             "list_definitions" => self.list_definitions(Parameters(ListDefinitionsParams {
@@ -2052,6 +2049,7 @@ impl GitCortexServer {
             })),
             "symbol_context" => self.symbol_context(Parameters(SymbolContextParams {
                 name: str_field!("name"),
+                include_inferred: p.params.get("include_inferred").and_then(|v| v.as_bool()),
                 branch: branch_val,
             })),
             "graph_stats" => self.graph_stats(Parameters(GraphStatsParams { branch: branch_val })),
