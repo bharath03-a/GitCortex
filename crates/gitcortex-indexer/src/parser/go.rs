@@ -11,7 +11,7 @@ use gitcortex_core::{
 };
 use tree_sitter::{Node as TsNode, Parser};
 
-use super::{capture_definition, LanguageParser, ParseResult};
+use super::{capture_definition, LanguageParser, OwnedMethods, ParseResult};
 
 /// Import path no `go.mod` can settle: the indexer reduces calls through it to a
 /// name-only match.
@@ -61,6 +61,7 @@ impl LanguageParser for GoParser {
         // Imports first: package-qualified calls need the alias map.
         visitor.collect_imports(tree.root_node());
         visitor.visit_source_file(tree.root_node());
+        visitor.resolve_receiver_calls();
         visitor.collect_interface_assertions(tree.root_node());
 
         Ok(ParseResult {
@@ -89,8 +90,11 @@ struct FileVisitor<'src> {
     edges: Vec<Edge>,
     /// type name → NodeId (struct/interface)
     type_index: HashMap<String, NodeId>,
-    /// function/method name → NodeId
+    /// package-level function name → NodeId
     fn_index: HashMap<String, NodeId>,
+    methods: OwnedMethods,
+    /// `(receiver variable, receiver type)` of the method being visited.
+    receiver: Option<(String, String)>,
     deferred_calls: Vec<(NodeId, String, u32)>,
     deferred_uses: Vec<(NodeId, String)>,
     deferred_implements: Vec<(NodeId, String)>,
@@ -156,6 +160,8 @@ impl<'src> FileVisitor<'src> {
             edges: Vec::new(),
             type_index: HashMap::new(),
             fn_index: HashMap::new(),
+            methods: OwnedMethods::default(),
+            receiver: None,
             deferred_calls: Vec::new(),
             deferred_uses: Vec::new(),
             deferred_implements: Vec::new(),
@@ -234,12 +240,6 @@ impl<'src> FileVisitor<'src> {
         for child in children {
             match child.kind() {
                 "function_declaration" => {
-                    if let Some(name_node) = child.child_by_field_name("name") {
-                        let name = self.text(name_node).to_owned();
-                        self.fn_index.entry(name).or_default();
-                    }
-                }
-                "method_declaration" => {
                     if let Some(name_node) = child.child_by_field_name("name") {
                         let name = self.text(name_node).to_owned();
                         self.fn_index.entry(name).or_default();
@@ -341,10 +341,12 @@ impl<'src> FileVisitor<'src> {
 
         let container_id = scope.first().and_then(|t| self.type_index.get(t).cloned());
         let id = self
-            .fn_index
-            .get(&name)
+            .methods
+            .define(scope.first().map(String::as_str), &name);
+        let receiver = scope
+            .first()
             .cloned()
-            .unwrap_or_else(NodeId::new);
+            .and_then(|owner| Some((self.receiver_name(node)?, owner)));
         let mut graph_node = self.make_node(id.clone(), NodeKind::Method, name, &scope, node);
 
         if let Some(body) = node.child_by_field_name("body") {
@@ -369,9 +371,37 @@ impl<'src> FileVisitor<'src> {
 
         if let Some(body) = node.child_by_field_name("body") {
             self.local_names = self.declared_names(node);
+            self.receiver = receiver;
             self.collect_calls(body, &id);
+            self.receiver = None;
             self.local_names.clear();
         }
+    }
+
+    /// Receiver variable of `func (r *T) M()`; `None` for `func (*T) M()`.
+    fn receiver_name(&self, method_node: TsNode<'_>) -> Option<String> {
+        let recv = method_node.child_by_field_name("receiver")?;
+        let mut cursor = recv.walk();
+        let param = recv
+            .named_children(&mut cursor)
+            .find(|param| param.kind() == "parameter_declaration")?;
+        let name = param.child_by_field_name("name")?;
+        Some(self.text(name).to_owned())
+    }
+
+    /// Owner type when `call_expr` is `r.M()` on the current method's receiver.
+    fn receiver_call_owner(&self, call_expr: TsNode<'_>) -> Option<String> {
+        let (var, owner) = self.receiver.as_ref()?;
+        let func = call_expr.child_by_field_name("function")?;
+        let operand = func.child_by_field_name("operand")?;
+        (func.kind() == "selector_expression"
+            && operand.kind() == "identifier"
+            && self.text(operand) == var)
+            .then(|| owner.clone())
+    }
+
+    fn resolve_receiver_calls(&mut self) {
+        std::mem::take(&mut self.methods).resolve_into(&mut self.edges, &mut self.deferred_calls);
     }
 
     /// Extract the receiver type name from `func (r *ReceiverType) MethodName()`.
@@ -792,7 +822,15 @@ impl<'src> FileVisitor<'src> {
             if child.kind() == "call_expression" {
                 if let Some(callee) = self.callee_name(child) {
                     let line = child.start_position().row as u32 + 1;
-                    self.record_call(caller_id.clone(), callee, line);
+                    if let Some(owner) = self.receiver_call_owner(child) {
+                        self.methods
+                            .receiver_call(caller_id.clone(), &owner, callee, line);
+                    } else {
+                        let bare = child
+                            .child_by_field_name("function")
+                            .is_some_and(|func| func.kind() == "identifier");
+                        self.record_call(caller_id.clone(), callee, line, bare);
+                    }
                 }
                 if let Some(args) = child.child_by_field_name("arguments") {
                     self.collect_calls(args, caller_id);
@@ -883,11 +921,15 @@ impl<'src> FileVisitor<'src> {
         }
     }
 
-    fn record_call(&mut self, caller_id: NodeId, callee_name: String, line: u32) {
+    fn record_call(&mut self, caller_id: NodeId, callee_name: String, line: u32, bare: bool) {
         if callee_name.is_empty() {
             return;
         }
-        if let Some(callee_id) = self.fn_index.get(&callee_name).cloned() {
+        // Selector calls (`x.M()`) never bind by bare name to a package function.
+        let local = bare
+            .then(|| self.fn_index.get(&callee_name).cloned())
+            .flatten();
+        if let Some(callee_id) = local {
             self.edges.push(Edge::call(caller_id, callee_id, line));
         } else {
             self.deferred_calls.push((caller_id, callee_name, line));

@@ -10,7 +10,7 @@ use gitcortex_core::{
 };
 use tree_sitter::{Node as TsNode, Parser};
 
-use super::{capture_definition, LanguageParser, ParseResult};
+use super::{capture_definition, LanguageParser, OwnedMethods, ParseResult};
 
 pub struct JavaParser {
     language: tree_sitter::Language,
@@ -54,6 +54,7 @@ impl LanguageParser for JavaParser {
         let mut visitor = FileVisitor::new(path, source);
         visitor.collect_names(tree.root_node());
         visitor.visit_program(tree.root_node());
+        visitor.resolve_receiver_calls();
         visitor.collect_imports(tree.root_node());
 
         Ok(ParseResult {
@@ -82,8 +83,9 @@ struct FileVisitor<'src> {
     edges: Vec<Edge>,
     /// class/interface/enum name → NodeId
     type_index: HashMap<String, NodeId>,
-    /// method name → NodeId
-    fn_index: HashMap<String, NodeId>,
+    methods: OwnedMethods,
+    /// Qualified type of the method whose body is being visited.
+    method_owner: Option<String>,
     deferred_calls: Vec<(NodeId, String, u32)>,
     deferred_uses: Vec<(NodeId, String)>,
     deferred_implements: Vec<(NodeId, String)>,
@@ -128,7 +130,8 @@ impl<'src> FileVisitor<'src> {
             nodes,
             edges: Vec::new(),
             type_index: HashMap::new(),
-            fn_index: HashMap::new(),
+            methods: OwnedMethods::default(),
+            method_owner: None,
             deferred_calls: Vec::new(),
             deferred_uses: Vec::new(),
             deferred_implements: Vec::new(),
@@ -607,17 +610,11 @@ impl<'src> FileVisitor<'src> {
             return;
         };
         let name = self.text(name_node).to_owned();
-        let id = self
-            .fn_index
-            .get(&name)
-            .cloned()
-            .unwrap_or_else(NodeId::new);
-        // Register this method in fn_index so later method bodies in the same
-        // file resolve calls intra-file via `record_call`'s fn_index lookup.
-        // Without this, every intra-file Java call gets pushed onto
-        // `deferred_calls` and is later matched across all languages by
-        // name, producing spurious cross-language edges.
-        self.fn_index.insert(name.clone(), id.clone());
+        let owner = scope.join(".");
+        let arity = node
+            .child_by_field_name("parameters")
+            .and_then(Self::fixed_arity);
+        let id = self.methods.define_with_arity(Some(&owner), &name, arity);
         let kind = if node.kind() == "constructor_declaration" {
             NodeKind::Function
         } else {
@@ -676,7 +673,9 @@ impl<'src> FileVisitor<'src> {
 
         // Calls in the method body
         if let Some(body) = node.child_by_field_name("body") {
+            let saved_owner = self.method_owner.replace(owner);
             self.collect_calls(body, &id);
+            self.method_owner = saved_owner;
         }
     }
 
@@ -876,16 +875,47 @@ impl<'src> FileVisitor<'src> {
                 "method_invocation" | "object_creation_expression" => {
                     if let Some(callee) = self.callee_name(child) {
                         let line = child.start_position().row as u32 + 1;
-                        self.record_call(caller_id.clone(), callee, line);
+                        self.record_call(child, caller_id.clone(), callee, line);
                     }
                     // Recurse into arguments
                     if let Some(args) = child.child_by_field_name("arguments") {
                         self.collect_calls(args, caller_id);
                     }
                 }
+                // Anonymous and local class bodies rebind `this` and bare calls.
+                "class_body" => {
+                    let saved_owner = self.method_owner.take();
+                    self.collect_calls(child, caller_id);
+                    self.method_owner = saved_owner;
+                }
                 _ => self.collect_calls(child, caller_id),
             }
         }
+    }
+
+    /// Parameter count, or `None` for varargs (any arity may match).
+    fn fixed_arity(params: TsNode<'_>) -> Option<usize> {
+        let mut cursor = params.walk();
+        let mut count = 0;
+        for param in params.named_children(&mut cursor) {
+            match param.kind() {
+                "spread_parameter" => return None,
+                "formal_parameter" => count += 1,
+                _ => {}
+            }
+        }
+        Some(count)
+    }
+
+    /// Argument count of a call, ignoring comments.
+    fn call_arity(call_expr: TsNode<'_>) -> Option<usize> {
+        let args = call_expr.child_by_field_name("arguments")?;
+        let mut cursor = args.walk();
+        let count = args
+            .named_children(&mut cursor)
+            .filter(|arg| !arg.kind().ends_with("comment"))
+            .count();
+        Some(count)
     }
 
     fn callee_name(&self, call_expr: TsNode<'_>) -> Option<String> {
@@ -910,15 +940,40 @@ impl<'src> FileVisitor<'src> {
         }
     }
 
-    fn record_call(&mut self, caller_id: NodeId, callee_name: String, line: u32) {
+    /// `m()` / `this.m()` bind to the enclosing type's method and `new T()` to
+    /// T's constructor; calls on any other receiver stay deferred.
+    fn record_call(
+        &mut self,
+        call_expr: TsNode<'_>,
+        caller_id: NodeId,
+        callee_name: String,
+        line: u32,
+    ) {
         if callee_name.is_empty() {
             return;
         }
-        if let Some(callee_id) = self.fn_index.get(&callee_name).cloned() {
-            self.edges.push(Edge::call(caller_id, callee_id, line));
-        } else {
-            self.deferred_calls.push((caller_id, callee_name, line));
+        let owner = match call_expr.kind() {
+            "object_creation_expression" => Some(callee_name.clone()),
+            _ => match call_expr.child_by_field_name("object") {
+                None => self.method_owner.clone(),
+                Some(object) if object.kind() == "this" => self.method_owner.clone(),
+                Some(_) => None,
+            },
+        };
+        match owner {
+            Some(owner) => self.methods.receiver_call_with_arity(
+                caller_id,
+                &owner,
+                callee_name,
+                Self::call_arity(call_expr),
+                line,
+            ),
+            None => self.deferred_calls.push((caller_id, callee_name, line)),
         }
+    }
+
+    fn resolve_receiver_calls(&mut self) {
+        std::mem::take(&mut self.methods).resolve_into(&mut self.edges, &mut self.deferred_calls);
     }
 }
 

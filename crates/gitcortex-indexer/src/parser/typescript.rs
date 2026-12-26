@@ -14,7 +14,7 @@ use gitcortex_core::{
 };
 use tree_sitter::{Node as TsNode, Parser};
 
-use super::{capture_definition, LanguageParser, ParseResult};
+use super::{capture_definition, LanguageParser, OwnedMethods, ParseResult};
 
 // ── Public parser ─────────────────────────────────────────────────────────────
 
@@ -115,6 +115,7 @@ fn parse_source(
     let mut visitor = FileVisitor::new(path, source);
     visitor.collect_names(tree.root_node());
     visitor.visit_program(tree.root_node(), &[]);
+    visitor.resolve_receiver_calls();
     visitor.collect_imports(tree.root_node());
     if might_have_routes(source) {
         visitor.collect_routes(tree.root_node());
@@ -145,8 +146,11 @@ struct FileVisitor<'src> {
     edges: Vec<Edge>,
     /// class/interface/type name → NodeId
     type_index: HashMap<String, NodeId>,
-    /// function/method name → NodeId
+    /// free function name → NodeId
     fn_index: HashMap<String, NodeId>,
+    methods: OwnedMethods,
+    /// Qualified class of the method whose body is being visited.
+    method_owner: Option<String>,
     deferred_calls: Vec<(NodeId, String, u32)>,
     deferred_uses: Vec<(NodeId, String)>,
     deferred_implements: Vec<(NodeId, String)>,
@@ -190,6 +194,8 @@ impl<'src> FileVisitor<'src> {
             edges: Vec::new(),
             type_index: HashMap::new(),
             fn_index: HashMap::new(),
+            methods: OwnedMethods::default(),
+            method_owner: None,
             deferred_calls: Vec::new(),
             deferred_uses: Vec::new(),
             deferred_implements: Vec::new(),
@@ -448,11 +454,7 @@ impl<'src> FileVisitor<'src> {
         };
         let name = self.text(name_node).to_owned();
         let own_name = name.clone();
-        let id = self
-            .fn_index
-            .get(&name)
-            .cloned()
-            .unwrap_or_else(NodeId::new);
+        let id = self.free_function_id(scope, &name);
         let mut graph_node = self.make_node(id.clone(), kind, name, scope, node);
         if node.kind() == "generator_function_declaration" {
             graph_node.metadata.is_generator = true;
@@ -542,7 +544,7 @@ impl<'src> FileVisitor<'src> {
             for child in children {
                 match child.kind() {
                     "method_definition" | "abstract_method_signature" => {
-                        self.visit_method(child, &class_scope, id.clone());
+                        self.visit_method(child, &class_scope, id.clone(), true);
                     }
                     "public_field_definition" => {}
                     _ => {}
@@ -551,16 +553,21 @@ impl<'src> FileVisitor<'src> {
         }
     }
 
-    fn visit_method(&mut self, node: TsNode<'_>, scope: &[String], class_id: NodeId) {
+    fn visit_method(
+        &mut self,
+        node: TsNode<'_>,
+        scope: &[String],
+        class_id: NodeId,
+        in_class: bool,
+    ) {
         let Some(name_node) = node.child_by_field_name("name") else {
             return;
         };
         let name = self.text(name_node).to_owned();
-        let id = self
-            .fn_index
-            .get(&name)
-            .cloned()
-            .unwrap_or_else(NodeId::new);
+        // Interface signatures have no body to call into and their scope omits
+        // the interface name, so they are never receiver-call targets.
+        let owner = in_class.then(|| scope.join("."));
+        let id = self.methods.define(owner.as_deref(), &name);
         let mut graph_node = self.make_node(id.clone(), NodeKind::Method, name, scope, node);
         if let Some(body) = node.child_by_field_name("body") {
             graph_node.metadata.lld.complexity = Some(super::cyclomatic_complexity(
@@ -582,8 +589,14 @@ impl<'src> FileVisitor<'src> {
         self.extract_decorator_uses(node, &id);
 
         if let Some(body) = node.child_by_field_name("body") {
+            let saved_owner = std::mem::replace(&mut self.method_owner, owner);
             self.collect_calls(body, &id);
+            self.method_owner = saved_owner;
         }
+    }
+
+    fn resolve_receiver_calls(&mut self) {
+        std::mem::take(&mut self.methods).resolve_into(&mut self.edges, &mut self.deferred_calls);
     }
 
     fn visit_interface(&mut self, node: TsNode<'_>, scope: &[String]) {
@@ -611,7 +624,7 @@ impl<'src> FileVisitor<'src> {
                     child.kind(),
                     "method_signature" | "call_signature" | "construct_signature"
                 ) {
-                    self.visit_method(child, scope, id.clone());
+                    self.visit_method(child, scope, id.clone(), false);
                 }
             }
         }
@@ -724,11 +737,7 @@ impl<'src> FileVisitor<'src> {
 
             match value.kind() {
                 "arrow_function" | "function" | "function_expression" => {
-                    let id = self
-                        .fn_index
-                        .get(&name)
-                        .cloned()
-                        .unwrap_or_else(NodeId::new);
+                    let id = self.free_function_id(scope, &name);
                     let own_name = name.clone();
                     let graph_node =
                         self.make_node(id.clone(), NodeKind::Function, name, scope, value);
@@ -1018,15 +1027,52 @@ impl<'src> FileVisitor<'src> {
                 "call_expression" | "new_expression" => {
                     if let Some(callee) = self.callee_name(child) {
                         let line = child.start_position().row as u32 + 1;
-                        self.record_call(caller_id.clone(), callee, line);
+                        let func = child.child_by_field_name("function");
+                        let on_this = func
+                            .filter(|func| func.kind() == "member_expression")
+                            .and_then(|func| func.child_by_field_name("object"))
+                            .is_some_and(|object| object.kind() == "this");
+                        match self.method_owner.clone().filter(|_| on_this) {
+                            Some(owner) => {
+                                self.methods
+                                    .receiver_call(caller_id.clone(), &owner, callee, line)
+                            }
+                            None => {
+                                let bare = func.is_some_and(|func| func.kind() == "identifier");
+                                self.record_call(caller_id.clone(), callee, line, bare);
+                            }
+                        }
                     }
                     if let Some(args) = child.child_by_field_name("arguments") {
                         self.collect_calls(args, caller_id);
                     }
                 }
+                // Non-arrow functions and classes rebind `this`.
+                "function_declaration"
+                | "function_expression"
+                | "function"
+                | "generator_function"
+                | "generator_function_declaration"
+                | "method_definition"
+                | "class"
+                | "class_declaration" => {
+                    let saved_owner = self.method_owner.take();
+                    self.collect_calls(child, caller_id);
+                    self.method_owner = saved_owner;
+                }
                 _ => self.collect_calls(child, caller_id),
             }
         }
+    }
+
+    /// `fn_index` holds module-level functions only; nested or namespaced
+    /// functions get fresh IDs so they never share one with a top-level name.
+    fn free_function_id(&self, scope: &[String], name: &str) -> NodeId {
+        scope
+            .is_empty()
+            .then(|| self.fn_index.get(name).cloned())
+            .flatten()
+            .unwrap_or_default()
     }
 
     fn callee_name(&self, call_expr: TsNode<'_>) -> Option<String> {
@@ -1040,11 +1086,15 @@ impl<'src> FileVisitor<'src> {
         }
     }
 
-    fn record_call(&mut self, caller_id: NodeId, callee_name: String, line: u32) {
+    fn record_call(&mut self, caller_id: NodeId, callee_name: String, line: u32, bare: bool) {
         if callee_name.is_empty() {
             return;
         }
-        if let Some(callee_id) = self.fn_index.get(&callee_name).cloned() {
+        // Member calls (`x.m()`) never bind by bare name to a free function.
+        let local = bare
+            .then(|| self.fn_index.get(&callee_name).cloned())
+            .flatten();
+        if let Some(callee_id) = local {
             self.edges.push(Edge::call(caller_id, callee_id, line));
         } else {
             self.deferred_calls.push((caller_id, callee_name, line));
