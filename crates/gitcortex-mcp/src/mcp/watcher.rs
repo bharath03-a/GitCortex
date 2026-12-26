@@ -7,7 +7,7 @@ use std::sync::{
 use std::time::Duration;
 
 use gitcortex_core::store::GraphStore;
-use gitcortex_indexer::indexer::IncrementalIndexer;
+use gitcortex_indexer::indexer::{is_markdown, IncrementalIndexer};
 use gitcortex_store::kuzu::KuzuGraphStore;
 use notify::event::{EventKind, ModifyKind};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
@@ -1109,7 +1109,7 @@ fn apply_disk_batch_inner(
     let full_reconcile = mode == BatchMode::Reconcile;
     let rules_before = super::ignore_rules::rules_hash(root).ok();
     let indexer = IncrementalIndexer::new(root)?;
-    let (git_ignored, indexable) = split_git_ignored(root, paths)?;
+    let (excluded, indexable) = split_untracked_excluded(root, paths)?;
     // This tick's probe already bracketed the batch start. Never use an
     // earlier tick's clean result to certify a batch.
     let clean_before = match mode {
@@ -1119,11 +1119,10 @@ fn apply_disk_batch_inner(
             super::readiness::changed_sources(root)?.is_empty()
         }
     };
-    // Every path goes to the indexer, which drops nodes of files its rules now
-    // exclude; git-ignored files are never indexed, only removed.
+    // Excluded paths only contribute removals, including any prior overlay nodes.
     let diff = {
         let mut diff = indexer.index_files_from_disk(&indexable)?;
-        diff.removed_files.extend(git_ignored.iter().cloned());
+        diff.removed_files.extend(excluded.iter().cloned());
         diff
     };
     anyhow::ensure!(
@@ -1152,10 +1151,10 @@ fn apply_disk_batch_inner(
     if full_reconcile {
         store.set_index_derivation_version(branch, gitcortex_indexer::INDEX_DERIVATION_VERSION)?;
     }
-    // Drop snapshots for files that became untracked+git-ignored or excluded by
+    // Drop snapshots for files excluded by the untracked-file policy or by
     // `.gitcortex/ignore`, otherwise stale entries keep `snapshots.len()` out
     // of sync with `changed_after.len()` and block overlay certification.
-    for rel in &git_ignored {
+    for rel in &excluded {
         snapshots.remove(rel);
     }
     for (path, hash) in &diff.source_hashes {
@@ -1320,27 +1319,38 @@ pub(crate) fn sync_commit(
     Ok(())
 }
 
-/// Split `(untracked git-ignored repo-relative paths, other absolute paths)`.
-/// Status never reports untracked ignored files, so indexing them (`.venv/`,
-/// `.next/`) would leave overlay evidence that can never be certified. Tracked
-/// files stay indexed even when an ignore pattern matches them.
-fn split_git_ignored(
+/// Split untracked, excluded paths from paths to read from disk.
+fn split_untracked_excluded(
     root: &Path,
     paths: &[PathBuf],
 ) -> anyhow::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
     let repo = git2::Repository::open(root)?;
     let index = repo.index()?;
-    let mut ignored = Vec::new();
+    let mut excluded = Vec::new();
     let mut kept = Vec::new();
     for path in paths {
-        match path.strip_prefix(root) {
-            Ok(rel) if index.get_path(rel, 0).is_none() && repo.status_should_ignore(rel)? => {
-                ignored.push(rel.to_owned());
+        if let Ok(rel) = path.strip_prefix(root) {
+            if index.get_path(rel, 0).is_none()
+                && (is_markdown(rel) || repo.status_should_ignore(rel)?)
+            {
+                // A missing stage-0 entry can still be tracked in HEAD or in a conflict stage.
+                let exclude = match repo.status_file(rel) {
+                    Ok(status) => super::readiness::excludes_untracked_path(rel, status),
+                    Err(error) if error.code() == git2::ErrorCode::NotFound => true,
+                    Err(error) if error.code() == git2::ErrorCode::Ambiguous && path.is_dir() => {
+                        true
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                if exclude {
+                    excluded.push(rel.to_owned());
+                    continue;
+                }
             }
-            _ => kept.push(path.clone()),
         }
+        kept.push(path.clone());
     }
-    Ok((ignored, kept))
+    Ok((excluded, kept))
 }
 
 use super::readiness::snapshots_match_commit;

@@ -555,16 +555,9 @@ fn spawn_background_services(repo_root: &Path, handler: &GitCortexServer, gate: 
     // The watcher and semantic indexer run once per repository daemon, not once
     // per editor connection.
     let watch = handler.store_context();
-    let watch_branch = watch.branch;
-    let graph_revision = watch.graph_revision;
-    crate::mcp::watcher::spawn_file_watcher_with_pending(
-        repo_root.to_owned(),
-        watch.store,
-        watch_branch.clone(),
-        graph_revision.clone(),
-        watch.unhealthy,
-        watch.pending,
-    );
+    let watch_branch = watch.branch.clone();
+    let graph_revision = watch.graph_revision.clone();
+    watch.spawn(repo_root.to_owned());
 
     let (sem_arc, store_arc, default_branch) = handler.semantic_context();
     if !semantic_prewarm_enabled(
