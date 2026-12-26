@@ -714,3 +714,48 @@ fn find_callees_ambiguous_name_returns_candidates_and_stays_in_module() {
     let names: Vec<_> = callee_symbols(&r).into_iter().map(|(n, _)| n).collect();
     assert_eq!(names, ["alpha_end"]);
 }
+
+fn same_name_store() -> (tempfile::TempDir, KuzuGraphStore) {
+    let files: Vec<(&str, String)> = ["a", "b", "c"]
+        .iter()
+        .map(|m| {
+            (
+                *m,
+                format!("def go():\n    return 1\n\ndef call_{m}():\n    return go()\n"),
+            )
+        })
+        .map(|(m, body)| {
+            (
+                Box::leak(format!("pkg/{m}.py").into_boxed_str()) as &str,
+                body,
+            )
+        })
+        .collect();
+    build_store(&files)
+}
+
+#[test]
+fn deep_callers_report_truncation_when_seeds_exceed_cap() {
+    let _l = KUZU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_t, store) = same_name_store();
+    let full = store.find_callers_deep("main", "go", 1).expect("deep");
+    assert!(!full.truncated);
+    let mut names: Vec<_> = full.hops[0].iter().map(|n| n.name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["call_a", "call_b", "call_c"]);
+
+    let store = store.with_deep_limits(2, 10_000);
+    let cut = store.find_callers_deep("main", "go", 1).expect("deep");
+    assert!(cut.truncated, "dropping seeds must be signaled");
+    assert_eq!(cut.hops[0].len(), 2);
+}
+
+#[test]
+fn deep_callers_report_truncation_when_node_budget_exceeded() {
+    let _l = KUZU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_t, store) = same_name_store();
+    let store = store.with_deep_limits(100, 1);
+    let cut = store.find_callers_deep("main", "go", 2).expect("deep");
+    assert!(cut.truncated);
+    assert!(cut.hops.iter().map(Vec::len).sum::<usize>() <= 1);
+}

@@ -115,6 +115,8 @@ pub struct CallersDeep {
     pub hops: Vec<Vec<Node>>,
     /// Risk score derived from total affected count and depth reached.
     pub risk_level: &'static str,
+    /// A seed or node bound cut the search short; the hops are a lower bound.
+    pub truncated: bool,
 }
 
 /// Aggregate counts for a branch's graph, returned by `graph_stats`.

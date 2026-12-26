@@ -42,6 +42,7 @@ impl GraphStore for MemoryGraphStore {
         Ok(CallersDeep {
             hops: vec![],
             risk_level: "none",
+            truncated: false,
         })
     }
 
@@ -71,6 +72,7 @@ impl GraphStore for MemoryGraphStore {
         Ok(CallersDeep {
             hops: vec![],
             risk_level: "none",
+            truncated: false,
         })
     }
 

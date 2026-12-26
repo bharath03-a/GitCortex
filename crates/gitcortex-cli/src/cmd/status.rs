@@ -307,6 +307,7 @@ mod tests {
             Ok(CallersDeep {
                 hops: Vec::new(),
                 risk_level: "LOW",
+                truncated: false,
             })
         }
         fn symbol_context(
@@ -341,6 +342,7 @@ mod tests {
             Ok(CallersDeep {
                 hops: Vec::new(),
                 risk_level: "LOW",
+                truncated: false,
             })
         }
         fn find_implementors(
