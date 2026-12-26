@@ -86,6 +86,7 @@ pub fn run(branch_switch: bool) -> Result<()> {
         .then(|| due_branch_gc_inventory(&repo_root))
         .flatten();
     let mut store = KuzuGraphStore::open(&repo_root).context("failed to open graph store")?;
+    store.check_graph_readable(&branch)?;
 
     if branch_switch {
         maybe_run_daily_branch_gc(&repo_root, &mut store, gc_inventory.as_ref());

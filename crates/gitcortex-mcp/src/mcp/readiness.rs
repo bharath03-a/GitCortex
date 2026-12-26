@@ -9,7 +9,9 @@ use std::{
 };
 
 use gitcortex_core::store::GraphStore;
-use gitcortex_store::branch::{last_sha_path, sanitize, storage_repo_id};
+use gitcortex_store::branch::{
+    interrupted_mutation_action, last_sha_path, sanitize, storage_repo_id,
+};
 use serde::{Deserialize, Serialize};
 
 use super::helpers::detect_current_branch;
@@ -48,7 +50,7 @@ pub struct IndexReadiness {
     pub indexed_revision: Option<String>,
     pub working_tree_verified: bool,
     pub next_action: String,
-    /// Machine-readable cause of a `degraded` state.
+    /// Machine-readable cause when available.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<&'static str>,
     /// The graph matches HEAD and uncommitted edits are the sole problem.
@@ -297,6 +299,9 @@ pub fn inspect_with_pending(
     branch: &str,
     events_pending: bool,
 ) -> IndexReadiness {
+    if let Some(state) = mutation_readiness(store, branch) {
+        return state;
+    }
     let checkout_branch = detect_current_branch(root);
     let checkout_revision = git(root, &["rev-parse", "--verify", "HEAD"]);
     // Git shortens the checked-out `main` to `heads/main` when a tag shares
@@ -424,6 +429,30 @@ pub(crate) fn without_evidence(
     }
 }
 
+impl IndexReadiness {
+    pub fn mutation_unavailable(&self) -> bool {
+        matches!(
+            self.reason,
+            Some("interrupted_mutation" | "mutation_marker_unavailable")
+        )
+    }
+}
+
+pub(crate) fn mutation_readiness(store: &dyn GraphStore, branch: &str) -> Option<IndexReadiness> {
+    let (reason, action) = match store.mutation_interrupted(branch) {
+        Ok(false) => return None,
+        Ok(true) => ("interrupted_mutation", interrupted_mutation_action(branch)),
+        Err(error) => (
+            "mutation_marker_unavailable",
+            format!("Could not verify the graph mutation marker: {error}. Check store access and run gcx init."),
+        ),
+    };
+    Some(IndexReadiness {
+        reason: Some(reason),
+        ..without_evidence("unavailable", branch, action)
+    })
+}
+
 /// Readiness while another writer holds the store: no graph evidence, but the
 /// requested branch's commit is still resolved from Git.
 pub(crate) fn store_busy(root: &Path, branch: &str) -> IndexReadiness {
@@ -439,6 +468,12 @@ pub(crate) fn store_busy(root: &Path, branch: &str) -> IndexReadiness {
 
 /// Inspect commit evidence without consulting a checkout or HEAD.
 pub fn inspect_commit(store: &dyn GraphStore, key: &str, sha: &str) -> IndexReadiness {
+    if let Some(state) = mutation_readiness(store, key) {
+        return IndexReadiness {
+            target_revision: Some(sha.to_owned()),
+            ..state
+        };
+    }
     let indexed = store.last_indexed_sha(key);
     let dirty = store.working_tree_dirty(key);
     let outdated = super::derivation::outdated(store, key);

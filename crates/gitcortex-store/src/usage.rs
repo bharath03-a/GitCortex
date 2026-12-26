@@ -99,6 +99,7 @@ fn classify_top_level_file(file_name: &str) -> EntryClass {
             for suffix in [
                 ".sha",
                 ".dirty",
+                ".mutating",
                 ".overlay",
                 ".ignore",
                 ".epoch",

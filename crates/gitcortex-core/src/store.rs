@@ -155,6 +155,13 @@ pub trait GraphStore: Send + Sync {
     /// Apply an incremental diff to the named branch's graph.
     fn apply_diff(&mut self, branch: &str, diff: &GraphDiff) -> Result<()>;
 
+    /// Replace an interrupted branch graph from a complete index.
+    fn rebuild_interrupted_graph(&mut self, _branch: &str, _diff: &GraphDiff) -> Result<()> {
+        Err(crate::error::GitCortexError::Store(
+            "interrupted graph recovery is unsupported by this backend".to_owned(),
+        ))
+    }
+
     // ── Read operations ──────────────────────────────────────────────────────
 
     /// Find all nodes matching `name` on `branch`.
@@ -764,6 +771,11 @@ pub trait GraphStore: Send + Sync {
     }
 
     // ── Indexing state ───────────────────────────────────────────────────────
+
+    /// Whether a graph mutation started but did not finish successfully.
+    fn mutation_interrupted(&self, _branch: &str) -> Result<bool> {
+        Ok(false)
+    }
 
     /// Last commit SHA successfully indexed for `branch`. `None` if the branch
     /// has never been indexed.

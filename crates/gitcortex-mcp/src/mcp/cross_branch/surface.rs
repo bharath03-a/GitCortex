@@ -131,7 +131,7 @@ pub fn review_cross_branch(
 /// the store, so snapshots that are not ready defer to `RECOVERY`.
 fn snapshot_readiness(store: &dyn GraphStore, sha: &str) -> IndexReadiness {
     let readiness = inspect_commit(store, sha, sha);
-    if readiness.state == "ready" {
+    if readiness.state == "ready" || readiness.mutation_unavailable() {
         return readiness;
     }
     IndexReadiness {

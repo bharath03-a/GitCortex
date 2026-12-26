@@ -6,7 +6,7 @@ use gitcortex_core::{
     store::GraphStore,
 };
 
-use super::{KuzuGraphStore, FAIL_RECONCILE_AFTER_CLEAR};
+use super::{KuzuGraphStore, FAIL_RECONCILE_AFTER_CLEAR, FAULT_POINT};
 use crate::branch;
 
 fn func(name: &str, file: &str, line: u32) -> Node {
@@ -137,17 +137,33 @@ fn reconcile_failure_rolls_back_the_edge_transaction_and_keeps_last_sha() {
         FAIL_RECONCILE_AFTER_CLEAR.with(|f| f.set(false));
         assert!(failed.is_err(), "injected reconcile failure must surface");
 
-        // The clear already ran when the failure hit; rollback restores the
-        // cleared edge and drops the new caller's fact and edges.
-        assert_eq!(calls(&store), before);
+        assert!(store.list_all_edges("main").is_err());
+        // Check the rollback directly, behind the public read gate.
+        let conn = store.conn().expect("connect");
+        let rows: Vec<_> = conn
+            .query(
+                "MATCH (s:main_nodes)-[e:main_edges]->(d:main_nodes) WHERE e.kind = 'calls' \
+                 RETURN s.qualified_name, d.qualified_name, e.line",
+            )
+            .expect("read rolled back edges")
+            .collect();
+        assert_eq!(
+            rows,
+            vec![vec![
+                kuzu::Value::String("crate::login".into()),
+                kuzu::Value::String("crate::validate".into()),
+                kuzu::Value::Int64(2),
+            ]]
+        );
+        drop(conn);
         assert_eq!(
             store.last_indexed_sha("main").expect("sha").as_deref(),
             Some("base-sha")
         );
 
-        // Recovery path for a failed apply (dirty key → full rebuild) converges
-        // on the same graph as a clean index.
-        store.apply_diff("main", &fx.rebuild()).expect("rebuild");
+        store
+            .rebuild_interrupted_graph("main", &fx.rebuild())
+            .expect("rebuild");
         let mut clean = KuzuGraphStore::open_for_init(clean_dir.path()).expect("open clean");
         clean.apply_diff("main", &fx.base()).expect("clean base");
         clean
@@ -159,4 +175,138 @@ fn reconcile_failure_rolls_back_the_edge_transaction_and_keeps_last_sha() {
     }
     wipe(dir.path());
     wipe(clean_dir.path());
+}
+
+fn marker_present(store: &KuzuGraphStore) -> bool {
+    branch::mutation_marker_path(store.repo_id(), "main").exists()
+}
+
+fn with_fault<T>(point: &'static str, run: impl FnOnce() -> T) -> T {
+    FAULT_POINT.with(|f| f.set(Some(point)));
+    let out = run();
+    FAULT_POINT.with(|f| f.set(None));
+    out
+}
+
+#[test]
+fn pre_write_failure_leaves_no_marker() {
+    let _root = super::schema_cache_tests::StoreRoot::new();
+    let fx = Fixture::new();
+    let dir = tempfile::tempdir().expect("tempdir");
+    {
+        let mut store = KuzuGraphStore::open_for_init(dir.path()).expect("open");
+        let failed = with_fault("before_write", || store.apply_diff("main", &fx.base()));
+        assert!(failed.is_err());
+        assert!(!marker_present(&store), "no write happened");
+        store.list_all_nodes("main").expect("graph stays readable");
+        store.apply_diff("main", &fx.base()).expect("retry works");
+    }
+    wipe(dir.path());
+}
+
+#[test]
+fn clean_first_transaction_rollback_leaves_no_marker() {
+    let _root = super::schema_cache_tests::StoreRoot::new();
+    let fx = Fixture::new();
+    let dir = tempfile::tempdir().expect("tempdir");
+    {
+        let mut store = KuzuGraphStore::open_for_init(dir.path()).expect("open");
+        store.apply_diff("main", &fx.base()).expect("base");
+        let failed = with_fault("after_tx1_begin", || store.apply_diff("main", &fx.change()));
+        assert!(failed.is_err());
+        assert!(!marker_present(&store), "deletes were rolled back");
+        assert_eq!(store.list_all_nodes("main").expect("readable").len(), 2);
+    }
+    wipe(dir.path());
+}
+
+#[test]
+fn marker_sync_failure_removes_the_new_marker() {
+    let _root = super::schema_cache_tests::StoreRoot::new();
+    let fx = Fixture::new();
+    let dir = tempfile::tempdir().expect("tempdir");
+    {
+        let mut store = KuzuGraphStore::open_for_init(dir.path()).expect("open");
+        branch::FAIL_MARKER_SYNC.with(|f| f.set(true));
+        let failed = store.apply_diff("main", &fx.base());
+        branch::FAIL_MARKER_SYNC.with(|f| f.set(false));
+        assert!(failed.is_err());
+        assert!(!marker_present(&store));
+        store.apply_diff("main", &fx.base()).expect("retry works");
+    }
+    wipe(dir.path());
+}
+
+#[test]
+fn post_commit_epoch_failure_clears_marker_and_surfaces_error() {
+    let _root = super::schema_cache_tests::StoreRoot::new();
+    let fx = Fixture::new();
+    let dir = tempfile::tempdir().expect("tempdir");
+    {
+        let mut store = KuzuGraphStore::open_for_init(dir.path()).expect("open");
+        store.apply_diff("main", &fx.base()).expect("base");
+        let epoch = branch::mutation_epoch_path(store.repo_id(), "main");
+        std::fs::remove_file(&epoch).expect("drop epoch");
+        std::fs::create_dir(&epoch).expect("block epoch");
+        let failed = store.apply_diff("main", &fx.change());
+        std::fs::remove_dir(&epoch).expect("unblock epoch");
+        assert!(failed.is_err(), "epoch failure must surface");
+        assert!(!marker_present(&store), "graph was committed");
+        assert_eq!(store.list_all_nodes("main").expect("readable").len(), 4);
+    }
+    wipe(dir.path());
+}
+
+#[test]
+fn every_read_refuses_an_interrupted_graph() {
+    let _root = super::schema_cache_tests::StoreRoot::new();
+    let fx = Fixture::new();
+    let dir = tempfile::tempdir().expect("tempdir");
+    {
+        let mut store = KuzuGraphStore::open_for_init(dir.path()).expect("open");
+        store.apply_diff("main", &fx.base()).expect("base");
+        std::fs::write(branch::mutation_marker_path(store.repo_id(), "main"), b"").expect("mark");
+        let b = "main";
+        let ids = vec![fx.auth.id.as_str()];
+        let refused = [
+            ("find_callees", store.find_callees(b, "login", 1).is_err()),
+            ("find_callees_0", store.find_callees(b, "login", 0).is_err()),
+            (
+                "callers_deep_0",
+                store.find_callers_deep(b, "validate", 0).is_err(),
+            ),
+            (
+                "callers_deep_1",
+                store.find_callers_deep(b, "validate", 1).is_err(),
+            ),
+            ("get_nodes_empty", store.get_nodes_by_ids(b, &[]).is_err()),
+            ("get_nodes", store.get_nodes_by_ids(b, &ids).is_err()),
+            ("lookup", store.lookup_symbol(b, "login", false).is_err()),
+            ("callers", store.find_callers(b, "validate").is_err()),
+            (
+                "definitions",
+                store.list_definitions(b, Path::new("src/auth.rs")).is_err(),
+            ),
+            ("all_nodes", store.list_all_nodes(b).is_err()),
+            ("all_edges", store.list_all_edges(b).is_err()),
+            ("stats", store.graph_stats(b).is_err()),
+            ("search", store.search_nodes(b, "login", 5).is_err()),
+            ("implementors", store.find_implementors(b, "T").is_err()),
+            ("importers", store.find_importers(b, "x").is_err()),
+            ("call_sites", store.find_call_sites(b, "validate").is_err()),
+            ("unused", store.find_unused_symbols(b, None).is_err()),
+            ("nodes_page", store.list_nodes_page(b, 0, 10).is_err()),
+            ("edges_page", store.list_edges_page(b, 0, 10).is_err()),
+            ("has_tables", store.has_branch_tables(b).is_err()),
+            ("source_paths", store.indexed_source_paths(b).is_err()),
+            ("ref_facts", store.list_reference_facts(b).is_err()),
+        ];
+        let open: Vec<_> = refused
+            .iter()
+            .filter(|(_, r)| !r)
+            .map(|(n, _)| *n)
+            .collect();
+        assert!(open.is_empty(), "reads bypass the gate: {open:?}");
+    }
+    wipe(dir.path());
 }
