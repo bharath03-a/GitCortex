@@ -3470,6 +3470,7 @@ impl GraphStore for KuzuGraphStore {
         include_inferred: bool,
     ) -> Result<gitcortex_core::store::TracePathOutcome> {
         use gitcortex_core::store::{TracePathOutcome, TRACE_PATH_MAX_HOPS};
+        self.ensure_branch(branch)?;
         let passes: &[bool] = if include_inferred {
             &[false, true]
         } else {
