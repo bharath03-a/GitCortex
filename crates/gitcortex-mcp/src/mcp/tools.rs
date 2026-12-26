@@ -31,10 +31,7 @@ pub enum SemanticState {
 use rmcp::{
     handler::server::router::tool::ToolRouter,
     handler::server::wrapper::Parameters,
-    model::{
-        CallToolResult, Content, GetPromptRequestParams, GetPromptResult, ListPromptsResult,
-        PaginatedRequestParams, PromptMessage, PromptMessageRole,
-    },
+    model::{CallToolResult, ContentBlock, GetPromptResult, PromptMessage, Role},
     prompt, prompt_handler, prompt_router,
     service::RequestContext,
     tool, tool_handler, tool_router, RoleServer,
@@ -234,7 +231,7 @@ impl GitCortexServer {
         match self.store.try_lock() {
             Ok(guard) => Ok(guard),
             Err(std::sync::TryLockError::Poisoned(_)) => {
-                Err(CallToolResult::error(vec![Content::text(
+                Err(CallToolResult::error(vec![ContentBlock::text(
                     "store mutex poisoned",
                 )]))
             }
@@ -493,7 +490,9 @@ impl GitCortexServer {
         let fuzzy = p.fuzzy.unwrap_or(false);
         let store = match self.store.lock() {
             Ok(g) => g,
-            Err(_) => return CallToolResult::error(vec![Content::text("store mutex poisoned")]),
+            Err(_) => {
+                return CallToolResult::error(vec![ContentBlock::text("store mutex poisoned")])
+            }
         };
         let nodes = if !fuzzy && (p.name.contains("::") || p.name.contains('.')) {
             store.search_nodes(&branch, &p.name, 50).map(|nodes| {
@@ -528,7 +527,7 @@ impl GitCortexServer {
                 let (items, _) = self.budget_items(items);
                 CallToolResult::structured(json!(items))
             }
-            Err(e) => CallToolResult::error(vec![Content::text(format!("query failed: {e}"))]),
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("query failed: {e}"))]),
         }
     }
 
@@ -543,7 +542,9 @@ impl GitCortexServer {
         let branch = self.resolve_branch(p.branch.as_deref());
         let store = match self.store.lock() {
             Ok(g) => g,
-            Err(_) => return CallToolResult::error(vec![Content::text("store mutex poisoned")]),
+            Err(_) => {
+                return CallToolResult::error(vec![ContentBlock::text("store mutex poisoned")])
+            }
         };
         let options = super::agent::AgentQueryOptions {
             limit: 25,
@@ -557,7 +558,7 @@ impl GitCortexServer {
             options,
         ) {
             Ok(response) => CallToolResult::structured(json!(response)),
-            Err(e) => CallToolResult::error(vec![Content::text(format!("query failed: {e}"))]),
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("query failed: {e}"))]),
         }
     }
 
@@ -575,7 +576,9 @@ impl GitCortexServer {
         let branch = self.resolve_branch(p.branch.as_deref());
         let store = match self.store.lock() {
             Ok(g) => g,
-            Err(_) => return CallToolResult::error(vec![Content::text("store mutex poisoned")]),
+            Err(_) => {
+                return CallToolResult::error(vec![ContentBlock::text("store mutex poisoned")])
+            }
         };
         let options = super::agent::AgentQueryOptions {
             limit: 25,
@@ -589,7 +592,7 @@ impl GitCortexServer {
             options,
         ) {
             Ok(response) => CallToolResult::structured(json!(response)),
-            Err(e) => CallToolResult::error(vec![Content::text(format!("query failed: {e}"))]),
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("query failed: {e}"))]),
         }
     }
 
@@ -603,7 +606,9 @@ impl GitCortexServer {
         let branch = self.resolve_branch(p.branch.as_deref());
         let store = match self.store.lock() {
             Ok(g) => g,
-            Err(_) => return CallToolResult::error(vec![Content::text("store mutex poisoned")]),
+            Err(_) => {
+                return CallToolResult::error(vec![ContentBlock::text("store mutex poisoned")])
+            }
         };
         let options = super::agent::AgentQueryOptions {
             limit: 25,
@@ -611,7 +616,7 @@ impl GitCortexServer {
         };
         match super::agent::symbol_context(&*store, &branch, &p.name, options) {
             Ok(response) => CallToolResult::structured(json!(response)),
-            Err(e) => CallToolResult::error(vec![Content::text(format!("query failed: {e}"))]),
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("query failed: {e}"))]),
         }
     }
 
@@ -623,7 +628,9 @@ impl GitCortexServer {
         let branch = self.resolve_branch(p.branch.as_deref());
         let store = match self.store.lock() {
             Ok(g) => g,
-            Err(_) => return CallToolResult::error(vec![Content::text("store mutex poisoned")]),
+            Err(_) => {
+                return CallToolResult::error(vec![ContentBlock::text("store mutex poisoned")])
+            }
         };
         match store.list_definitions(&branch, Path::new(&p.file)) {
             Ok(nodes) => {
@@ -645,7 +652,7 @@ impl GitCortexServer {
                 let (items, _) = self.budget_items(items);
                 CallToolResult::structured(json!(items))
             }
-            Err(e) => CallToolResult::error(vec![Content::text(format!("query failed: {e}"))]),
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("query failed: {e}"))]),
         }
     }
 
@@ -675,7 +682,7 @@ impl GitCortexServer {
                     "edges_by_kind": to_obj(&stats.edges_by_kind),
                 }))
             }
-            Err(e) => CallToolResult::error(vec![Content::text(format!("query failed: {e}"))]),
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("query failed: {e}"))]),
         }
     }
 
@@ -690,7 +697,7 @@ impl GitCortexServer {
         let kind = p.kind.as_deref().and_then(parse_node_kind);
         // Reject an unknown kind string rather than silently ignoring it.
         if p.kind.is_some() && kind.is_none() {
-            return CallToolResult::error(vec![Content::text(format!(
+            return CallToolResult::error(vec![ContentBlock::text(format!(
                 "unknown kind '{}'. Valid: function, method, struct, enum, trait, \
                  interface, type_alias, property, constant, macro, annotation, \
                  enum_member, module, file, folder, route",
@@ -699,7 +706,7 @@ impl GitCortexServer {
         }
         let visibility = p.visibility.as_deref().and_then(parse_visibility);
         if p.visibility.is_some() && visibility.is_none() {
-            return CallToolResult::error(vec![Content::text(
+            return CallToolResult::error(vec![ContentBlock::text(
                 "unknown visibility. Valid: pub, pub_crate, private".to_owned(),
             )]);
         }
@@ -715,7 +722,7 @@ impl GitCortexServer {
         };
 
         if filter.is_empty() {
-            return CallToolResult::error(vec![Content::text(
+            return CallToolResult::error(vec![ContentBlock::text(
                 "ast_search needs at least one filter (kind, is_async, visibility, \
                  complexity bound, name_contains, or annotation)"
                     .to_owned(),
@@ -724,7 +731,9 @@ impl GitCortexServer {
 
         let store = match self.store.lock() {
             Ok(g) => g,
-            Err(_) => return CallToolResult::error(vec![Content::text("store mutex poisoned")]),
+            Err(_) => {
+                return CallToolResult::error(vec![ContentBlock::text("store mutex poisoned")])
+            }
         };
         match store.search_by_attributes(&branch, &filter, limit) {
             Ok(nodes) => {
@@ -752,7 +761,7 @@ impl GitCortexServer {
                     "truncated": truncated,
                 }))
             }
-            Err(e) => CallToolResult::error(vec![Content::text(format!("query failed: {e}"))]),
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("query failed: {e}"))]),
         }
     }
 
@@ -763,7 +772,9 @@ impl GitCortexServer {
     fn branch_diff_graph(&self, Parameters(p): Parameters<BranchDiffParams>) -> CallToolResult {
         let store = match self.store.lock() {
             Ok(g) => g,
-            Err(_) => return CallToolResult::error(vec![Content::text("store mutex poisoned")]),
+            Err(_) => {
+                return CallToolResult::error(vec![ContentBlock::text("store mutex poisoned")])
+            }
         };
         match store.branch_diff(&p.from_branch, &p.to_branch) {
             Ok(diff) => {
@@ -784,7 +795,7 @@ impl GitCortexServer {
                 let from_nodes = match store.list_all_nodes(&p.from_branch) {
                     Ok(n) => n,
                     Err(e) => {
-                        return CallToolResult::error(vec![Content::text(format!(
+                        return CallToolResult::error(vec![ContentBlock::text(format!(
                             "failed to list nodes on from_branch: {e}"
                         ))])
                     }
@@ -812,7 +823,7 @@ impl GitCortexServer {
                     "removed_nodes": removed,
                 }))
             }
-            Err(e) => CallToolResult::error(vec![Content::text(format!("query failed: {e}"))]),
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("query failed: {e}"))]),
         }
     }
 
@@ -823,7 +834,7 @@ impl GitCortexServer {
         let server = self.clone();
         match tokio::task::spawn_blocking(move || server.blast_radius_inner(p)).await {
             Ok(result) => result,
-            Err(_) => CallToolResult::error(vec![Content::text("Blast radius task failed.")]),
+            Err(_) => CallToolResult::error(vec![ContentBlock::text("Blast radius task failed.")]),
         }
     }
 
@@ -834,16 +845,16 @@ impl GitCortexServer {
             (Ok(base), Ok(head)) => (base, head),
             (Err(err @ (RevisionError::Ambiguous(_) | RevisionError::Unsupported(_))), _)
             | (_, Err(err @ (RevisionError::Ambiguous(_) | RevisionError::Unsupported(_)))) => {
-                return CallToolResult::error(vec![Content::text(format!("{err}."))])
+                return CallToolResult::error(vec![ContentBlock::text(format!("{err}."))])
             }
             _ => {
-                return CallToolResult::error(vec![Content::text(
+                return CallToolResult::error(vec![ContentBlock::text(
                     "Invalid Git base or head revision.",
                 )])
             }
         };
         let Ok(store) = self.store.lock() else {
-            return CallToolResult::error(vec![Content::text("Graph store unavailable.")]);
+            return CallToolResult::error(vec![ContentBlock::text("Graph store unavailable.")]);
         };
         let base_index = super::readiness::inspect_commit(&*store, &base, &base);
         let head_index = super::readiness::inspect_commit(&*store, &head, &head);
@@ -856,14 +867,14 @@ impl GitCortexServer {
 
         let impact = match super::impact::analyze(&*store, &base, &head, p.depth.unwrap_or(2)) {
             Ok(impact) => impact,
-            Err(err) => return CallToolResult::error(vec![Content::text(err.to_string())]),
+            Err(err) => return CallToolResult::error(vec![ContentBlock::text(err.to_string())]),
         };
         let changed = &impact.changed;
         let coverage =
             match super::coverage::Coverage::between(&self.repo_root, &base, &head, changed) {
                 Ok(coverage) => coverage,
                 Err(err) => {
-                    return CallToolResult::error(vec![Content::text(format!(
+                    return CallToolResult::error(vec![ContentBlock::text(format!(
                         "comparing changed files failed: {err}"
                     ))])
                 }
@@ -899,7 +910,7 @@ impl GitCortexServer {
         match tokio::task::spawn_blocking(move || server.review_cross_branch_inner(&p)).await {
             Ok(result) => result,
             Err(_) => {
-                CallToolResult::error(vec![Content::text("Cross-branch review task failed.")])
+                CallToolResult::error(vec![ContentBlock::text("Cross-branch review task failed.")])
             }
         }
     }
@@ -909,11 +920,11 @@ impl GitCortexServer {
         p: &super::cross_branch::surface::ReviewCrossBranchParams,
     ) -> CallToolResult {
         let Ok(store) = self.store.lock() else {
-            return CallToolResult::error(vec![Content::text("Graph store unavailable.")]);
+            return CallToolResult::error(vec![ContentBlock::text("Graph store unavailable.")]);
         };
         match super::cross_branch::surface::review_cross_branch(&self.repo_root, &*store, p) {
             Ok(payload) => CallToolResult::structured(payload),
-            Err(err) => CallToolResult::error(vec![Content::text(err.to_string())]),
+            Err(err) => CallToolResult::error(vec![ContentBlock::text(err.to_string())]),
         }
     }
 
@@ -932,7 +943,7 @@ impl GitCortexServer {
             .unwrap_or_default();
 
         if diff_text.trim().is_empty() {
-            return CallToolResult::success(vec![Content::text(
+            return CallToolResult::success(vec![ContentBlock::text(
                 "No staged or unstaged changes detected.",
             )]);
         }
@@ -940,7 +951,9 @@ impl GitCortexServer {
         let hunks = parse_diff_hunks(&diff_text);
         let store = match self.store.lock() {
             Ok(g) => g,
-            Err(_) => return CallToolResult::error(vec![Content::text("store mutex poisoned")]),
+            Err(_) => {
+                return CallToolResult::error(vec![ContentBlock::text("store mutex poisoned")])
+            }
         };
 
         let mut changed_symbols: Vec<serde_json::Value> = Vec::new();
@@ -974,7 +987,7 @@ impl GitCortexServer {
         }
 
         if changed_symbols.is_empty() {
-            return CallToolResult::success(vec![Content::text(
+            return CallToolResult::success(vec![ContentBlock::text(
                 "Changed lines do not overlap with any indexed symbols.",
             )]);
         }
@@ -1004,7 +1017,9 @@ impl GitCortexServer {
         let depth = p.depth.unwrap_or(1).max(1);
         let store = match self.store.lock() {
             Ok(g) => g,
-            Err(_) => return CallToolResult::error(vec![Content::text("store mutex poisoned")]),
+            Err(_) => {
+                return CallToolResult::error(vec![ContentBlock::text("store mutex poisoned")])
+            }
         };
         match store.find_callees(&branch, &p.function_name, depth) {
             Ok(result) => {
@@ -1034,7 +1049,7 @@ impl GitCortexServer {
                     "hops": hops,
                 }))
             }
-            Err(e) => CallToolResult::error(vec![Content::text(format!("query failed: {e}"))]),
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("query failed: {e}"))]),
         }
     }
 
@@ -1050,7 +1065,9 @@ impl GitCortexServer {
         let branch = self.resolve_branch(p.branch.as_deref());
         let store = match self.store.lock() {
             Ok(g) => g,
-            Err(_) => return CallToolResult::error(vec![Content::text("store mutex poisoned")]),
+            Err(_) => {
+                return CallToolResult::error(vec![ContentBlock::text("store mutex poisoned")])
+            }
         };
         match store.find_implementors(&branch, &p.trait_name) {
             Ok(nodes) => {
@@ -1073,7 +1090,7 @@ impl GitCortexServer {
                     "truncated": truncated,
                 }))
             }
-            Err(e) => CallToolResult::error(vec![Content::text(format!("query failed: {e}"))]),
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("query failed: {e}"))]),
         }
     }
 
@@ -1088,7 +1105,9 @@ impl GitCortexServer {
         let branch = self.resolve_branch(p.branch.as_deref());
         let store = match self.store.lock() {
             Ok(g) => g,
-            Err(_) => return CallToolResult::error(vec![Content::text("store mutex poisoned")]),
+            Err(_) => {
+                return CallToolResult::error(vec![ContentBlock::text("store mutex poisoned")])
+            }
         };
         match store.module_dependencies(&branch, &p.name) {
             Ok(nodes) => {
@@ -1106,7 +1125,7 @@ impl GitCortexServer {
                     "depends_on": items,
                 }))
             }
-            Err(e) => CallToolResult::error(vec![Content::text(format!("query failed: {e}"))]),
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("query failed: {e}"))]),
         }
     }
 
@@ -1118,7 +1137,9 @@ impl GitCortexServer {
         let branch = self.resolve_branch(p.branch.as_deref());
         let store = match self.store.lock() {
             Ok(g) => g,
-            Err(_) => return CallToolResult::error(vec![Content::text("store mutex poisoned")]),
+            Err(_) => {
+                return CallToolResult::error(vec![ContentBlock::text("store mutex poisoned")])
+            }
         };
         match store.find_type_usages(&branch, &p.name) {
             Ok(nodes) => {
@@ -1141,7 +1162,7 @@ impl GitCortexServer {
                     "truncated": truncated,
                 }))
             }
-            Err(e) => CallToolResult::error(vec![Content::text(format!("query failed: {e}"))]),
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("query failed: {e}"))]),
         }
     }
 
@@ -1153,7 +1174,9 @@ impl GitCortexServer {
         let branch = self.resolve_branch(p.branch.as_deref());
         let store = match self.store.lock() {
             Ok(g) => g,
-            Err(_) => return CallToolResult::error(vec![Content::text("store mutex poisoned")]),
+            Err(_) => {
+                return CallToolResult::error(vec![ContentBlock::text("store mutex poisoned")])
+            }
         };
         match store.find_call_sites(&branch, &p.name) {
             Ok(sites) => {
@@ -1179,7 +1202,7 @@ impl GitCortexServer {
                     "truncated": truncated,
                 }))
             }
-            Err(e) => CallToolResult::error(vec![Content::text(format!("query failed: {e}"))]),
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("query failed: {e}"))]),
         }
     }
 
@@ -1191,7 +1214,9 @@ impl GitCortexServer {
         let branch = self.resolve_branch(p.branch.as_deref());
         let store = match self.store.lock() {
             Ok(g) => g,
-            Err(_) => return CallToolResult::error(vec![Content::text("store mutex poisoned")]),
+            Err(_) => {
+                return CallToolResult::error(vec![ContentBlock::text("store mutex poisoned")])
+            }
         };
         match store.find_importers(&branch, &p.name) {
             Ok(nodes) => {
@@ -1214,7 +1239,7 @@ impl GitCortexServer {
                     "truncated": truncated,
                 }))
             }
-            Err(e) => CallToolResult::error(vec![Content::text(format!("query failed: {e}"))]),
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("query failed: {e}"))]),
         }
     }
 
@@ -1226,7 +1251,9 @@ impl GitCortexServer {
         let branch = self.resolve_branch(p.branch.as_deref());
         let store = match self.store.lock() {
             Ok(g) => g,
-            Err(_) => return CallToolResult::error(vec![Content::text("store mutex poisoned")]),
+            Err(_) => {
+                return CallToolResult::error(vec![ContentBlock::text("store mutex poisoned")])
+            }
         };
         match store.type_hierarchy(&branch, &p.name) {
             Ok(h) => {
@@ -1248,7 +1275,7 @@ impl GitCortexServer {
                     "subtypes": to_items(&h.subtypes),
                 }))
             }
-            Err(e) => CallToolResult::error(vec![Content::text(format!("query failed: {e}"))]),
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("query failed: {e}"))]),
         }
     }
 
@@ -1261,7 +1288,9 @@ impl GitCortexServer {
         let branch = self.resolve_branch(p.branch.as_deref());
         let store = match self.store.lock() {
             Ok(g) => g,
-            Err(_) => return CallToolResult::error(vec![Content::text("store mutex poisoned")]),
+            Err(_) => {
+                return CallToolResult::error(vec![ContentBlock::text("store mutex poisoned")])
+            }
         };
         match store.trace_path(&branch, &p.from, &p.to) {
             Ok(path) => {
@@ -1283,7 +1312,7 @@ impl GitCortexServer {
                     "path": nodes,
                 }))
             }
-            Err(e) => CallToolResult::error(vec![Content::text(format!("query failed: {e}"))]),
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("query failed: {e}"))]),
         }
     }
 
@@ -1299,7 +1328,9 @@ impl GitCortexServer {
         let branch = self.resolve_branch(p.branch.as_deref());
         let store = match self.store.lock() {
             Ok(g) => g,
-            Err(_) => return CallToolResult::error(vec![Content::text("store mutex poisoned")]),
+            Err(_) => {
+                return CallToolResult::error(vec![ContentBlock::text("store mutex poisoned")])
+            }
         };
         let path = Path::new(&p.file);
         match store.list_symbols_in_range(&branch, path, p.start_line, p.end_line) {
@@ -1325,7 +1356,7 @@ impl GitCortexServer {
                     "truncated": truncated,
                 }))
             }
-            Err(e) => CallToolResult::error(vec![Content::text(format!("query failed: {e}"))]),
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("query failed: {e}"))]),
         }
     }
 
@@ -1352,7 +1383,9 @@ impl GitCortexServer {
         });
         let store = match self.store.lock() {
             Ok(g) => g,
-            Err(_) => return CallToolResult::error(vec![Content::text("store mutex poisoned")]),
+            Err(_) => {
+                return CallToolResult::error(vec![ContentBlock::text("store mutex poisoned")])
+            }
         };
         let limit = p.limit.unwrap_or(30).min(200);
         match store.find_unused_symbols(&branch, kind) {
@@ -1384,7 +1417,7 @@ impl GitCortexServer {
                     "truncated": total > items.len() || budget_trunc,
                 }))
             }
-            Err(e) => CallToolResult::error(vec![Content::text(format!("query failed: {e}"))]),
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("query failed: {e}"))]),
         }
     }
 
@@ -1400,7 +1433,9 @@ impl GitCortexServer {
         let branch = self.resolve_branch(p.branch.as_deref());
         let store = match self.store.lock() {
             Ok(g) => g,
-            Err(_) => return CallToolResult::error(vec![Content::text("store mutex poisoned")]),
+            Err(_) => {
+                return CallToolResult::error(vec![ContentBlock::text("store mutex poisoned")])
+            }
         };
         let options = super::agent::AgentQueryOptions {
             limit: p.limit.unwrap_or(20),
@@ -1415,7 +1450,7 @@ impl GitCortexServer {
             options,
         ) {
             Ok(response) => CallToolResult::structured(json!(response)),
-            Err(e) => CallToolResult::error(vec![Content::text(format!("query failed: {e}"))]),
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("query failed: {e}"))]),
         }
     }
 
@@ -1428,7 +1463,9 @@ impl GitCortexServer {
         let branch = self.resolve_branch(p.branch.as_deref());
         let store = match self.store.lock() {
             Ok(g) => g,
-            Err(_) => return CallToolResult::error(vec![Content::text("store mutex poisoned")]),
+            Err(_) => {
+                return CallToolResult::error(vec![ContentBlock::text("store mutex poisoned")])
+            }
         };
         match super::wiki::render_symbol(&*store, &branch, &p.name) {
             Ok(markdown) => CallToolResult::structured(json!({
@@ -1436,7 +1473,7 @@ impl GitCortexServer {
                 "branch": branch,
                 "markdown": markdown,
             })),
-            Err(e) => CallToolResult::error(vec![Content::text(format!("wiki failed: {e}"))]),
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("wiki failed: {e}"))]),
         }
     }
 
@@ -1457,7 +1494,7 @@ impl GitCortexServer {
             let store = match self.store.lock() {
                 Ok(g) => g,
                 Err(_) => {
-                    return CallToolResult::error(vec![Content::text("store mutex poisoned")])
+                    return CallToolResult::error(vec![ContentBlock::text("store mutex poisoned")])
                 }
             };
             match super::search::search_filtered(
@@ -1469,7 +1506,7 @@ impl GitCortexServer {
             ) {
                 Ok(h) => h,
                 Err(e) => {
-                    return CallToolResult::error(vec![Content::text(format!(
+                    return CallToolResult::error(vec![ContentBlock::text(format!(
                         "search failed: {e}"
                     ))])
                 }
@@ -1499,7 +1536,9 @@ impl GitCortexServer {
 
         let store = match self.store.lock() {
             Ok(g) => g,
-            Err(_) => return CallToolResult::error(vec![Content::text("store mutex poisoned")]),
+            Err(_) => {
+                return CallToolResult::error(vec![ContentBlock::text("store mutex poisoned")])
+            }
         };
         match super::agent::format_search_page(
             &*store,
@@ -1513,7 +1552,9 @@ impl GitCortexServer {
             self.response_budget.min(600),
         ) {
             Ok(response) => CallToolResult::structured(json!(response)),
-            Err(e) => CallToolResult::error(vec![Content::text(format!("search failed: {e}"))]),
+            Err(e) => {
+                CallToolResult::error(vec![ContentBlock::text(format!("search failed: {e}"))])
+            }
         }
     }
 
@@ -1530,7 +1571,9 @@ impl GitCortexServer {
         let branch = self.resolve_branch(p.branch.as_deref());
         let store = match self.store.lock() {
             Ok(g) => g,
-            Err(_) => return CallToolResult::error(vec![Content::text("store mutex poisoned")]),
+            Err(_) => {
+                return CallToolResult::error(vec![ContentBlock::text("store mutex poisoned")])
+            }
         };
         match super::tour::generate(&*store, &branch, p.seed.as_deref(), p.limit) {
             Ok(tour) => {
@@ -1543,7 +1586,7 @@ impl GitCortexServer {
                     "report": markdown,
                 }))
             }
-            Err(e) => CallToolResult::error(vec![Content::text(format!("tour failed: {e}"))]),
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("tour failed: {e}"))]),
         }
     }
 
@@ -1557,7 +1600,9 @@ impl GitCortexServer {
         let branch = self.resolve_branch(p.branch.as_deref());
         let store = match self.store.lock() {
             Ok(g) => g,
-            Err(_) => return CallToolResult::error(vec![Content::text("store mutex poisoned")]),
+            Err(_) => {
+                return CallToolResult::error(vec![ContentBlock::text("store mutex poisoned")])
+            }
         };
         match super::centrality::find_god_nodes(&*store, &branch, p.min_in_degree, p.limit) {
             Ok(nodes) => {
@@ -1570,9 +1615,9 @@ impl GitCortexServer {
                     "nodes": items,
                 }))
             }
-            Err(e) => {
-                CallToolResult::error(vec![Content::text(format!("find_god_nodes failed: {e}"))])
-            }
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!(
+                "find_god_nodes failed: {e}"
+            ))]),
         }
     }
 
@@ -1586,7 +1631,9 @@ impl GitCortexServer {
         let branch = self.resolve_branch(p.branch.as_deref());
         let store = match self.store.lock() {
             Ok(g) => g,
-            Err(_) => return CallToolResult::error(vec![Content::text("store mutex poisoned")]),
+            Err(_) => {
+                return CallToolResult::error(vec![ContentBlock::text("store mutex poisoned")])
+            }
         };
         match super::clustering::find_clusters(&*store, &branch, p.min_cluster_size, p.limit) {
             Ok(clusters) => {
@@ -1599,9 +1646,9 @@ impl GitCortexServer {
                     "clusters": items,
                 }))
             }
-            Err(e) => {
-                CallToolResult::error(vec![Content::text(format!("find_clusters failed: {e}"))])
-            }
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!(
+                "find_clusters failed: {e}"
+            ))]),
         }
     }
 
@@ -1615,13 +1662,15 @@ impl GitCortexServer {
         let branch = self.resolve_branch(p.branch.as_deref());
         let store = match self.store.lock() {
             Ok(g) => g,
-            Err(_) => return CallToolResult::error(vec![Content::text("store mutex poisoned")]),
+            Err(_) => {
+                return CallToolResult::error(vec![ContentBlock::text("store mutex poisoned")])
+            }
         };
         use gitcortex_core::schema::EdgeKind;
         let import_edges = match store.list_edges_by_kind(&branch, EdgeKind::Imports) {
             Ok(e) => e,
             Err(e) => {
-                return CallToolResult::error(vec![Content::text(format!(
+                return CallToolResult::error(vec![ContentBlock::text(format!(
                     "find_cycles: store error: {e}"
                 ))])
             }
@@ -1638,7 +1687,7 @@ impl GitCortexServer {
         let mut cycles = match gitcortex_core::graph::find_import_cycles(&import_edges) {
             Ok(c) => c,
             Err(e) => {
-                return CallToolResult::error(vec![Content::text(format!(
+                return CallToolResult::error(vec![ContentBlock::text(format!(
                     "cycle detection failed: {e}"
                 ))])
             }
@@ -1806,7 +1855,7 @@ impl GitCortexServer {
                 match p.params.get($key).and_then(|v| v.as_str()) {
                     Some(s) => s.to_owned(),
                     None => {
-                        return CallToolResult::error(vec![Content::text(format!(
+                        return CallToolResult::error(vec![ContentBlock::text(format!(
                             "gcx dispatch: params.{} is required for action={}",
                             $key, p.action
                         ))])
@@ -1844,7 +1893,7 @@ impl GitCortexServer {
             })),
             "blast_radius" => {
                 let Ok(params) = serde_json::from_value(json!(p.params)) else {
-                    return CallToolResult::error(vec![Content::text(
+                    return CallToolResult::error(vec![ContentBlock::text(
                         "blast_radius requires string base and head revisions and optional integer depth (0–255).",
                     )]);
                 };
@@ -1853,7 +1902,7 @@ impl GitCortexServer {
             "review_cross_branch" => match serde_json::from_value(json!(p.params)) {
                 Ok(params) => self.review_cross_branch(Parameters(params)).await,
                 Err(err) => {
-                    return CallToolResult::error(vec![Content::text(format!(
+                    return CallToolResult::error(vec![ContentBlock::text(format!(
                     "review_cross_branch requires string base, head_a and head_b revisions: {err}"
                 ))])
                 }
@@ -2093,7 +2142,7 @@ impl GitCortexServer {
                 self.health_report(Parameters(HealthReportParams { branch: branch_val }))
             }
             other => {
-                return CallToolResult::error(vec![Content::text(format!(
+                return CallToolResult::error(vec![ContentBlock::text(format!(
                     "gcx dispatch: unknown action '{other}'. Valid: {}",
                     super::guidance::dispatch_action_names()
                 ))])
@@ -2137,11 +2186,8 @@ Please analyse the blast radius of these changes using the GitCortex knowledge g
 "#
         );
 
-        GetPromptResult::new(vec![PromptMessage::new_text(
-            PromptMessageRole::User,
-            user_msg,
-        )])
-        .with_description("Impact analysis of staged changes using the call graph")
+        GetPromptResult::new(vec![PromptMessage::new_text(Role::User, user_msg)])
+            .with_description("Impact analysis of staged changes using the call graph")
     }
 
     /// Generate a Mermaid architecture diagram from the knowledge graph.
@@ -2183,11 +2229,7 @@ Any circular dependencies, large fan-outs, or architectural concerns visible in 
 "#
         );
 
-        GetPromptResult::new(vec![PromptMessage::new_text(
-            PromptMessageRole::User,
-            user_msg,
-        )])
-        .with_description(
+        GetPromptResult::new(vec![PromptMessage::new_text(Role::User, user_msg)]).with_description(
             "Architecture documentation with Mermaid diagram from the knowledge graph",
         )
     }
@@ -2375,7 +2417,7 @@ impl GitCortexServer {
             }
         }
         let data = serde_json::Value::Object(data);
-        result.content = vec![Content::text(data.to_string())];
+        result.content = vec![ContentBlock::text(data.to_string())];
         result.structured_content = Some(data);
         Ok(result)
     }
