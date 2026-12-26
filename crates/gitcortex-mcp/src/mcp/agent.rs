@@ -12,6 +12,7 @@ use gitcortex_core::{
     schema::{EdgeConfidence, EdgeKind, NodeKind, Visibility},
     store::GraphStore,
 };
+use gitcortex_indexer::parser::MAX_BODY_BYTES;
 use serde::Serialize;
 
 use super::{
@@ -121,6 +122,9 @@ pub struct AgentSubgraphResponse {
     pub direction: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub symbol: Option<SymbolCandidate>,
+    /// Source of a small resolved target, so no follow-up file read is needed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub candidates: Vec<SymbolCandidate>,
     pub relation_counts: std::collections::BTreeMap<String, usize>,
@@ -491,6 +495,7 @@ pub fn get_subgraph<S: GraphStore + ?Sized>(
         Resolution::Ambiguous(nodes) => {
             let total = nodes.len();
             return Ok(AgentSubgraphResponse {
+                body: None,
                 status: AgentStatus::Ambiguous,
                 answer: format!(
                     "'{query}' matches {total} code symbols; choose a qualified symbol before traversing its neighborhood."
@@ -517,6 +522,7 @@ pub fn get_subgraph<S: GraphStore + ?Sized>(
         }
         Resolution::NotFound(nodes) => {
             return Ok(AgentSubgraphResponse {
+                body: None,
                 status: AgentStatus::NotFound,
                 answer: format!("No exact code symbol matching '{query}' was found."),
                 query: query.to_owned(),
@@ -603,6 +609,7 @@ pub fn get_subgraph<S: GraphStore + ?Sized>(
         )
     };
     let mut response = AgentSubgraphResponse {
+        body: small_body(&target),
         status: AgentStatus::Ok,
         answer,
         query: query.to_owned(),
@@ -634,6 +641,9 @@ pub struct AgentSymbolContextResponse {
     pub branch: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub symbol: Option<SymbolCandidate>,
+    /// Source of a small resolved target, so no follow-up file read is needed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub candidates: Vec<SymbolCandidate>,
     pub callers: Vec<RelationEvidence>,
@@ -666,6 +676,7 @@ pub fn symbol_context<S: GraphStore + ?Sized>(
         Resolution::Ambiguous(nodes) => {
             let total = nodes.len();
             return Ok(AgentSymbolContextResponse {
+                body: None,
                 status: AgentStatus::Ambiguous,
                 answer: format!(
                     "'{query}' matches {total} code symbols; choose a qualified symbol before requesting its context."
@@ -690,6 +701,7 @@ pub fn symbol_context<S: GraphStore + ?Sized>(
         }
         Resolution::NotFound(nodes) => {
             return Ok(AgentSymbolContextResponse {
+                body: None,
                 status: AgentStatus::NotFound,
                 answer: format!("No exact code symbol matching '{query}' was found."),
                 query: query.to_owned(),
@@ -781,6 +793,7 @@ pub fn symbol_context<S: GraphStore + ?Sized>(
         used_by.len()
     );
     let mut response = AgentSymbolContextResponse {
+        body: small_body(&target),
         status: AgentStatus::Ok,
         answer,
         query: query.to_owned(),
@@ -941,6 +954,24 @@ fn diversify_caller_evidence(bucket: &mut Vec<CallerEvidence>, target_file: &str
     }
 }
 
+/// Largest target whose source is inlined; a cut-off body would mislead, so larger ones get none.
+const INLINE_BODY_MAX_LINES: u32 = 40;
+/// The indexer truncates at a char boundary, so a truncated body is within 3 bytes of
+/// `MAX_BODY_BYTES`; only bodies shorter than that window are provably complete.
+const INLINE_BODY_MAX_BYTES: usize = MAX_BODY_BYTES - 4;
+
+fn small_body(node: &Node) -> Option<String> {
+    let lines = node.span.end_line.saturating_sub(node.span.start_line) + 1;
+    let body = node.metadata.definition.body.as_str();
+    // Span and body come from the same tree-sitter node, so rows match newline count.
+    let body_lines = body.split('\n').count();
+    (lines <= INLINE_BODY_MAX_LINES
+        && !body.is_empty()
+        && body.len() <= INLINE_BODY_MAX_BYTES
+        && body_lines == lines as usize)
+        .then(|| body.to_owned())
+}
+
 fn apply_symbol_context_budget(response: &mut AgentSymbolContextResponse, budget_tokens: usize) {
     let budget_bytes = budget_tokens.saturating_mul(4);
     loop {
@@ -952,6 +983,9 @@ fn apply_symbol_context_budget(response: &mut AgentSymbolContextResponse, budget
             .unwrap_or(true)
         {
             break;
+        }
+        if response.body.take().is_some() {
+            continue;
         }
         if !response.used_by.is_empty() {
             response.used_by.pop();
@@ -1307,6 +1341,10 @@ pub fn enforce_envelope_budget(
     if fits_byte_budget(data, budget_bytes, trailing_bytes) {
         return;
     }
+    // An inlined body is a convenience; it goes before any evidence does.
+    if data.remove("body").is_some() && fits_byte_budget(data, budget_bytes, trailing_bytes) {
+        return;
+    }
 
     let is_search = data.get("evidence").and_then(|v| v.as_array()).is_some()
         && data.get("coverage").and_then(|c| c.get("offset")).is_some();
@@ -1485,10 +1523,15 @@ fn apply_subgraph_budget(response: &mut AgentSubgraphResponse, budget_tokens: us
         response.coverage.returned = response.evidence.len();
         response.coverage.truncated =
             response.coverage.returned < response.coverage.direct_relations;
-        if fits_byte_budget(response, budget_bytes, 0) || response.evidence.is_empty() {
+        if fits_byte_budget(response, budget_bytes, 0) {
             break;
         }
-        response.evidence.pop();
+        if response.body.take().is_some() {
+            continue;
+        }
+        if response.evidence.pop().is_none() {
+            break;
+        }
     }
 }
 
@@ -1507,6 +1550,90 @@ fn apply_budget(response: &mut AgentCallersResponse, budget_tokens: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn context_budget_drops_inline_body_before_evidence() {
+        let relation = |i: u32| RelationEvidence {
+            relation: "called_by".to_owned(),
+            direction: "in".to_owned(),
+            symbol: format!("caller_{i}"),
+            qualified_name: format!("mod::caller_{i}"),
+            kind: "function".to_owned(),
+            file: "src/a.rs".to_owned(),
+            line: i,
+            confidence: "resolved".to_owned(),
+            is_test: false,
+        };
+        let mut ctx = AgentSymbolContextResponse {
+            status: AgentStatus::Ok,
+            answer: String::new(),
+            query: "target".to_owned(),
+            branch: "main".to_owned(),
+            symbol: None,
+            body: Some("x".repeat(3000)),
+            candidates: Vec::new(),
+            callers: (0..3).map(relation).collect(),
+            callees: Vec::new(),
+            used_by: Vec::new(),
+            coverage: Coverage {
+                total: 3,
+                returned: 0,
+                truncated: false,
+                confidence_mix: ConfidenceMix::default(),
+            },
+            next_action: None,
+        };
+        apply_symbol_context_budget(&mut ctx, MIN_BUDGET_TOKENS);
+        assert!(ctx.body.is_none());
+        assert_eq!(ctx.callers.len(), 3);
+    }
+
+    fn node_with_body(start_line: u32, end_line: u32, body: String) -> Node {
+        let metadata = gitcortex_core::graph::NodeMetadata {
+            definition: gitcortex_core::graph::DefinitionText {
+                body,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        Node {
+            id: gitcortex_core::graph::NodeId::new(),
+            kind: NodeKind::Function,
+            name: "target".to_owned(),
+            qualified_name: "mod::target".to_owned(),
+            file: std::path::PathBuf::from("src/a.rs"),
+            span: gitcortex_core::graph::Span {
+                start_line,
+                end_line,
+            },
+            metadata,
+        }
+    }
+
+    #[test]
+    fn small_body_skips_body_at_indexer_truncation_cap() {
+        let line = format!("{}\n", "x".repeat(68));
+        let mut body = line.repeat(30);
+        body.truncate(MAX_BODY_BYTES - 1);
+        body.push('}');
+        assert_eq!(body.len(), MAX_BODY_BYTES);
+        let lines = body.split('\n').count() as u32;
+        assert!(lines <= INLINE_BODY_MAX_LINES);
+        assert!(small_body(&node_with_body(10, 10 + lines - 1, body)).is_none());
+    }
+
+    #[test]
+    fn small_body_inlines_small_complete_body() {
+        let body = "fn target() {\n    1\n}".to_owned();
+        let node = node_with_body(5, 7, body.clone());
+        assert_eq!(small_body(&node), Some(body));
+    }
+
+    #[test]
+    fn small_body_skips_body_shorter_than_span() {
+        let body = "fn target() {\n    1\n}".to_owned();
+        assert!(small_body(&node_with_body(5, 20, body)).is_none());
+    }
 
     #[test]
     fn top_files_lists_each_file_once_in_rank_order() {
@@ -1684,6 +1811,7 @@ mod tests {
 
         // 2. Subgraph at 400 tokens
         let mut subgraph = AgentSubgraphResponse {
+            body: None,
             status: AgentStatus::Ok,
             answer: "Direct relationships for 'Session': contains=19, used_by=2.".to_owned(),
             query: "Session".to_owned(),
@@ -1747,6 +1875,7 @@ mod tests {
 
         // 3. SymbolContext at 800 tokens
         let mut ctx = AgentSymbolContextResponse {
+            body: None,
             status: AgentStatus::Ok,
             answer: "'Session' has 10 caller(s), 5 callee(s), 5 usage site(s).".to_owned(),
             query: "Session".to_owned(),
