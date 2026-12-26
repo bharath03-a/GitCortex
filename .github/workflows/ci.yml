@@ -425,7 +425,7 @@ jobs:
     timeout-minutes: 5
     permissions:
       actions: read
-      contents: read
+      checks: read
     needs:
       - changes
       - workflow-lint
@@ -459,22 +459,34 @@ jobs:
           import os
           import subprocess
 
-          def macos_never_got_runner() -> bool:
+          def gh_lines(path: str, jq: str) -> list:
               out = subprocess.run(
-                  ["gh", "api", "--paginate",
-                   f"repos/{os.environ['REPO']}/actions/runs/{os.environ['RUN_ID']}/jobs?per_page=100",
-                   "--jq", ".jobs[] | {name, runner_name, steps}"],
+                  ["gh", "api", "--paginate", path, "--jq", jq],
                   capture_output=True, text=True, timeout=60,
               )
               if out.returncode != 0:
-                  print(f"jobs lookup failed, not waiving: {out.stderr.strip()}")
-                  return False
+                  raise ValueError(out.stderr.strip() or "gh api failed")
+              return [json.loads(l) for l in out.stdout.splitlines() if l.strip()]
+
+          def macos_never_got_runner() -> bool:
               try:
-                  jobs = [json.loads(l) for l in out.stdout.splitlines() if l.strip()]
-              except json.JSONDecodeError:
+                  repo, run_id = os.environ["REPO"], os.environ["RUN_ID"]
+                  jobs = gh_lines(
+                      f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100",
+                      ".jobs[] | {name, runner_name, steps, check_run_url}",
+                  )
+                  job = next((j for j in jobs if j.get("name") == "rust · macos-latest"), None)
+                  if job is None or job.get("runner_name") or job.get("steps") != []:
+                      return False
+                  url = job.get("check_run_url") or ""
+                  prefix = f"https://api.github.com/repos/{repo}/check-runs/"
+                  if not url.startswith(prefix):
+                      return False
+                  notes = gh_lines(f"repos/{repo}/check-runs/{url[len(prefix):]}/annotations?per_page=100", ".[] | {message}")
+                  return any("was not acquired by Runner" in (n.get("message") or "") for n in notes)
+              except (ValueError, subprocess.TimeoutExpired, OSError) as exc:
+                  print(f"starvation check failed, not waiving: {exc}")
                   return False
-              job = next((j for j in jobs if j["name"] == "rust · macos-latest"), None)
-              return job is not None and not job["runner_name"] and not job["steps"]
 
           results = json.loads(os.environ["RESULTS"])
           event_name = os.environ["EVENT_NAME"]
