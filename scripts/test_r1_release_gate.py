@@ -41,7 +41,9 @@ class ReleaseGateTests(unittest.TestCase):
                     "model": "none" if lane == "retrieval" else "pinned-model",
                     "rounds": 1 if lane == "retrieval" else 3, "cache_state": "warm-index",
                     "tasks": [{"id": "task", "valid": True, "quality_non_inferior": True,
-                               "samples": [{"round": n, "valid": True, "quality_non_inferior": True} for n in range(1, 2 if lane == "retrieval" else 4)]}],
+                               "samples": [{"round": n, "valid": True, "quality_non_inferior": True,
+                                            "gcx_quality_score": 1.0, "baseline_quality_score": 1.0}
+                                           for n in range(1, 2 if lane == "retrieval" else 4)]}],
                     "relevance_non_inferior": True,
                     "artifacts": [{"path": raw.name, "sha256": gate.sha256(raw)}]}
             if lane in competitors:
@@ -78,6 +80,86 @@ class ReleaseGateTests(unittest.TestCase):
                 (self.root / self.manifest["results"][1]["path"]).write_text(original_data)
                 self.mutate(1, lambda d: d.pop(field, None))
                 self.assertTrue(self.check())
+
+    def scores(self, lane, gcx, baseline, non_inferior):
+        def change(d):
+            for sample, g, b, ok in zip(d["tasks"][0]["samples"], gcx, baseline, non_inferior):
+                sample.update(gcx_quality_score=g, baseline_quality_score=b, quality_non_inferior=ok)
+            d["tasks"][0]["quality_non_inferior"] = all(non_inferior)
+        self.mutate(lane, change)
+
+    def test_one_noisy_native_sample_passes_when_lane_mean_holds(self):
+        self.scores(2, [1.0, 0.5, 1.0], [0.5, 1.0, 0.5], [True, False, True])
+        self.assertEqual(self.check(), [])
+
+    def test_native_lane_mean_below_baseline_fails(self):
+        self.scores(2, [1.0, 0.5, 0.5], [1.0, 1.0, 0.5], [True, False, True])
+        self.assertTrue(any("mean gcx quality" in e for e in self.check()))
+
+    def test_native_task_regressed_in_every_round_fails(self):
+        self.scores(1, [0.9, 0.9, 0.9], [1.0, 1.0, 1.0], [False, False, False])
+        self.assertTrue(any("task/" in e or "/task:" in e for e in self.check()))
+
+    def native_tasks(self, lane, per_task):
+        """Give every result len(per_task) tasks; `lane` gets the (gcx, baseline) round scores."""
+        ids = ["task"] + [f"task{n}" for n in range(2, len(per_task) + 1)]
+        path = self.root / "suite.toml"
+        path.write_text(path.read_text() + "".join(f'\n[[tasks]]\nid="{i}"\n' for i in ids[1:]))
+        self.manifest["suite_sha256"] = gate.sha256(path)
+
+        def tasks_for(data, scored):
+            data["suite_sha256"] = self.manifest["suite_sha256"]
+            template = data["tasks"][0]
+            data["tasks"] = []
+            for task_id, (gcx, baseline) in zip(ids, per_task):
+                task = copy.deepcopy(template)
+                task["id"] = task_id
+                if scored:
+                    for sample, g, b in zip(task["samples"], gcx, baseline):
+                        sample.update(gcx_quality_score=g, baseline_quality_score=b, quality_non_inferior=g >= b)
+                    task["quality_non_inferior"] = all(s["quality_non_inferior"] for s in task["samples"])
+                data["tasks"].append(task)
+        for index in range(len(self.manifest["results"])):
+            self.mutate(index, lambda d, i=index: tasks_for(d, i == lane))
+
+    GAIN = ([1.0, 1.0, 1.0], [0.0, 0.0, 0.0])
+
+    def test_single_task_collapse_is_not_masked_by_gains_elsewhere(self):
+        self.native_tasks(2, [([0.0, 0.0, 1.0], [1.0, 1.0, 1.0]), self.GAIN, self.GAIN])
+        errors = self.check()
+        self.assertTrue(any("/task:" in e and "mean gcx quality" in e for e in errors), errors)
+
+    def test_majority_of_rounds_regressed_with_one_tie_fails(self):
+        # Task mean stays within QUALITY_MARGIN; only the per-round majority catches it.
+        self.native_tasks(2, [([0.54, 0.54, 1.0], [0.6, 0.6, 1.0]), self.GAIN, self.GAIN])
+        errors = self.check()
+        self.assertTrue(any("/task:" in e and "majority" in e for e in errors), errors)
+        self.assertFalse(any("mean gcx quality" in e for e in errors), errors)
+
+    def test_flag_disagreeing_with_scores_fails(self):
+        self.scores(2, [1.0, 1.0, 1.0], [0.5, 1.0, 1.0], [False, True, True])
+        errors = self.check()
+        self.assertTrue(any("disagrees" in e for e in errors), errors)
+
+    def test_out_of_range_scores_fail(self):
+        for gcx, baseline in [(1.5, 1.0), (1.0, -0.1)]:
+            with self.subTest(gcx=gcx, baseline=baseline):
+                self.setUp()
+                self.scores(2, [gcx, 1.0, 1.0], [baseline, 1.0, 1.0], [gcx >= baseline, True, True])
+                errors = self.check()
+                self.assertTrue(any("[0, 1]" in e for e in errors), errors)
+
+    def test_healthy_multi_task_native_lane_passes(self):
+        self.native_tasks(2, [([1.0, 0.5, 1.0], [1.0, 1.0, 0.5]), ([0.97, 1.0, 1.0], [1.0, 1.0, 1.0]), self.GAIN])
+        self.assertEqual(self.check(), [])
+
+    def test_native_samples_without_scores_fail_closed(self):
+        self.mutate(2, lambda d: d["tasks"][0]["samples"][0].pop("gcx_quality_score"))
+        self.assertTrue(any("quality scores" in e for e in self.check()))
+
+    def test_retrieval_lane_stays_strict_per_sample(self):
+        self.scores(0, [0.5], [1.0], [False])
+        self.assertTrue(self.check())
 
     def test_invalid_task_quality_and_rounds(self):
         self.mutate(0, lambda d: d["tasks"][0].update(valid=False))
