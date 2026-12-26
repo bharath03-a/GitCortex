@@ -536,3 +536,181 @@ fn hidden_inferred_callers_raise_risk_and_hint_next_action() {
     let next = r.next_action.expect("next_action");
     assert!(next.contains("include_inferred"), "{next}");
 }
+
+#[test]
+fn get_subgraph_keeps_strongest_parallel_edge_in_either_order() {
+    let _l = KUZU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for inferred_first in [true, false] {
+        let (_t, store) = parallel_edge_store(inferred_first);
+        let r = agent::get_subgraph(
+            &store,
+            "main",
+            "orchestrate",
+            1,
+            "out",
+            AgentQueryOptions {
+                limit: 100,
+                ..Default::default()
+            },
+        )
+        .expect("subgraph");
+        let one: Vec<_> = r
+            .evidence
+            .iter()
+            .filter(|e| e.symbol == "real_step_one")
+            .collect();
+        assert_eq!(one.len(), 1, "inferred_first={inferred_first} {one:?}");
+        assert_eq!(
+            one[0].confidence, "extracted",
+            "inferred_first={inferred_first}"
+        );
+    }
+}
+
+#[test]
+fn ambiguity_next_action_points_at_candidate_ids() {
+    let _l = KUZU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_t, store) = collision_store();
+    let trace = trace(&store, "dispatch", "alpha_end", false);
+    let callers = agent::find_callers(&store, "main", "dispatch", 1, AgentQueryOptions::default())
+        .expect("callers");
+    let ctx = agent::symbol_context(&store, "main", "dispatch", AgentQueryOptions::default())
+        .expect("ctx");
+    let sub = agent::get_subgraph(
+        &store,
+        "main",
+        "dispatch",
+        1,
+        "both",
+        AgentQueryOptions::default(),
+    )
+    .expect("sub");
+    for (what, next) in [
+        ("trace", trace.next_action),
+        ("callers", callers.next_action),
+        ("context", ctx.next_action),
+        ("subgraph", sub.next_action),
+    ] {
+        let next = next.unwrap_or_default();
+        assert!(next.contains("node id"), "{what}: {next}");
+    }
+}
+
+#[test]
+fn uppercase_node_id_selector_resolves() {
+    let _l = KUZU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_t, store) = collision_store();
+    let amb = trace(&store, "dispatch", "alpha_end", false);
+    let alpha = amb
+        .candidates
+        .iter()
+        .find(|c| c.file == "pkg/alpha.py")
+        .expect("alpha");
+    let r = trace(&store, &alpha.id.to_uppercase(), "alpha_end", false);
+    assert!(r.found, "{}", r.answer);
+}
+
+#[test]
+fn trace_truncation_is_reported_not_plain_no_path() {
+    let _l = KUZU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_t, store) = chain_store();
+    let store = store.with_trace_limits(3, 25);
+    let r = trace(&store, "f0", "f6", false);
+    assert!(!r.found);
+    assert!(r.truncated, "{r:?}");
+    assert!(r.answer.contains("incomplete"), "{}", r.answer);
+    assert!(r.next_action.is_some());
+    assert_eq!(serde_json::to_value(&r).expect("json")["truncated"], true);
+    let ok = trace(&store, "f0", "f2", false);
+    assert!(ok.found && !ok.truncated, "{ok:?}");
+}
+
+#[test]
+fn legacy_trace_path_errors_instead_of_dropping_endpoints() {
+    let _l = KUZU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_t, store) = collision_store();
+    let store = store.with_trace_limits(20_000, 1);
+    let err = store
+        .trace_path("main", "dispatch", "alpha_end")
+        .expect_err("two dispatch definitions exceed the endpoint cap of 1");
+    assert!(err.to_string().contains("endpoint"), "{err}");
+}
+
+fn callee_symbols(r: &agent::AgentCalleesResponse) -> Vec<(String, String)> {
+    r.hops
+        .iter()
+        .flat_map(|h| h.callees.iter())
+        .map(|c| (c.name.clone(), c.confidence.clone()))
+        .collect()
+}
+
+#[test]
+fn find_callees_excludes_inferred_by_default_loss6() {
+    let _l = KUZU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_t, store) = noise_store();
+    let r = agent::find_callees(
+        &store,
+        "main",
+        "orchestrate",
+        1,
+        AgentQueryOptions::default(),
+    )
+    .expect("callees");
+    let got = callee_symbols(&r);
+    assert_eq!(got.len(), 3, "{got:?}");
+    assert!(got.iter().all(|(_, c)| c != "inferred"));
+    assert_eq!(r.coverage.confidence_mix.inferred_omitted, 8);
+    assert!(r
+        .next_action
+        .clone()
+        .expect("hint")
+        .contains("include_inferred"));
+    let json = serde_json::to_value(&r).expect("json");
+    assert_eq!(json["hops"][0]["hop"], 1);
+    assert!(json["hops"][0]["callees"][0].get("start_line").is_some());
+    assert_eq!(json["function"], "orchestrate");
+}
+
+#[test]
+fn find_callees_opt_in_lists_inferred_last() {
+    let _l = KUZU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_t, store) = noise_store();
+    let r = agent::find_callees(
+        &store,
+        "main",
+        "orchestrate",
+        1,
+        AgentQueryOptions {
+            include_inferred: true,
+            ..Default::default()
+        },
+    )
+    .expect("callees");
+    let got = callee_symbols(&r);
+    assert_eq!(got.len(), 11, "{got:?}");
+    let first_inferred = got
+        .iter()
+        .position(|(_, c)| c == "inferred")
+        .expect("inferred");
+    assert_eq!(first_inferred, 3);
+    assert!(got[first_inferred..].iter().all(|(_, c)| c == "inferred"));
+}
+
+#[test]
+fn find_callees_ambiguous_name_returns_candidates_and_stays_in_module() {
+    let _l = KUZU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_t, store) = collision_store();
+    let amb = agent::find_callees(&store, "main", "dispatch", 1, AgentQueryOptions::default())
+        .expect("callees");
+    assert_eq!(amb.status, AgentStatus::Ambiguous);
+    assert!(amb.candidates.len() >= 2);
+    let alpha = amb
+        .candidates
+        .iter()
+        .find(|c| c.file == "pkg/alpha.py")
+        .expect("alpha");
+    let r = agent::find_callees(&store, "main", &alpha.id, 2, AgentQueryOptions::default())
+        .expect("callees");
+    let names: Vec<_> = callee_symbols(&r).into_iter().map(|(n, _)| n).collect();
+    assert_eq!(names, ["alpha_end"]);
+}

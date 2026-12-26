@@ -95,6 +95,8 @@ pub struct FindCalleesParams {
     pub function_name: String,
     /// How many hops to walk forward in the call graph (1–5, default 1).
     pub depth: Option<u8>,
+    /// Also return name-only (inferred) callees. Default false.
+    pub include_inferred: Option<bool>,
     pub branch: Option<String>,
 }
 

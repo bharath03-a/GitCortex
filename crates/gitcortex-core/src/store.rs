@@ -9,6 +9,15 @@ use crate::{
 /// Hop cap shared by every `trace_path` implementation.
 pub const TRACE_PATH_MAX_HOPS: usize = 6;
 
+/// Result of an ID-based call-path search. `truncated` means a traversal bound
+/// stopped the search early, so an empty `path` is "not found within the
+/// bound", never a proven absence.
+#[derive(Debug, Clone, Default)]
+pub struct TracePathOutcome {
+    pub path: Vec<(Node, EdgeConfidence)>,
+    pub truncated: bool,
+}
+
 /// Structural predicate set for `search_by_attributes`. All fields are
 /// optional; a `None` field imposes no constraint. Set fields are ANDed.
 #[derive(Debug, Default, Clone)]
@@ -211,6 +220,31 @@ pub trait GraphStore: Send + Sync {
         for edge in self.list_all_edges(branch)? {
             if edge.kind == EdgeKind::Calls && edge.dst.as_str() == target_id {
                 if let Some(node) = callers.get(&edge.src.as_str()) {
+                    out.push((node.clone(), edge.confidence));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Direct callees of one exact node ID with the confidence of each call
+    /// edge. Mirror of [`GraphStore::find_callers_by_id_with_confidence`].
+    ///
+    /// The default filters the full graph in memory; stores should override.
+    fn find_callees_by_id_with_confidence(
+        &self,
+        branch: &str,
+        caller_id: &str,
+    ) -> Result<Vec<(Node, EdgeConfidence)>> {
+        let nodes: std::collections::HashMap<String, Node> = self
+            .list_all_nodes(branch)?
+            .into_iter()
+            .map(|n| (n.id.as_str(), n))
+            .collect();
+        let mut out = Vec::new();
+        for edge in self.list_all_edges(branch)? {
+            if edge.kind == EdgeKind::Calls && edge.src.as_str() == caller_id {
+                if let Some(node) = nodes.get(&edge.dst.as_str()) {
                     out.push((node.clone(), edge.confidence));
                 }
             }
@@ -645,7 +679,7 @@ pub trait GraphStore: Send + Sync {
         from_id: &str,
         to_id: &str,
         include_inferred: bool,
-    ) -> Result<Vec<(Node, EdgeConfidence)>> {
+    ) -> Result<TracePathOutcome> {
         let nodes: std::collections::HashMap<String, Node> = self
             .list_all_nodes(branch)?
             .into_iter()
@@ -714,10 +748,13 @@ pub trait GraphStore: Send + Sync {
                     rev.push((n.clone(), EdgeConfidence::Extracted));
                 }
                 rev.reverse();
-                return Ok(rev);
+                return Ok(TracePathOutcome {
+                    path: rev,
+                    truncated: false,
+                });
             }
         }
-        Ok(Vec::new())
+        Ok(TracePathOutcome::default())
     }
 
     /// Shortest call path between two symbols named by short or exact

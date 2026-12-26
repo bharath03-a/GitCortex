@@ -479,6 +479,7 @@ impl GitCortexServer {
             PlannedAction::FindCallees => self.find_callees(Parameters(FindCalleesParams {
                 function_name: symbol,
                 depth: p.depth,
+                include_inferred: None,
                 branch: p.branch,
             })),
             PlannedAction::LookupSymbol => self.lookup_symbol(Parameters(LookupSymbolParams {
@@ -1046,7 +1047,8 @@ impl GitCortexServer {
     #[tool(
         description = "Use when you need what a function calls (downstream). Find all functions/methods that the named function calls. \
         Inverse of find_callers — traces forward (downstream). Use depth=1..5 to walk multiple hops. \
-        Returns callees grouped by hop distance."
+        Returns callees grouped by hop distance, verified edges first; name-only (inferred) callees are hidden unless include_inferred=true. \
+        Ambiguous names return candidates (use a qualified_name or node id)."
     )]
     fn find_callees(&self, Parameters(p): Parameters<FindCalleesParams>) -> CallToolResult {
         let branch = self.resolve_branch(p.branch.as_deref());
@@ -1057,34 +1059,13 @@ impl GitCortexServer {
                 return CallToolResult::error(vec![ContentBlock::text("store mutex poisoned")])
             }
         };
-        match store.find_callees(&branch, &p.function_name, depth) {
-            Ok(result) => {
-                let hops: Vec<_> = result
-                    .hops
-                    .iter()
-                    .enumerate()
-                    .map(|(i, nodes)| {
-                        let callees: Vec<_> = nodes
-                            .iter()
-                            .map(|n| {
-                                json!({
-                                    "kind": n.kind.to_string(),
-                                    "name": n.name,
-                                    "qualified_name": n.qualified_name,
-                                    "file": n.file.display().to_string(),
-                                    "start_line": n.span.start_line,
-                                })
-                            })
-                            .collect();
-                        json!({ "hop": i + 1, "callees": callees })
-                    })
-                    .collect();
-                CallToolResult::structured(json!({
-                    "function": p.function_name,
-                    "depth": depth,
-                    "hops": hops,
-                }))
-            }
+        let options = super::agent::AgentQueryOptions {
+            limit: 100,
+            include_inferred: p.include_inferred.unwrap_or(false),
+            ..Default::default()
+        };
+        match super::agent::find_callees(&*store, &branch, &p.function_name, depth, options) {
+            Ok(response) => CallToolResult::structured(json!(response)),
             Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("query failed: {e}"))]),
         }
     }
@@ -1949,6 +1930,7 @@ impl GitCortexServer {
                     .get("depth")
                     .and_then(|v| v.as_u64())
                     .map(|n| n as u8),
+                include_inferred: p.params.get("include_inferred").and_then(|v| v.as_bool()),
                 branch: branch_val,
             })),
             "find_unused_symbols" => {

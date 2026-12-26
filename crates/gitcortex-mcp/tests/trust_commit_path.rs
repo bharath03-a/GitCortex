@@ -241,9 +241,56 @@ def build_client():
         "expected Uses edge from src/requests/sessions.py::session -> Session"
     );
 
-    // Verified production used_by ranks ahead of tests and contains; name-only
-    // (inferred) evidence is ranked after every non-inferred row.
-    let sub = agent::get_subgraph(
+    // Tight budget: verified production used_by must survive 20 `contains` rows
+    // and 25 test rows, and rank ahead of both.
+    let tight = agent::get_subgraph(
+        &store,
+        "main",
+        "Session",
+        2,
+        "both",
+        AgentQueryOptions {
+            limit: 20,
+            budget_tokens: 1200,
+            ..Default::default()
+        },
+    )
+    .expect("get_subgraph");
+    assert_eq!(tight.status, AgentStatus::Ok);
+    let direct_pos = tight
+        .evidence
+        .iter()
+        .position(|e| e.relation == "used_by" && e.file == "src/requests/direct.py")
+        .expect("src/requests/direct.py must survive the tight budget");
+    assert_eq!(tight.evidence[direct_pos].confidence, "resolved");
+    if let Some(first_test_pos) = tight.evidence.iter().position(|e| e.is_test) {
+        assert!(
+            direct_pos < first_test_pos,
+            "resolved used_by must precede tests"
+        );
+    }
+    let first_contains = tight.evidence.iter().position(|e| e.relation == "contains");
+    if let Some(first_contains_pos) = first_contains {
+        assert!(
+            direct_pos < first_contains_pos,
+            "resolved used_by must precede contains"
+        );
+    }
+    assert!(
+        tight.evidence.iter().all(|e| e.confidence != "inferred")
+            || tight
+                .evidence
+                .iter()
+                .rposition(|e| e.confidence != "inferred")
+                < tight
+                    .evidence
+                    .iter()
+                    .position(|e| e.confidence == "inferred"),
+        "inferred rows must follow every verified row"
+    );
+
+    // Roomy budget: the name-only api.py use still appears, after all verified rows.
+    let roomy = agent::get_subgraph(
         &store,
         "main",
         "Session",
@@ -256,38 +303,19 @@ def build_client():
         },
     )
     .expect("get_subgraph");
-    assert_eq!(sub.status, AgentStatus::Ok);
-    let pos = |file: &str| {
-        sub.evidence
-            .iter()
-            .position(|e| e.relation == "used_by" && e.file == file)
-            .unwrap_or_else(|| panic!("{file} must appear in Session subgraph evidence"))
-    };
-    let api_pos = pos("src/requests/api.py");
-    let direct_pos = pos("src/requests/direct.py");
-    let last_verified = sub
+    let api = roomy
+        .evidence
+        .iter()
+        .position(|e| e.relation == "used_by" && e.file == "src/requests/api.py")
+        .expect("src/requests/api.py must appear with a roomy budget");
+    assert_eq!(roomy.evidence[api].confidence, "inferred");
+    let last_verified = roomy
         .evidence
         .iter()
         .rposition(|e| e.confidence != "inferred")
         .expect("verified evidence");
-    for (path, at) in [("api.py", api_pos), ("direct.py", direct_pos)] {
-        if sub.evidence[at].confidence == "inferred" {
-            assert!(
-                at > last_verified,
-                "{path} inferred row precedes verified rows"
-            );
-        } else {
-            if let Some(first_test_pos) = sub.evidence.iter().position(|e| e.is_test) {
-                assert!(at < first_test_pos, "{path} must rank ahead of tests");
-            }
-            if let Some(first_contains_pos) =
-                sub.evidence.iter().position(|e| e.relation == "contains")
-            {
-                assert!(
-                    at < first_contains_pos,
-                    "{path} must rank ahead of contains"
-                );
-            }
-        }
-    }
+    assert!(
+        api > last_verified,
+        "inferred api.py must follow every verified row"
+    );
 }

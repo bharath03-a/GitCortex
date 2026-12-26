@@ -275,6 +275,9 @@ pub enum QueryCmd {
         name: String,
         #[arg(long, default_value_t = 1)]
         depth: u8,
+        /// Include name-only (inferred) edges, excluded by default.
+        #[arg(long)]
+        include_inferred: bool,
         #[arg(long, default_value_t = default_branch())]
         branch: String,
     },

@@ -1860,6 +1860,9 @@ pub struct BranchGcReport {
 /// inside it. Reads open a fresh `Connection` per operation; incremental writes
 /// reuse one persistent `Writer` so its prepared statements survive between
 /// `apply_diff` calls.
+const DEFAULT_TRACE_MAX_VISITED: usize = 20_000;
+const DEFAULT_TRACE_MAX_ENDPOINTS: usize = 25;
+
 pub struct KuzuGraphStore {
     db: WriterCell,
     repo_id: String,
@@ -1873,6 +1876,10 @@ pub struct KuzuGraphStore {
     /// Whether a reference table is proven empty on this exclusive store handle.
     /// A false entry means facts may exist and lookups must go to Kuzu.
     reference_tables_empty: HashMap<String, bool>,
+    /// Traversal bounds for call-path search; hitting one is reported, never
+    /// returned as a plain "no path".
+    trace_max_visited: usize,
+    trace_max_endpoints: usize,
     /// Held for the store's lifetime so every in-process Kuzu owner participates
     /// in the same cross-process exclusion protocol.
     _repository_lock: Option<branch::RepositoryLock>,
@@ -2160,8 +2167,18 @@ impl KuzuGraphStore {
             registered_branches: std::sync::RwLock::new(registered),
             schema_ensured: std::sync::RwLock::new(HashSet::new()),
             reference_tables_empty: HashMap::new(),
+            trace_max_visited: DEFAULT_TRACE_MAX_VISITED,
+            trace_max_endpoints: DEFAULT_TRACE_MAX_ENDPOINTS,
             _repository_lock: repository_lock,
         })
+    }
+
+    /// Override the call-path traversal bounds (visited nodes, name-matched
+    /// endpoints). Mainly for tests that need to exercise truncation.
+    pub fn with_trace_limits(mut self, max_visited: usize, max_endpoints: usize) -> Self {
+        self.trace_max_visited = max_visited;
+        self.trace_max_endpoints = max_endpoints;
+        self
     }
 
     /// Persisted raw reference facts as `(src_id, src_file, target_name, kind, line)`.
@@ -2421,7 +2438,12 @@ impl Drop for RecoverOnUnwind<'_, '_> {
 impl KuzuGraphStore {
     /// IDs of nodes named `name` (short) or whose qualified name equals it
     /// (when it contains `::` or `.`), capped at `limit`.
-    fn node_ids_matching(&self, branch: &str, name: &str, limit: usize) -> Result<Vec<String>> {
+    fn node_ids_matching(
+        &self,
+        branch: &str,
+        name: &str,
+        limit: Option<usize>,
+    ) -> Result<Vec<String>> {
         self.ensure_branch(branch)?;
         let nt = db_schema::node_table(branch);
         let field = if name.contains("::") || name.contains('.') {
@@ -2430,13 +2452,14 @@ impl KuzuGraphStore {
             "name"
         };
         let name_esc = esc(name);
+        let limit = limit.map(|n| format!(" LIMIT {n}")).unwrap_or_default();
         let conn = self.conn()?;
         let result = conn
             .query(&format!(
                 "MATCH (n:{nt}) WHERE n.{field} = '{name_esc}' \
                  AND n.kind <> 'file' AND n.kind <> 'folder' AND n.kind <> 'module' \
                  AND n.kind <> 'section' \
-                 RETURN n.id ORDER BY n.file, n.start_line LIMIT {limit}"
+                 RETURN n.id ORDER BY n.file, n.start_line{limit}"
             ))
             .map_err(|e| GitCortexError::Store(e.to_string()))?;
         Ok(result
@@ -2605,6 +2628,38 @@ impl GraphStore for KuzuGraphStore {
         Ok(out)
     }
 
+    fn find_callees_by_id_with_confidence(
+        &self,
+        branch: &str,
+        caller_id: &str,
+    ) -> Result<Vec<(Node, EdgeConfidence)>> {
+        self.ensure_branch(branch)?;
+        let nt = db_schema::node_table(branch);
+        let et = db_schema::edge_table(branch);
+        let id_esc = esc(caller_id);
+        let conn = self.conn()?;
+        let result = conn
+            .query(&format!(
+                "MATCH (caller:{nt})-[e:{et} {{kind: 'calls'}}]->(n:{nt}) \
+                 WHERE caller.id = '{id_esc}' \
+                 RETURN {NODE_COLS}, e.confidence"
+            ))
+            .map_err(|e| GitCortexError::Store(e.to_string()))?;
+        let mut out = Vec::new();
+        for row in result {
+            if row.len() <= NODE_COL_COUNT {
+                continue;
+            }
+            let confidence =
+                EdgeConfidence::from_label(&str_val(&row[NODE_COL_COUNT]).unwrap_or_default());
+            match row_to_node(row) {
+                Ok(node) => out.push((node, confidence)),
+                Err(e) => tracing::debug!("skipping malformed row in find_callees_by_id: {e}"),
+            }
+        }
+        Ok(out)
+    }
+
     fn find_callers_by_id_with_confidence(
         &self,
         branch: &str,
@@ -2654,7 +2709,7 @@ impl GraphStore for KuzuGraphStore {
         self.ensure_branch(branch)?;
         let depth = depth.min(5);
         let mut hops: Vec<Vec<Node>> = Vec::new();
-        let mut frontier: Vec<String> = self.node_ids_matching(branch, function_name, 5_000)?;
+        let mut frontier: Vec<String> = self.node_ids_matching(branch, function_name, None)?;
         // Seeds are the target, never their own callers.
         let mut seen: HashSet<String> = frontier.iter().cloned().collect();
 
@@ -3254,13 +3309,28 @@ impl GraphStore for KuzuGraphStore {
     }
 
     fn trace_path(&self, branch: &str, from: &str, to: &str) -> Result<Vec<Node>> {
-        const MAX_ENDPOINTS: usize = 25;
-        let sources = self.node_ids_matching(branch, from, MAX_ENDPOINTS)?;
-        let targets = self.node_ids_matching(branch, to, MAX_ENDPOINTS)?;
+        let cap = self.trace_max_endpoints;
+        let endpoints = |name: &str| -> Result<Vec<String>> {
+            let ids = self.node_ids_matching(branch, name, Some(cap + 1))?;
+            if ids.len() > cap {
+                return Err(GitCortexError::Store(format!(
+                    "endpoint '{name}' matches more than {cap} definitions; trace by node id instead of by name"
+                )));
+            }
+            Ok(ids)
+        };
+        let sources = endpoints(from)?;
+        let targets = endpoints(to)?;
         let mut best: Vec<Node> = Vec::new();
         for src in &sources {
             for dst in &targets {
-                let path = self.trace_path_by_id(branch, src, dst, false)?;
+                let outcome = self.trace_path_by_id(branch, src, dst, false)?;
+                if outcome.truncated {
+                    return Err(GitCortexError::Store(
+                        "call-path search is incomplete: traversal bound reached".to_owned(),
+                    ));
+                }
+                let path = outcome.path;
                 if !path.is_empty() && (best.is_empty() || path.len() < best.len()) {
                     best = path.into_iter().map(|(n, _)| n).collect();
                 }
@@ -3275,10 +3345,8 @@ impl GraphStore for KuzuGraphStore {
         from_id: &str,
         to_id: &str,
         include_inferred: bool,
-    ) -> Result<Vec<(Node, EdgeConfidence)>> {
-        use gitcortex_core::store::TRACE_PATH_MAX_HOPS;
-        // Bounds the per-query fan-out on very dense graphs.
-        const MAX_VISITED: usize = 20_000;
+    ) -> Result<gitcortex_core::store::TracePathOutcome> {
+        use gitcortex_core::store::{TracePathOutcome, TRACE_PATH_MAX_HOPS};
         let passes: &[bool] = if include_inferred {
             &[false, true]
         } else {
@@ -3302,10 +3370,18 @@ impl GraphStore for KuzuGraphStore {
                             found = true;
                             break 'bfs;
                         }
-                        if seen.len() < MAX_VISITED && seen.insert(callee.clone()) {
+                        if seen.insert(callee.clone()) {
                             parent.insert(callee.clone(), (cur.clone(), conf));
                             next.push(callee);
                         }
+                    }
+                    // Stop issuing queries the moment the bound is hit: an
+                    // incomplete search must say so, not look like "no path".
+                    if seen.len() >= self.trace_max_visited {
+                        return Ok(TracePathOutcome {
+                            path: Vec::new(),
+                            truncated: true,
+                        });
                     }
                 }
                 if next.is_empty() {
@@ -3335,13 +3411,16 @@ impl GraphStore for KuzuGraphStore {
                     .into_iter()
                     .map(|n| (n.id.as_str(), n))
                     .collect();
-                return Ok(ids
-                    .into_iter()
-                    .filter_map(|(id, conf)| by_id.get(&id).map(|n| (n.clone(), conf)))
-                    .collect());
+                return Ok(TracePathOutcome {
+                    path: ids
+                        .into_iter()
+                        .filter_map(|(id, conf)| by_id.get(&id).map(|n| (n.clone(), conf)))
+                        .collect(),
+                    truncated: false,
+                });
             }
         }
-        Ok(Vec::new())
+        Ok(TracePathOutcome::default())
     }
 
     fn list_symbols_in_range(

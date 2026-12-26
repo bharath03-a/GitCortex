@@ -159,26 +159,21 @@ pub fn run(cmd: QueryCmd) -> Result<()> {
         QueryCmd::FindCallees {
             name,
             depth,
+            include_inferred,
             branch,
         } => {
-            let result = store.find_callees(&branch, &name, depth)?;
-            if result.hops.iter().all(|h| h.is_empty()) {
-                println!("{}", empty_msg(&format!("no callees of '{name}'"), &branch));
-            } else {
-                println!(
-                    "{} {}",
-                    paint(header_style(), "callees of"),
-                    paint(name_style(), &format!("'{name}'")),
-                );
-                for (i, hop_nodes) in result.hops.iter().enumerate() {
-                    if !hop_nodes.is_empty() {
-                        println!("  {} {}:", paint(hint_style(), "hop"), i + 1);
-                        for n in hop_nodes {
-                            println!("    {}", node_line(n));
-                        }
-                    }
-                }
-            }
+            let response = gitcortex_mcp::mcp::agent::find_callees(
+                &store,
+                &branch,
+                &name,
+                depth,
+                gitcortex_mcp::mcp::agent::AgentQueryOptions {
+                    limit: 100,
+                    include_inferred,
+                    ..Default::default()
+                },
+            )?;
+            print_agent_callees(&response, &branch);
         }
 
         QueryCmd::FindImplementors { name, branch } => {
@@ -460,20 +455,7 @@ fn print_agent_subgraph(response: &gitcortex_mcp::mcp::agent::AgentSubgraphRespo
         paint(header_style(), "[GitCortex]"),
         paint(hint_style(), &response.answer)
     );
-    if !response.candidates.is_empty() {
-        println!("  {}", paint(header_style(), "qualified candidates:"));
-        for candidate in &response.candidates {
-            println!(
-                "    {} {}  {}",
-                paint(kind_style_from_str(&candidate.kind), &candidate.kind),
-                paint(name_style(), &candidate.qualified_name),
-                paint(
-                    path_style(),
-                    &format!("{}:{}", candidate.file, candidate.start_line)
-                )
-            );
-        }
-    }
+    print_candidates(&response.candidates);
     for item in &response.evidence {
         println!(
             "  {} {}  {}  {}",
@@ -515,20 +497,7 @@ fn print_agent_callers(response: &gitcortex_mcp::mcp::agent::AgentCallersRespons
             &response.answer,
         )
     );
-    if !response.candidates.is_empty() {
-        println!("  {}", paint(header_style(), "qualified candidates:"));
-        for candidate in &response.candidates {
-            println!(
-                "    {} {}  {}",
-                paint(kind_style_from_str(&candidate.kind), &candidate.kind),
-                paint(name_style(), &candidate.qualified_name),
-                paint(
-                    path_style(),
-                    &format!("{}:{}", candidate.file, candidate.start_line)
-                )
-            );
-        }
-    }
+    print_candidates(&response.candidates);
     for item in &response.evidence {
         println!(
             "  {} {} {}  {}  {}",
@@ -562,20 +531,7 @@ fn print_agent_trace_path(response: &gitcortex_mcp::mcp::agent::AgentTracePathRe
         paint(header_style(), "[GitCortex]"),
         paint(hint_style(), &response.answer)
     );
-    if !response.candidates.is_empty() {
-        println!("  {}", paint(header_style(), "qualified candidates:"));
-        for candidate in &response.candidates {
-            println!(
-                "    {} {}  {}",
-                paint(kind_style_from_str(&candidate.kind), &candidate.kind),
-                paint(name_style(), &candidate.qualified_name),
-                paint(
-                    path_style(),
-                    &format!("{}:{}", candidate.file, candidate.start_line)
-                )
-            );
-        }
-    }
+    print_candidates(&response.candidates);
     for (i, step) in response.path.iter().enumerate() {
         let lead = if i == 0 {
             " ".to_owned()
@@ -596,6 +552,59 @@ fn print_agent_trace_path(response: &gitcortex_mcp::mcp::agent::AgentTracePathRe
     }
     if let Some(next) = &response.next_action {
         println!("  {}", paint(hint_style(), next));
+    }
+}
+
+fn print_agent_callees(response: &gitcortex_mcp::mcp::agent::AgentCalleesResponse, branch: &str) {
+    print_candidates(&response.candidates);
+    if response.hops.iter().all(|h| h.callees.is_empty()) {
+        println!("{}", empty_msg(&response.answer, branch));
+    } else {
+        println!(
+            "{} {}",
+            paint(header_style(), "callees of"),
+            paint(name_style(), &format!("'{}'", response.function)),
+        );
+        for hop in &response.hops {
+            if hop.callees.is_empty() {
+                continue;
+            }
+            println!("  {} {}:", paint(hint_style(), "hop"), hop.hop);
+            for c in &hop.callees {
+                println!(
+                    "    {} {} {}  {}",
+                    paint(name_style(), &c.qualified_name),
+                    paint(kind_style_from_str(&c.kind), &format!("({})", c.kind)),
+                    paint(path_style(), &format!("{}:{}", c.file, c.start_line)),
+                    paint(hint_style(), &format!("[{}]", c.confidence)),
+                );
+            }
+        }
+    }
+    if let Some(next) = &response.next_action {
+        println!("  {}", paint(hint_style(), next));
+    }
+}
+
+/// One candidate row; the node id lets a user disambiguate symbols that share
+/// a qualified name.
+pub(crate) fn candidate_line(c: &gitcortex_mcp::mcp::agent::SymbolCandidate) -> String {
+    format!(
+        "{} {}  {}  id={}",
+        c.kind,
+        c.qualified_name,
+        format_args!("{}:{}", c.file, c.start_line),
+        c.id
+    )
+}
+
+fn print_candidates(candidates: &[gitcortex_mcp::mcp::agent::SymbolCandidate]) {
+    if candidates.is_empty() {
+        return;
+    }
+    println!("  {}", paint(header_style(), "qualified candidates:"));
+    for candidate in candidates {
+        println!("    {}", paint(name_style(), &candidate_line(candidate)));
     }
 }
 
@@ -625,20 +634,7 @@ fn print_agent_symbol_context(response: &gitcortex_mcp::mcp::agent::AgentSymbolC
             )
         );
     }
-    if !response.candidates.is_empty() {
-        println!("  {}", paint(header_style(), "qualified candidates:"));
-        for candidate in &response.candidates {
-            println!(
-                "    {} {}  {}",
-                paint(kind_style_from_str(&candidate.kind), &candidate.kind),
-                paint(name_style(), &candidate.qualified_name),
-                paint(
-                    path_style(),
-                    &format!("{}:{}", candidate.file, candidate.start_line)
-                )
-            );
-        }
-    }
+    print_candidates(&response.candidates);
     for (label, relations) in [
         ("callers", &response.callers),
         ("callees", &response.callees),
@@ -768,5 +764,30 @@ mod tests {
             assert_eq!(parsed["coverage"]["returned"], returned);
             assert_eq!(parsed["coverage"]["truncated"], returned < 30);
         }
+    }
+}
+
+#[cfg(test)]
+mod candidate_tests {
+    use super::candidate_line;
+    use gitcortex_mcp::mcp::agent::SymbolCandidate;
+
+    #[test]
+    fn candidate_line_carries_the_node_id() {
+        let c = SymbolCandidate {
+            id: "0b9f9e2c-0000-5000-8000-000000000001".to_owned(),
+            name: "dispatch".to_owned(),
+            qualified_name: "dispatch".to_owned(),
+            kind: "function".to_owned(),
+            file: "pkg/alpha.py".to_owned(),
+            start_line: 4,
+            visibility: "pub".to_owned(),
+        };
+        let line = candidate_line(&c);
+        assert!(
+            line.contains("id=0b9f9e2c-0000-5000-8000-000000000001"),
+            "{line}"
+        );
+        assert!(line.contains("pkg/alpha.py:4"), "{line}");
     }
 }

@@ -384,7 +384,7 @@ pub fn find_callers<S: GraphStore + ?Sized>(
                     confidence_mix: ConfidenceMix::default(),
                 },
                 next_action: Some(
-                    "Repeat find_callers with one candidate's qualified_name.".to_owned(),
+                    ambiguity_next_action("find_callers"),
                 ),
             });
         }
@@ -553,7 +553,7 @@ pub fn get_subgraph<S: GraphStore + ?Sized>(
                     truncated: false,
                 },
                 next_action: Some(
-                    "Repeat get_subgraph with one candidate's qualified_name.".to_owned(),
+                    ambiguity_next_action("get_subgraph"),
                 ),
             });
         }
@@ -594,7 +594,10 @@ pub fn get_subgraph<S: GraphStore + ?Sized>(
     let mut seen = HashSet::new();
     let mut counts = std::collections::BTreeMap::new();
 
-    for edge in &graph.edges {
+    // Strongest confidence first, so a parallel verified edge is never shadowed.
+    let mut ordered: Vec<&gitcortex_core::graph::Edge> = graph.edges.iter().collect();
+    ordered.sort_by_key(|edge| confidence_rank(&edge.confidence));
+    for edge in ordered {
         let src = edge.src.as_str();
         let dst = edge.dst.as_str();
         let (other_id, edge_direction) = if src == target_id {
@@ -733,7 +736,7 @@ pub fn symbol_context<S: GraphStore + ?Sized>(
                     confidence_mix: ConfidenceMix::default(),
                 },
                 next_action: Some(
-                    "Repeat symbol_context with one candidate's qualified_name.".to_owned(),
+                    ambiguity_next_action("symbol_context"),
                 ),
             });
         }
@@ -877,6 +880,186 @@ fn relation_line(direction: &str, edge_line: Option<u32>, other: &Node) -> u32 {
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct CalleeNode {
+    pub kind: String,
+    pub name: String,
+    pub qualified_name: String,
+    pub file: String,
+    pub start_line: u32,
+    pub confidence: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CalleeHop {
+    pub hop: usize,
+    pub callees: Vec<CalleeNode>,
+}
+
+/// Keeps the pre-GCX-7 `function`/`depth`/`hops` shape and adds resolution,
+/// confidence, and coverage fields next to it.
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentCalleesResponse {
+    pub status: AgentStatus,
+    pub answer: String,
+    pub function: String,
+    pub branch: String,
+    pub depth: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<SymbolCandidate>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub candidates: Vec<SymbolCandidate>,
+    pub hops: Vec<CalleeHop>,
+    pub coverage: Coverage,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_action: Option<String>,
+}
+
+/// Callees of exactly one resolved symbol, by node ID, strongest edge first.
+/// Name-only (inferred) edges are left out unless `include_inferred` is set.
+pub fn find_callees<S: GraphStore + ?Sized>(
+    store: &S,
+    branch: &str,
+    query: &str,
+    depth: u8,
+    options: AgentQueryOptions,
+) -> Result<AgentCalleesResponse> {
+    let depth = depth.clamp(1, 5);
+    let limit = options.limit.clamp(1, MAX_LIMIT);
+    let empty = |status, answer: String, candidates, next: Option<String>| AgentCalleesResponse {
+        status,
+        answer,
+        function: query.to_owned(),
+        branch: branch.to_owned(),
+        depth,
+        symbol: None,
+        candidates,
+        hops: Vec::new(),
+        coverage: Coverage {
+            total: 0,
+            returned: 0,
+            truncated: false,
+            confidence_mix: ConfidenceMix::default(),
+        },
+        next_action: next,
+    };
+    let target = match resolve_symbol(store, branch, query)? {
+        Resolution::Exact(node) => *node,
+        Resolution::Ambiguous(nodes) => {
+            return Ok(empty(
+                AgentStatus::Ambiguous,
+                format!(
+                    "'{query}' matches {} code symbols; choose a qualified symbol before listing callees.",
+                    nodes.len()
+                ),
+                candidate_head(nodes, 5),
+                Some(ambiguity_next_action("find_callees")),
+            ));
+        }
+        Resolution::NotFound(nodes) => {
+            return Ok(empty(
+                AgentStatus::NotFound,
+                format!("No exact code symbol matching '{query}' was found."),
+                candidate_head(nodes, 5),
+                Some("Use search_code to find the exact qualified symbol.".to_owned()),
+            ));
+        }
+    };
+
+    let mut seen: HashSet<String> = HashSet::from([target.id.as_str()]);
+    let mut omitted: HashSet<String> = HashSet::new();
+    let mut frontier = vec![target.id.as_str()];
+    let mut mix = ConfidenceMix::default();
+    let mut hops: Vec<Vec<(Node, EdgeConfidence)>> = Vec::new();
+    for _ in 0..depth {
+        let mut pairs = Vec::new();
+        for id in &frontier {
+            pairs.extend(store.find_callees_by_id_with_confidence(branch, id)?);
+        }
+        // Strongest edge first, then dedup, then the inferred filter.
+        pairs.sort_by(rank_callers);
+        pairs.retain(|(node, confidence)| {
+            if seen.contains(&node.id.as_str()) {
+                return false;
+            }
+            if *confidence == EdgeConfidence::Inferred && !options.include_inferred {
+                omitted.insert(node.id.as_str());
+                return false;
+            }
+            seen.insert(node.id.as_str());
+            true
+        });
+        frontier = pairs.iter().map(|(n, _)| n.id.as_str()).collect();
+        hops.push(pairs);
+        if frontier.is_empty() {
+            break;
+        }
+    }
+    mix.inferred_omitted = omitted.difference(&seen).count();
+
+    let total: usize = hops.iter().map(Vec::len).sum();
+    let mut budget = limit;
+    let hops: Vec<CalleeHop> = hops
+        .into_iter()
+        .enumerate()
+        .map(|(i, pairs)| {
+            let callees = pairs
+                .into_iter()
+                .take(budget)
+                .map(|(node, confidence)| {
+                    match confidence {
+                        EdgeConfidence::Extracted => mix.extracted += 1,
+                        EdgeConfidence::Resolved => mix.resolved += 1,
+                        EdgeConfidence::Inferred => mix.inferred += 1,
+                    }
+                    CalleeNode {
+                        kind: node.kind.to_string(),
+                        name: node.name.clone(),
+                        qualified_name: node.qualified_name.clone(),
+                        file: node.file.display().to_string(),
+                        start_line: node.span.start_line,
+                        confidence: confidence.to_string(),
+                    }
+                })
+                .collect::<Vec<_>>();
+            budget -= callees.len();
+            CalleeHop {
+                hop: i + 1,
+                callees,
+            }
+        })
+        .collect();
+    let returned: usize = hops.iter().map(|h| h.callees.len()).sum();
+    let next_action = omitted_next_action(mix.inferred_omitted);
+    Ok(AgentCalleesResponse {
+        status: AgentStatus::Ok,
+        answer: format!(
+            "{total} callee(s) within {depth} hop(s) of '{}'.{}",
+            target.qualified_name,
+            omitted_note(mix.inferred_omitted)
+        ),
+        function: query.to_owned(),
+        branch: branch.to_owned(),
+        depth,
+        symbol: Some(to_candidate(&target)),
+        candidates: Vec::new(),
+        hops,
+        coverage: Coverage {
+            total,
+            returned,
+            truncated: returned < total,
+            confidence_mix: mix,
+        },
+        next_action,
+    })
+}
+
+fn ambiguity_next_action(tool: &str) -> String {
+    format!(
+        "Repeat {tool} with one candidate's qualified_name, or its node id when qualified names are identical."
+    )
+}
+
 fn omitted_next_action(omitted: usize) -> Option<String> {
     (omitted > 0).then(|| {
         "Repeat with include_inferred=true to see unverified name-only edges; do not treat the visible set as complete."
@@ -920,6 +1103,9 @@ pub struct AgentTracePathResponse {
     pub to: String,
     pub branch: String,
     pub found: bool,
+    /// A traversal bound stopped the search: `found: false` is then
+    /// "not found within the bound", not "no path".
+    pub truncated: bool,
     pub hops: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub candidates: Vec<SymbolCandidate>,
@@ -948,6 +1134,7 @@ pub fn trace_path<S: GraphStore + ?Sized>(
                 to: to.to_owned(),
                 branch: branch.to_owned(),
                 found: !path.is_empty(),
+                truncated: false,
                 hops: path.len().saturating_sub(1),
                 candidates,
                 path,
@@ -968,9 +1155,7 @@ pub fn trace_path<S: GraphStore + ?Sized>(
                     ),
                     candidate_head(nodes, 5),
                     Vec::new(),
-                    Some(format!(
-                        "Repeat trace_path with one candidate's qualified_name as `{role}`."
-                    )),
+                    Some(ambiguity_next_action(&format!("trace_path as `{role}`"))),
                 ));
             }
             Resolution::NotFound(nodes) => {
@@ -987,7 +1172,25 @@ pub fn trace_path<S: GraphStore + ?Sized>(
     let (start, end) = (&endpoints[0], &endpoints[1]);
     let (start_id, end_id) = (start.id.as_str(), end.id.as_str());
 
-    let path = store.trace_path_by_id(branch, &start_id, &end_id, options.include_inferred)?;
+    let outcome = store.trace_path_by_id(branch, &start_id, &end_id, options.include_inferred)?;
+    if outcome.truncated {
+        let mut response = respond(
+            AgentStatus::Ok,
+            format!(
+                "Search incomplete: the traversal bound was reached before '{}' could be connected to '{}'; this is not evidence that no path exists.",
+                start.qualified_name, end.qualified_name
+            ),
+            Vec::new(),
+            Vec::new(),
+            Some(
+                "Narrow the endpoints (use qualified names or node ids closer together) or trace from an intermediate symbol."
+                    .to_owned(),
+            ),
+        );
+        response.truncated = true;
+        return Ok(response);
+    }
+    let path = outcome.path;
     if path.is_empty() {
         let max = gitcortex_core::store::TRACE_PATH_MAX_HOPS;
         let (answer, next) = if options.include_inferred {
@@ -1280,8 +1483,8 @@ fn resolve_symbol<S: GraphStore + ?Sized>(
     let query = query.trim();
     // A node ID (as returned in `candidates`) is the one selector that stays
     // unambiguous when several symbols share a qualified name.
-    if gitcortex_core::graph::NodeId::try_from(query).is_ok() {
-        let mut by_id = store.get_nodes_by_ids(branch, &[query.to_owned()])?;
+    if let Ok(node_id) = gitcortex_core::graph::NodeId::try_from(query) {
+        let mut by_id = store.get_nodes_by_ids(branch, &[node_id.as_str()])?;
         by_id.retain(is_code_node);
         if let Some(node) = by_id.pop() {
             return Ok(Resolution::Exact(Box::new(node)));
