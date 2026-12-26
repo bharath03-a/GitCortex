@@ -100,7 +100,7 @@ enum Commands {
     Serve {
         /// Expose all individual tools in addition to the `gcx` dispatch tool.
         /// By default only the compact single-tool schema is exposed to minimise
-        /// per-turn token overhead (~200 tokens vs ~14 000 in full mode).
+        /// per-turn token overhead (~700 tokens vs ~7 000 in full mode; see scripts/mcp_overhead.py).
         #[arg(long)]
         full: bool,
     },
