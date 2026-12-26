@@ -832,3 +832,124 @@ fn node_budget_keeps_extracted_over_resolved() {
         "extracted must outrank resolved"
     );
 }
+
+fn plain_defs(names: &[&str]) -> String {
+    names
+        .iter()
+        .map(|n| format!("def {n}():\n    return 0\n\n"))
+        .collect()
+}
+
+fn opts(include_inferred: bool, limit: usize) -> AgentQueryOptions {
+    AgentQueryOptions {
+        include_inferred,
+        limit,
+        ..Default::default()
+    }
+}
+
+fn risk_order(level: &str) -> u8 {
+    ["LOW", "MEDIUM", "HIGH", "CRITICAL"]
+        .iter()
+        .position(|l| *l == level)
+        .expect("known risk level") as u8
+}
+
+#[test]
+fn inferred_direct_edge_never_shadows_verified_two_hop_caller() {
+    let _l = KUZU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_t, mut store) = build_store(&[(
+        "pkg/m.py",
+        plain_defs(&["target_fn", "via_b", "caller_a", "caller_c", "caller_d"]),
+    )]);
+    add_edge(
+        &mut store,
+        "via_b",
+        "target_fn",
+        EdgeConfidence::Extracted,
+        1,
+    );
+    for caller in ["caller_a", "caller_c", "caller_d"] {
+        add_edge(&mut store, caller, "target_fn", EdgeConfidence::Inferred, 1);
+        add_edge(&mut store, caller, "via_b", EdgeConfidence::Extracted, 2);
+    }
+    let run = |include_inferred| {
+        agent::find_callers(&store, "main", "target_fn", 2, opts(include_inferred, 50))
+            .expect("callers")
+    };
+    let strict = run(false);
+    let loose = run(true);
+    assert_eq!(strict.risk_level, "MEDIUM", "{strict:?}");
+    assert!(
+        risk_order(&loose.risk_level) >= risk_order(&strict.risk_level),
+        "inferred lowered risk: {} -> {}",
+        strict.risk_level,
+        loose.risk_level
+    );
+    let verified = |r: &agent::AgentCallersResponse| -> Vec<String> {
+        let mut v: Vec<String> = r
+            .evidence
+            .iter()
+            .filter(|e| e.confidence != "inferred")
+            .map(|e| e.qualified_name.clone())
+            .collect();
+        v.sort();
+        v
+    };
+    assert_eq!(verified(&loose), verified(&strict));
+    assert_eq!(loose.evidence.len(), strict.evidence.len(), "no duplicates");
+}
+
+#[test]
+fn verified_callees_across_hops_claim_budget_before_inferred() {
+    let _l = KUZU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_t, mut store) = build_store(&[(
+        "pkg/m.py",
+        plain_defs(&[
+            "root_fn", "hop_one", "hop_two", "guess_a", "guess_b", "guess_c",
+        ]),
+    )]);
+    add_edge(
+        &mut store,
+        "root_fn",
+        "hop_one",
+        EdgeConfidence::Extracted,
+        1,
+    );
+    add_edge(
+        &mut store,
+        "hop_one",
+        "hop_two",
+        EdgeConfidence::Extracted,
+        1,
+    );
+    for guess in ["guess_a", "guess_b", "guess_c"] {
+        add_edge(&mut store, "root_fn", guess, EdgeConfidence::Inferred, 2);
+    }
+    let names = |r: &agent::AgentCalleesResponse| -> Vec<(usize, String, String)> {
+        r.hops
+            .iter()
+            .flat_map(|h| {
+                h.callees
+                    .iter()
+                    .map(move |c| (h.hop, c.name.clone(), c.confidence.clone()))
+            })
+            .collect()
+    };
+    let strict = agent::find_callees(&store, "main", "root_fn", 2, opts(false, 2)).expect("strict");
+    let loose = agent::find_callees(&store, "main", "root_fn", 2, opts(true, 2)).expect("loose");
+    let verified_strict: Vec<_> = names(&strict).into_iter().map(|(_, n, _)| n).collect();
+    assert_eq!(verified_strict, ["hop_one", "hop_two"]);
+    let verified_loose: Vec<_> = names(&loose)
+        .into_iter()
+        .filter(|(_, _, c)| c != "inferred")
+        .map(|(_, n, _)| n)
+        .collect();
+    assert_eq!(verified_loose, verified_strict, "{loose:?}");
+    assert_eq!(names(&loose).len(), 2, "limit respected: {loose:?}");
+
+    let roomy = agent::find_callees(&store, "main", "root_fn", 2, opts(true, 4)).expect("roomy");
+    let got = names(&roomy);
+    assert_eq!(got.len(), 4);
+    assert_eq!(got.iter().filter(|(_, _, c)| c == "inferred").count(), 2);
+}

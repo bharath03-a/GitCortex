@@ -413,34 +413,35 @@ pub fn find_callers<S: GraphStore + ?Sized>(
 
     let target_file = target.file.display().to_string();
     let target_summary = to_candidate(&target);
-    let mut seen: HashSet<String> = HashSet::new();
-    seen.insert(target.id.as_str());
+    let mut best: HashMap<String, EdgeConfidence> = HashMap::new();
+    let mut visited: HashSet<String> = HashSet::from([target.id.as_str()]);
     let mut frontier = vec![target.id.as_str()];
-    let mut evidence = Vec::new();
+    let mut hop_pairs: Vec<Vec<(Node, EdgeConfidence)>> = Vec::new();
     let mut mix = ConfidenceMix::default();
     let mut omitted: HashSet<String> = HashSet::new();
 
-    for hop in 1..=depth {
+    for _ in 1..=depth {
         let mut pairs = Vec::new();
         for target_id in &frontier {
             pairs.extend(store.find_callers_by_id_with_confidence(branch, target_id)?);
         }
-        // Strongest edge first, so a caller reachable by both a verified and a
-        // name-only edge keeps the verified one.
-        pairs.sort_by(rank_callers);
-        pairs.retain(|(node, confidence)| {
-            if seen.contains(&node.id.as_str()) {
-                return false;
-            }
-            if *confidence == EdgeConfidence::Inferred && !options.include_inferred {
-                omitted.insert(node.id.as_str());
-                return false;
-            }
-            seen.insert(node.id.as_str());
-            true
-        });
+        frontier = collect_hop(
+            &mut pairs,
+            &mut best,
+            &mut visited,
+            &mut omitted,
+            options.include_inferred,
+        );
+        hop_pairs.push(pairs);
+        if frontier.is_empty() {
+            break;
+        }
+    }
+    retain_strongest(&mut hop_pairs, &best);
 
-        frontier = pairs.iter().map(|(node, _)| node.id.as_str()).collect();
+    let mut evidence = Vec::new();
+    for (i, pairs) in hop_pairs.into_iter().enumerate() {
+        let hop = (i + 1) as u8;
         let mut hop_evidence = Vec::with_capacity(pairs.len());
         for (node, confidence) in pairs {
             match confidence {
@@ -452,13 +453,10 @@ pub fn find_callers<S: GraphStore + ?Sized>(
         }
         diversify_caller_evidence(&mut hop_evidence, &target_file);
         evidence.extend(hop_evidence);
-        if frontier.is_empty() {
-            break;
-        }
     }
 
     let total = evidence.len();
-    mix.inferred_omitted = omitted.difference(&seen).count();
+    mix.inferred_omitted = omitted.iter().filter(|id| !best.contains_key(*id)).count();
     // Hidden name-only callers still count toward risk: they are unverified,
     // not absent, and a LOW band built only from the visible set would mislead.
     let (_, risk_level) = weighted_risk_band(
@@ -966,7 +964,8 @@ pub fn find_callees<S: GraphStore + ?Sized>(
         }
     };
 
-    let mut seen: HashSet<String> = HashSet::from([target.id.as_str()]);
+    let mut best: HashMap<String, EdgeConfidence> = HashMap::new();
+    let mut visited: HashSet<String> = HashSet::from([target.id.as_str()]);
     let mut omitted: HashSet<String> = HashSet::new();
     let mut frontier = vec![target.id.as_str()];
     let mut mix = ConfidenceMix::default();
@@ -976,37 +975,48 @@ pub fn find_callees<S: GraphStore + ?Sized>(
         for id in &frontier {
             pairs.extend(store.find_callees_by_id_with_confidence(branch, id)?);
         }
-        // Strongest edge first, then dedup, then the inferred filter.
-        pairs.sort_by(rank_callers);
-        pairs.retain(|(node, confidence)| {
-            if seen.contains(&node.id.as_str()) {
-                return false;
-            }
-            if *confidence == EdgeConfidence::Inferred && !options.include_inferred {
-                omitted.insert(node.id.as_str());
-                return false;
-            }
-            seen.insert(node.id.as_str());
-            true
-        });
-        frontier = pairs.iter().map(|(n, _)| n.id.as_str()).collect();
+        frontier = collect_hop(
+            &mut pairs,
+            &mut best,
+            &mut visited,
+            &mut omitted,
+            options.include_inferred,
+        );
         hops.push(pairs);
         if frontier.is_empty() {
             break;
         }
     }
-    mix.inferred_omitted = omitted.difference(&seen).count();
+    retain_strongest(&mut hops, &best);
+    mix.inferred_omitted = omitted.iter().filter(|id| !best.contains_key(*id)).count();
 
     let total: usize = hops.iter().map(Vec::len).sum();
+    // Verified rows across all hops claim the budget before any inferred row.
     let mut budget = limit;
+    let mut keep: Vec<Vec<bool>> = hops.iter().map(|h| vec![false; h.len()]).collect();
+    for want_inferred in [false, true] {
+        for (hi, pairs) in hops.iter().enumerate() {
+            for (i, (_, confidence)) in pairs.iter().enumerate() {
+                if budget == 0 {
+                    break;
+                }
+                if (*confidence == EdgeConfidence::Inferred) == want_inferred {
+                    keep[hi][i] = true;
+                    budget -= 1;
+                }
+            }
+        }
+    }
     let hops: Vec<CalleeHop> = hops
         .into_iter()
+        .zip(keep)
         .enumerate()
-        .map(|(i, pairs)| {
+        .map(|(i, (pairs, keep))| {
             let callees = pairs
                 .into_iter()
-                .take(budget)
-                .map(|(node, confidence)| {
+                .zip(keep)
+                .filter(|(_, kept)| *kept)
+                .map(|((node, confidence), _)| {
                     match confidence {
                         EdgeConfidence::Extracted => mix.extracted += 1,
                         EdgeConfidence::Resolved => mix.resolved += 1,
@@ -1022,7 +1032,6 @@ pub fn find_callees<S: GraphStore + ?Sized>(
                     }
                 })
                 .collect::<Vec<_>>();
-            budget -= callees.len();
             CalleeHop {
                 hop: i + 1,
                 callees,
@@ -1578,6 +1587,50 @@ fn candidate_rank(node: &Node) -> (u8, u8) {
         Visibility::Private => 2,
     };
     (test, visibility)
+}
+
+/// Sorts one hop strongest-first and drops rows already held at equal or
+/// stronger confidence. A node first reached by a name-only edge stays
+/// eligible for a later verified edge; only first-time nodes extend the
+/// frontier. Returns the next frontier.
+fn collect_hop(
+    pairs: &mut Vec<(Node, EdgeConfidence)>,
+    best: &mut HashMap<String, EdgeConfidence>,
+    visited: &mut HashSet<String>,
+    omitted: &mut HashSet<String>,
+    include_inferred: bool,
+) -> Vec<String> {
+    pairs.sort_by(rank_callers);
+    let mut next = Vec::new();
+    pairs.retain(|(node, confidence)| {
+        let id = node.id.as_str();
+        if *confidence == EdgeConfidence::Inferred && !include_inferred {
+            omitted.insert(id);
+            return false;
+        }
+        if best
+            .get(&id)
+            .is_some_and(|held| confidence_rank(held) <= confidence_rank(confidence))
+        {
+            return false;
+        }
+        best.insert(id.clone(), *confidence);
+        if visited.insert(id.clone()) {
+            next.push(id);
+        }
+        true
+    });
+    next
+}
+
+/// Drops earlier name-only rows whose node later gained a verified edge.
+fn retain_strongest(
+    hops: &mut [Vec<(Node, EdgeConfidence)>],
+    best: &HashMap<String, EdgeConfidence>,
+) {
+    for pairs in hops {
+        pairs.retain(|(node, confidence)| best.get(&node.id.as_str()) == Some(confidence));
+    }
 }
 
 fn rank_callers(
