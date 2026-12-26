@@ -1486,7 +1486,7 @@ impl GitCortexServer {
         description = "Use when you know roughly what code does, or part of its name, but not where it is. Search the code graph by name or description. Returns a compact ranked \
         evidence envelope with file/line, signature, optional doc summary, and coverage counts. \
         Optional kind and file fields filter the ranked evidence before pagination. \
-        Compact evidence is the default; set include_details=true for signatures and docs. \
+        Compact evidence is the default: the top 3 hits carry signature and first doc line, every hit its line span; set include_details=true for all hits. \
         Uses deterministic lexical ranking (CamelCase-aware and typo-tolerant), with the same ranking as the CLI. \
         Use offset with coverage.next_offset for stable progressive expansion. Default limit=10."
     )]

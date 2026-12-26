@@ -199,7 +199,7 @@ pub struct SearchCodeParams {
     pub limit: Option<usize>,
     /// Zero-based ranked-result offset for progressive evidence expansion.
     pub offset: Option<usize>,
-    /// Include signatures and doc summaries. Defaults to false for compact evidence.
+    /// Include signatures and doc summaries for every hit, not just the top 3. Defaults to false.
     pub include_details: Option<bool>,
     pub branch: Option<String>,
 }

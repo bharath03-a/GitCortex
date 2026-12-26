@@ -317,13 +317,39 @@ fn compact_search_detail_preserves_more_evidence_within_the_same_budget() {
         )
         .expect("full response");
 
+        // Only the top hits carry signatures in compact mode, so the rest stay cheap.
         assert!(compact
             .evidence
             .iter()
-            .all(|item| item.signature.is_empty()));
-        assert!(compact.evidence.iter().all(|item| item.doc.is_none()));
+            .skip(3)
+            .all(|item| item.signature.is_empty() && item.doc.is_none()));
         assert!(compact.coverage.returned >= full.coverage.returned);
         assert!(full.evidence.iter().any(|item| !item.signature.is_empty()));
+    });
+}
+
+#[test]
+fn compact_search_top_hits_carry_signature_and_span() {
+    with_store(|store| {
+        let hits = search(store, "main", "Greeter", Some(20)).expect("search");
+        let response = format_search_page(
+            store,
+            "main",
+            "Greeter",
+            hits,
+            false,
+            0,
+            20,
+            SearchDetail::Compact,
+            usize::MAX,
+        )
+        .expect("compact response");
+        let top = &response.evidence[0];
+        assert!(!top.signature.is_empty(), "{top:?}");
+        assert!(response
+            .evidence
+            .iter()
+            .all(|item| item.end_line >= item.line));
     });
 }
 
