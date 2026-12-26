@@ -473,10 +473,15 @@ jobs:
                   repo, run_id = os.environ["REPO"], os.environ["RUN_ID"]
                   jobs = gh_lines(
                       f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100",
-                      ".jobs[] | {name, runner_name, steps, check_run_url}",
+                      ".jobs[] | {name, runner_name, runner_id, steps, check_run_url}",
                   )
                   job = next((j for j in jobs if j.get("name") == "rust · macos-latest"), None)
-                  if job is None or job.get("runner_name") or job.get("steps") != []:
+                  if (
+                      job is None
+                      or job.get("runner_name") != ""
+                      or job.get("runner_id") != 0
+                      or job.get("steps") != []
+                  ):
                       return False
                   url = job.get("check_run_url") or ""
                   prefix = f"https://api.github.com/repos/{repo}/check-runs/"
