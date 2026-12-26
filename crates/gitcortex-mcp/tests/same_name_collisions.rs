@@ -1,8 +1,8 @@
 //! Same-name symbols across modules, types and languages keep their own callers.
 mod support;
 
-use gitcortex_core::graph::GraphDiff;
-use gitcortex_core::schema::{EdgeKind, NodeKind};
+use gitcortex_core::graph::{Edge, GraphDiff};
+use gitcortex_core::schema::{EdgeConfidence, EdgeKind, NodeKind};
 use gitcortex_core::{graph::Node, store::GraphStore};
 use gitcortex_mcp::mcp::agent::{self, AgentQueryOptions, AgentStatus};
 use gitcortex_mcp::mcp::readiness;
@@ -428,11 +428,71 @@ fn inferred_callees_never_outrank_resolved_ones() {
         ..Default::default()
     };
     let limited = agent::symbol_context(&store, "main", "orchestrate", tight).unwrap();
-    assert!(
-        limited.callees.iter().all(|c| c.confidence == "extracted"),
+    assert_eq!(
+        confidences(&limited.callees),
+        ["extracted"; 3],
         "{:?}",
         limited.callees
     );
+}
+
+fn add_resolved_callees(store: &mut KuzuGraphStore) {
+    let id = |store: &KuzuGraphStore, name: &str| {
+        store.lookup_symbol("main", name, false).unwrap()[0]
+            .id
+            .clone()
+    };
+    let src = id(store, "orchestrate");
+    let edges = ["resolved_one", "resolved_two"]
+        .iter()
+        .map(|name| {
+            Edge::call(src.clone(), id(store, name), 1).with_confidence(EdgeConfidence::Resolved)
+        })
+        .collect();
+    let diff = GraphDiff {
+        added_edges: edges,
+        ..Default::default()
+    };
+    store.apply_diff("main", &diff).unwrap();
+}
+
+#[test]
+fn resolved_callees_rank_between_extracted_and_inferred() {
+    let noise = loss6_noise();
+    // Same file as `orchestrate`: relation evidence interleaves files within a
+    // confidence tier, so a different file would reorder resolved vs extracted.
+    let real = format!(
+        "{LOSS6_REAL}\ndef resolved_one():\n    return 1\n\ndef resolved_two():\n    return 2\n"
+    );
+    let (_repo, mut store) = repo_with(&[("pkg/real.py", &real), ("pkg/noise.py", &noise)]);
+    add_resolved_callees(&mut store);
+    let expected: Vec<&str> = [("extracted", 3), ("resolved", 2), ("inferred", 8)]
+        .iter()
+        .flat_map(|(c, n)| std::iter::repeat_n(*c, *n))
+        .collect();
+
+    let ctx = agent::symbol_context(&store, "main", "orchestrate", opts(true)).unwrap();
+    assert_eq!(confidences(&ctx.callees), expected);
+    let strict = agent::symbol_context(&store, "main", "orchestrate", opts(false)).unwrap();
+    assert_eq!(confidences(&strict.callees), &expected[..5]);
+
+    let tight = |limit| AgentQueryOptions {
+        limit,
+        include_inferred: true,
+        ..Default::default()
+    };
+    let four = agent::symbol_context(&store, "main", "orchestrate", tight(4)).unwrap();
+    assert_eq!(confidences(&four.callees), &expected[..4]);
+    let five = agent::symbol_context(&store, "main", "orchestrate", tight(5)).unwrap();
+    assert_eq!(confidences(&five.callees), &expected[..5]);
+
+    let hops = agent::find_callees(&store, "main", "orchestrate", 1, tight(6)).unwrap();
+    let got: Vec<&str> = hops
+        .hops
+        .iter()
+        .flat_map(|h| h.callees.iter().map(|c| c.confidence.as_str()))
+        .collect();
+    assert_eq!(got, &expected[..6]);
 }
 
 #[test]
