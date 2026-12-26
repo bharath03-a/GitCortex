@@ -82,6 +82,20 @@ pub struct WatcherContext {
     pub pending: Arc<AtomicBool>,
 }
 
+impl WatcherContext {
+    /// Start the checkout watcher for this server's graph.
+    pub fn spawn(self, root: PathBuf) -> tokio::task::JoinHandle<()> {
+        super::watcher::spawn_file_watcher_with_pending(
+            root,
+            self.store,
+            self.branch,
+            self.graph_revision,
+            self.unhealthy,
+            self.pending,
+        )
+    }
+}
+
 impl GitCortexServer {
     pub fn new(repo_root: &Path) -> anyhow::Result<Self> {
         Self::new_with_mode(repo_root, false)
