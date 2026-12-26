@@ -423,6 +423,9 @@ jobs:
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
     needs:
       - changes
       - workflow-lint
@@ -441,6 +444,9 @@ jobs:
       - name: Require all applicable checks to pass
         env:
           RESULTS: ${{ toJSON(needs) }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
           EVENT_NAME: ${{ github.event_name }}
           WORKFLOWS_CHANGED: ${{ needs.changes.outputs.workflows }}
           HOOKS_CHANGED: ${{ needs.changes.outputs.hooks }}
@@ -451,6 +457,24 @@ jobs:
           python3 - <<'PY'
           import json
           import os
+          import subprocess
+
+          def macos_never_got_runner() -> bool:
+              out = subprocess.run(
+                  ["gh", "api", "--paginate",
+                   f"repos/{os.environ['REPO']}/actions/runs/{os.environ['RUN_ID']}/jobs?per_page=100",
+                   "--jq", ".jobs[] | {name, runner_name, steps}"],
+                  capture_output=True, text=True, timeout=60,
+              )
+              if out.returncode != 0:
+                  print(f"jobs lookup failed, not waiving: {out.stderr.strip()}")
+                  return False
+              try:
+                  jobs = [json.loads(l) for l in out.stdout.splitlines() if l.strip()]
+              except json.JSONDecodeError:
+                  return False
+              job = next((j for j in jobs if j["name"] == "rust · macos-latest"), None)
+              return job is not None and not job["runner_name"] and not job["steps"]
 
           results = json.loads(os.environ["RESULTS"])
           event_name = os.environ["EVENT_NAME"]
@@ -487,8 +511,9 @@ jobs:
                   job == "rust-build-test-macos"
                   and event_name == "pull_request"
                   and details["result"] == "cancelled"
+                  and macos_never_got_runner()
               ):
-                  print("::warning::macOS cancelled (runner starvation); waived on PR, enforced on merge_group and push")
+                  print("::warning::macOS never acquired a runner; waived on PR, enforced on merge_group and push")
                   continue
               if details["result"] != expected:
                   failures[job] = f"got {details['result']!r}, expected {expected!r}"
