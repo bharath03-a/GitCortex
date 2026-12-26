@@ -30,3 +30,4 @@ With sections:
 | [0002](0002-tokio-async-boundary.md) | `tokio` lives only at the I/O boundary |
 | [0003](0003-cosmograph-renderer.md) | Cosmograph (GPGPU) for the viz renderer |
 | [0004](0004-duckdb-cdn-runtime-dep.md) | DuckDB-WASM is loaded from a CDN at runtime |
+| [0005](0005-component-kit.md) | Component kit: compile-time extension, versioned schema contract, stability tiers |
