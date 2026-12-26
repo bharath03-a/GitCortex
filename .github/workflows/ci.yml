@@ -277,15 +277,16 @@ jobs:
       - run: cargo test --workspace --locked --doc
 
   # macOS keeps bundled static KuzuDB (macOS libkuzu.dylib hides C++ exception
-  # RTTI across the dylib boundary). Runs on pushes to main and on Rust-touching
-  # PRs. It is NOT in `CI required` needs: a queued macOS job would block the
-  # gate forever. macos-gate below watches it instead and tolerates starvation.
+  # RTTI across the dylib boundary). Runs on pushes, merge_group and Rust-touching
+  # PRs. `CI required` reads its result directly: GitHub cancels the job when no
+  # runner is acquired (~15 min), which is waived on PRs only; a real failure
+  # is always fatal, and push/merge_group require success.
   rust-build-test-macos:
     name: rust · macos-latest
     needs: [changes, viz-bundle]
     runs-on: macos-latest
     timeout-minutes: 60
-    if: (github.event_name == 'push' || github.event_name == 'pull_request') && needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.rust == 'true'
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CMAKE_C_COMPILER_LAUNCHER: ccache
@@ -314,71 +315,6 @@ jobs:
         env:
           NEXTEST_PROFILE: ci
       - run: cargo test --workspace --locked --doc
-
-  # Starvation-tolerant gate for the macOS job. A real macOS failure fails this
-  # job; a job that never gets a runner within QUEUE_LIMIT_MIN on a PR is
-  # reported as a warning and passes. Push/merge_group wait without tolerance.
-  macos-gate:
-    name: rust · macos gate
-    needs: [changes]
-    if: github.event_name == 'push' || github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    timeout-minutes: 75
-    permissions:
-      actions: read
-      contents: read
-    steps:
-      - name: Wait for macOS job
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          RUN_ID: ${{ github.run_id }}
-          EVENT_NAME: ${{ github.event_name }}
-          RUST_CHANGED: ${{ needs.changes.outputs.rust }}
-          QUEUE_LIMIT_MIN: "25"
-        run: |
-          python3 - <<'PY'
-          import json, os, subprocess, time
-
-          if os.environ["RUST_CHANGED"] != "true":
-              print("No Rust changes; macOS job not expected")
-              raise SystemExit(0)
-
-          name = "rust · macos-latest"
-          tolerant = os.environ["EVENT_NAME"] == "pull_request"
-          queue_limit = int(os.environ["QUEUE_LIMIT_MIN"]) * 60
-          start = time.time()
-          misses = 0
-          while True:
-              out = subprocess.run(
-                  ["gh", "api", "--paginate",
-                   f"repos/{os.environ['REPO']}/actions/runs/{os.environ['RUN_ID']}/jobs?per_page=100",
-                   "--jq", ".jobs[] | {name, status, conclusion}"],
-                  capture_output=True, text=True,
-              )
-              jobs = [json.loads(l) for l in out.stdout.splitlines() if l.strip()]
-              job = next((j for j in jobs if j["name"] == name), None)
-              if out.returncode != 0:
-                  print(f"gh api failed: {out.stderr.strip()}")
-              elif job is None:
-                  misses += 1
-                  if misses > 30:
-                      raise SystemExit("macOS job never appeared in the run")
-              elif job["status"] == "completed":
-                  c = job["conclusion"]
-                  if c == "success":
-                      print("macOS passed")
-                      raise SystemExit(0)
-                  if c == "skipped":
-                      print("macOS skipped")
-                      raise SystemExit(0)
-                  raise SystemExit(f"macOS job concluded {c!r}")
-              elif job["status"] == "queued" and tolerant and time.time() - start > queue_limit:
-                  print(f"::warning::macOS job still queued after {queue_limit // 60} min "
-                        "(runner starvation); not blocking this PR. Push to main still runs it.")
-                  raise SystemExit(0)
-              time.sleep(30)
-          PY
 
   # Same artifact set publish.yml ships, without compiling: catches bad
   # include/exclude, missing manifest fields, and unpublishable path deps.
@@ -497,7 +433,7 @@ jobs:
       - cargo-machete
       - rust-lint-doc
       - rust-build-test
-      - macos-gate
+      - rust-build-test-macos
       - cargo-package
       - coverage
       - binary-smoke
@@ -538,7 +474,7 @@ jobs:
               "cargo-machete": rust,
               "rust-lint-doc": rust,
               "rust-build-test": rust,
-              "macos-gate": event_name in ("push", "pull_request"),
+              "rust-build-test-macos": rust,
               "cargo-package": rust,
               "coverage": rust,
               "binary-smoke": rust,
@@ -547,6 +483,13 @@ jobs:
           failures = {}
           for job, details in results.items():
               expected = "success" if expected_to_run.get(job, True) else "skipped"
+              if (
+                  job == "rust-build-test-macos"
+                  and event_name == "pull_request"
+                  and details["result"] == "cancelled"
+              ):
+                  print("::warning::macOS cancelled (runner starvation); waived on PR, enforced on merge_group and push")
+                  continue
               if details["result"] != expected:
                   failures[job] = f"got {details['result']!r}, expected {expected!r}"
           if failures:
