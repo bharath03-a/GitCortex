@@ -53,6 +53,38 @@ Each linked checkout is on a separate branch at the same commit. The script esta
 
 Use the same host and profile for both builds. Run several alternating trials on a quiet machine. Record the binary digest, Git version, OS and worktree count. Apparent and allocated graph file bytes exclude the build, the generated repositories and model cache. A short replay is a regression signal. For release qualification include normal semantic indexing, real repositories, active save bursts, missed notifications and long idle windows.
 
+## Active-save CPU, ten linked worktrees
+
+`scripts/cpu_replay.py` produces the `cpu-10wt` evidence archived per release (for example [`v0.8.1/cpu-10wt/`](v0.8.1/cpu-10wt/)). macOS only. Use a release binary:
+
+```sh
+python3 scripts/cpu_replay.py "$GCX_BIN" suite --scratch "$EVIDENCE/tmp" --out "$EVIDENCE/cpu-10wt"
+python3 scripts/cpu_replay.py "$GCX_BIN" rename --worktrees 10 --seconds 30 --files 1000 > "$EVIDENCE/rename.json"
+```
+
+Each run seeds a synthetic Rust repository (default 1,000 files), adds linked worktrees (default 10), opens one `gcx serve` session per worktree, waits until every session returns a verified `MarkerBootstrap`, then saves the probe file in every worktree four times per second for `--seconds` (1,200 saves at the defaults). Scenarios:
+
+| Scenario | Probe | Saves |
+| --- | --- | --- |
+| `body` | `f0.rs` | body-only edits, final save adds a symbol marker |
+| `rename` | `f0.rs` | a new symbol name every save |
+| `heavyrename` | `src/probes/f0.rs` | renames that call a shared target referenced by 63 other files; every final view must resolve that call through `find_callees` |
+| `latency` | `f0.rs` | one save at a time, edit-to-verified `lookup_symbol` latency over `--trials` (default 20) |
+
+`suite` runs `body 1, rename 1, body 2, rename 2, heavyrename 1, latency` and writes one JSON per run plus `summary.log`. Each active line is `<scenario> <n> rc=<exit> {"cpu":..,"peak":..,"v":..,"rv":..,"git":..,"saves":..} load={ 1m 5m 15m }`: mean CPU and peak rolling-second CPU as percent of one core (daemons, proxies and reaped children), verified final views, verified reference views, Git process starts during the burst, and the host load average after the run. A run passes only when `v` equals the worktree count, and for `heavyrename` `rv` too. Compare builds on the same host with a load average below 4; record the load when it is higher.
+
+Mean CPU% is wall-clock based and inflates or deflates with host load. On a busy host use `repeat`, which interleaves `body`, `rename` and `heavyrename` for `--repeats` rounds (default 5) and reports CPU time instead:
+
+```sh
+python3 scripts/cpu_replay.py "$GCX_BIN" repeat --repeats 5 --scratch "$EVIDENCE/tmp" --out "$EVIDENCE/cpu-repeat"
+```
+
+`settled_cpu_seconds` is user+system CPU of every daemon, proxy and reaped child from the first save until all final views verify, so work that lags the burst still counts. `cpu_ms_per_save` divides it by the save count and appears as `ms` in `summary.log`. `stats.json` gives per-scenario median, quartiles and IQR of `ms` over passing runs, flags Tukey outliers (beyond 1.5 IQR), and keeps the 1/5/15-minute load before and after each run. Run the baseline binary in the same session for an A/B; CPU time still drifts somewhat with contention (cache pressure, frequency scaling), so treat cross-session comparisons as approximate.
+
+`--stack-report FILE --stack-seconds N` runs `/usr/bin/sample` on one daemon for N seconds from the start of the burst. Use a binary built with `CARGO_PROFILE_RELEASE_DEBUG=true` for readable frames.
+
+Since 0.8.2 a session sends a ready `index` block identical to the last full one as `{"state":"ready","unchanged":true}`. The harness expands it to the last full block before checking `working_tree_verified`; clients that do not will see edits as visible but never verified.
+
 ## Evidence checks
 
 The Go fixture requires a local Go toolchain. Both changes compile independently. A clean merge breaks a caller in new.go. A repaired variant and an unrelated same-name control must pass. With GCX enabled, the script checks exact committed comparisons, changed declarations and compact MCP parity against CLI. It does not test automatic detection of interactions between two worktrees.
