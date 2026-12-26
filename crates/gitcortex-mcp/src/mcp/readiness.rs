@@ -326,9 +326,9 @@ pub fn inspect_with_pending(
     let state = match (&indexed, &target_revision, &checkout_revision, clean) {
         (Err(_), _, _, _) | (_, None, _, _) | (_, _, None, _) | (_, _, _, None) => "unavailable",
         (Ok(None), _, _, _) => "missing",
+        (Ok(Some(indexed)), Some(target), _, _) if indexed != target => "stale",
         _ if outdated.is_err() => "unavailable",
         _ if matches!(outdated, Ok(true)) => "degraded",
-        (Ok(Some(indexed)), Some(target), _, _) if indexed != target => "stale",
         (_, _, _, Some(false)) if checkout_scope => {
             if overlay_verified {
                 "ready"
@@ -438,9 +438,9 @@ pub fn inspect_commit(store: &dyn GraphStore, key: &str, sha: &str) -> IndexRead
         (Err(_), _) | (_, Err(_)) => "unavailable",
         (_, Ok(true)) => "unverified",
         (Ok(None), _) => "missing",
+        (Ok(Some(actual)), _) if actual != sha => "stale",
         _ if outdated.is_err() => "unavailable",
         _ if matches!(outdated, Ok(true)) => "degraded",
-        (Ok(Some(actual)), _) if actual != sha => "stale",
         _ => "ready",
     };
     IndexReadiness {

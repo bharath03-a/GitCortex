@@ -154,3 +154,19 @@ fn query_on_outdated_store_warns_and_answers() {
         message(&lookup)
     );
 }
+
+#[test]
+fn query_refuses_stale_store_even_when_outdated() {
+    let f = Fixture::new();
+    f.init();
+    forget_derivation(&f);
+    commit_without_hooks(&f, "extra.rs", "pub fn extra() {}\n");
+    let lookup = f.run(&["query", "lookup-symbol", "greet"]);
+    assert!(!lookup.status.success(), "{}", message(&lookup));
+    assert!(message(&lookup).contains("stale"), "{}", message(&lookup));
+    assert!(
+        !message(&lookup).contains("index_derivation_outdated"),
+        "{}",
+        message(&lookup)
+    );
+}

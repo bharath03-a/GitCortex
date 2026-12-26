@@ -1146,8 +1146,9 @@ fn apply_disk_batch_inner(
     store.set_working_tree_dirty(branch, true)?;
     store.apply_diff(branch, &diff)?;
     // A reconcile re-extracts every watched path on disk and in the graph.
-    // Nodes under unwatched paths (`target/`, `node_modules/`) are not
-    // re-extracted, but the indexer never produces them either.
+    // Limitation: `ignored_path` skips any `target`/`node_modules` component,
+    // so tracked files such as `src/target/*.rs` are not re-extracted yet the
+    // key is still stamped. Tracked by the hard-coded watcher ignore-list gap.
     if full_reconcile {
         store.set_index_derivation_version(branch, gitcortex_indexer::INDEX_DERIVATION_VERSION)?;
     }

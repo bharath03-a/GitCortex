@@ -71,12 +71,16 @@ fn never_indexed_branch_is_missing_not_outdated() {
 }
 
 #[test]
-fn outdated_takes_precedence_over_stale() {
+fn stale_takes_precedence_over_outdated() {
     let _stores = lock_stores();
-    let (repo, store, _) = indexed_repo();
+    let (repo, store, sha) = indexed_repo();
     forget(&store, "main");
-    commit_file(repo.path(), "a.rs", "pub fn updated() {}\n", "second");
-    assert_outdated(&inspect(repo.path(), &store, "main"));
+    let next = commit_file(repo.path(), "a.rs", "pub fn updated() {}\n", "second");
+    let state = inspect(repo.path(), &store, "main");
+    assert_eq!(state.state, "stale", "{state:?}");
+    assert_eq!(state.reason, None);
+    assert_eq!(inspect_commit(&store, "main", &next).state, "stale");
+    assert_eq!(inspect_commit(&store, "main", &sha).state, "degraded");
 }
 
 #[test]
