@@ -795,6 +795,26 @@ pub fn write_last_sha(repo_id: &str, branch: &str, sha: &str) -> Result<()> {
     write_atomic(&path, sha.as_bytes())
 }
 
+/// Path to the extractor derivation version recorded for a specific branch.
+pub fn derivation_version_path(repo_id: &str, branch: &str) -> PathBuf {
+    data_dir(repo_id).join(format!("{}.derivation", sanitize(branch)))
+}
+
+/// Read the recorded derivation version. Absent or unreadable content is
+/// `None`, which readiness treats as outdated.
+pub fn read_derivation_version(repo_id: &str, branch: &str) -> Result<Option<u32>> {
+    match fs::read_to_string(derivation_version_path(repo_id, branch)) {
+        Ok(raw) => Ok(raw.trim().parse().ok()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(GitCortexError::Io(e)),
+    }
+}
+
+pub fn write_derivation_version(repo_id: &str, branch: &str, version: u32) -> Result<()> {
+    let path = derivation_version_path(repo_id, branch);
+    write_atomic(&path, version.to_string().as_bytes())
+}
+
 /// Path to the persisted `.gitcortex/ignore` rules hash for a specific branch.
 pub fn indexed_ignore_path(repo_id: &str, branch: &str) -> PathBuf {
     data_dir(repo_id).join(format!("{}.ignore", sanitize(branch)))

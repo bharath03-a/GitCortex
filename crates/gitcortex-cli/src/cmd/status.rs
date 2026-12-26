@@ -92,8 +92,14 @@ fn report_status(repo_root: &Path, store: &dyn GraphStore, branch: &str) -> Resu
             )))
         }
         "indexing" | "degraded" => Err(anyhow::Error::new(CliExit::NotReady).context(format!(
-            "index {} on branch '{}': {}",
-            readiness.state, readiness.branch, readiness.next_action
+            "index {}{} on branch '{}': {}",
+            readiness.state,
+            readiness
+                .reason
+                .map(|reason| format!(" ({reason})"))
+                .unwrap_or_default(),
+            readiness.branch,
+            readiness.next_action
         ))),
         _ => diagnose_unavailable(repo_root, store, &readiness),
     }
@@ -388,6 +394,12 @@ mod tests {
             _sha: &str,
         ) -> gitcortex_core::error::Result<()> {
             Ok(())
+        }
+        fn index_derivation_version(
+            &self,
+            _branch: &str,
+        ) -> gitcortex_core::error::Result<Option<u32>> {
+            Ok(Some(gitcortex_indexer::INDEX_DERIVATION_VERSION))
         }
         fn working_tree_dirty(&self, _branch: &str) -> gitcortex_core::error::Result<bool> {
             if self.fail_dirty {

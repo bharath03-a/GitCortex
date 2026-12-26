@@ -257,6 +257,12 @@ impl GraphStore for FaultStore {
     fn set_last_indexed_sha(&mut self, branch: &str, sha: &str) -> Result<()> {
         self.inner.set_last_indexed_sha(branch, sha)
     }
+    fn index_derivation_version(&self, branch: &str) -> Result<Option<u32>> {
+        self.inner.index_derivation_version(branch)
+    }
+    fn set_index_derivation_version(&mut self, branch: &str, version: u32) -> Result<()> {
+        self.inner.set_index_derivation_version(branch, version)
+    }
     fn working_tree_dirty(&self, _branch: &str) -> Result<bool> {
         if self.fail_dirty_read {
             return Err(GitCortexError::Store("injected dirty read failure".into()));

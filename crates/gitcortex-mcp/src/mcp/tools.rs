@@ -184,6 +184,7 @@ impl GitCortexServer {
             .load(std::sync::atomic::Ordering::Acquire)
         {
             state.state = "degraded";
+            state.reason = None;
             state.working_tree_verified = false;
             state.next_action = "Watcher synchronization is incomplete or failed. Wait for recovery or inspect source and restart gcx serve.".to_owned();
         }
@@ -273,9 +274,11 @@ impl GitCortexServer {
             }
         };
         let mut state = super::readiness::inspect_commit(store, branch, &sha);
-        if !matches!(state.state, "missing" | "stale" | "unverified") {
+        let outdated = state.reason == Some(super::readiness::DERIVATION_OUTDATED);
+        if !matches!(state.state, "missing" | "stale" | "unverified") && !outdated {
             return state;
         }
+        state.reason = None;
         match self.tree_jobs.request(branch, &sha) {
             JobStatus::Started | JobStatus::AlreadyRunning => {
                 state.state = "indexing";

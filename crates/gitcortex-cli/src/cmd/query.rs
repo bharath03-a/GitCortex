@@ -685,6 +685,7 @@ mod tests {
             target_revision: Some("227381db0ee83dfa4341f1e27ff9617c0f5ad992".to_owned()),
             indexed_revision: Some("227381db0ee83dfa4341f1e27ff9617c0f5ad992".to_owned()),
             working_tree_verified: state == "ready",
+            reason: None,
             next_action: "Verify source and tests; ignored, oversized, unsupported, and dynamic code can be absent from the static graph.".to_owned(),
             only_uncommitted_edits: false,
         }

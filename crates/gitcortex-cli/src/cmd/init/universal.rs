@@ -4,7 +4,7 @@ use std::{fs, path::Path};
 
 use anyhow::{Context, Result};
 use gitcortex_core::store::GraphStore;
-use gitcortex_indexer::IncrementalIndexer;
+use gitcortex_indexer::{is_derivation_current, IncrementalIndexer, INDEX_DERIVATION_VERSION};
 use gitcortex_store::kuzu::KuzuGraphStore;
 
 use super::helpers::{current_branch, write_atomic};
@@ -183,14 +183,16 @@ pub fn initial_index(repo_root: &Path) -> Result<(usize, usize)> {
     let head_sha = head_sha(repo_root)?;
     let last_sha = store.last_indexed_sha(&branch)?;
     let dirty_overlay = store.working_tree_dirty(&branch)?;
+    let outdated = !is_derivation_current(store.index_derivation_version(&branch)?);
     let rules_before = gitcortex_mcp::mcp::ignore_rules::rules_hash(repo_root).ok();
     let rules_mismatch = rules_before.as_ref().is_none_or(|rules| {
         !gitcortex_mcp::mcp::ignore_rules::indexed_rules_match(repo_root, &branch, rules)
             .unwrap_or(false)
     });
 
-    if dirty_overlay || rules_mismatch || last_sha.as_deref() != Some(head_sha.as_str()) {
-        let full_rebuild = dirty_overlay || rules_mismatch;
+    if dirty_overlay || rules_mismatch || outdated || last_sha.as_deref() != Some(head_sha.as_str())
+    {
+        let full_rebuild = dirty_overlay || rules_mismatch || outdated;
         let indexer = IncrementalIndexer::new(repo_root).context("failed to create indexer")?;
         let (mut diff, indexed_head_sha) = indexer
             .run(if full_rebuild {
@@ -220,6 +222,9 @@ pub fn initial_index(repo_root: &Path) -> Result<(usize, usize)> {
         store.bump_mutation_epoch(&branch)?;
         store.set_working_tree_dirty(&branch, true)?;
         store.apply_diff(&branch, &diff).context("apply diff")?;
+        if full_rebuild || last_sha.is_none() {
+            store.set_index_derivation_version(&branch, INDEX_DERIVATION_VERSION)?;
+        }
         if let Some(rules) = rules_before.as_ref() {
             if gitcortex_mcp::mcp::ignore_rules::rules_hash(repo_root).ok() == rules_before {
                 gitcortex_mcp::mcp::ignore_rules::persist_indexed_rules(

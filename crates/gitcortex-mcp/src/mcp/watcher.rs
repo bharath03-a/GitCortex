@@ -1035,7 +1035,7 @@ pub(crate) fn reconcile_disk(
         .filter(|path| should_watch(path))
         .collect();
     {
-        let store = store
+        let mut store = store
             .lock()
             .map_err(|_| anyhow::anyhow!("store mutex poisoned"))?;
         paths.extend(
@@ -1046,6 +1046,13 @@ pub(crate) fn reconcile_disk(
                 .map(|node| root.join(node.file))
                 .filter(|path| should_watch(path)),
         );
+        // A never-indexed key holds only what this batch re-extracts.
+        if store.last_indexed_sha(branch)?.is_none() {
+            store.set_index_derivation_version(
+                branch,
+                gitcortex_indexer::INDEX_DERIVATION_VERSION,
+            )?;
+        }
     }
     let mut paths: Vec<_> = paths.into_iter().collect();
     paths.sort();
@@ -1297,6 +1304,9 @@ pub(crate) fn sync_commit(
     store.bump_mutation_epoch(branch)?;
     store.set_working_tree_dirty(branch, true)?;
     store.apply_diff(branch, &diff)?;
+    if base.is_none() {
+        store.set_index_derivation_version(branch, gitcortex_indexer::INDEX_DERIVATION_VERSION)?;
+    }
     if let Some(rules) = rules_before.as_ref() {
         if super::ignore_rules::rules_hash(root).ok() == rules_before
             && !super::ignore_rules::rules_modified(root, head).unwrap_or(true)

@@ -242,7 +242,8 @@ An empty or stale graph never establishes that dependencies are absent.
 
 Every MCP tool response carries an `index` metadata envelope with `state`,
 `branch`, `checkout_branch`, `checkout_revision`, `target_revision`,
-`indexed_revision`, `working_tree_verified`, and `next_action`:
+`indexed_revision`, `working_tree_verified`, and `next_action`. A `degraded`
+envelope can also carry `reason`:
 
 | `index.state` | `working_tree_verified` | Meaning |
 |---|---|---|
@@ -252,8 +253,10 @@ Every MCP tool response carries an `index` metadata envelope with `state`,
 | `stale` | `false` | Indexed revision differs from the target commit SHA. |
 | `missing` | `false` | Branch has not been indexed yet (or background tree indexing failed). |
 | `indexing` | `false` | Background tree indexing is currently running for the requested branch. |
-| `degraded` | `false` | Live file watcher is unhealthy or reconciling after an error. |
+| `degraded` | `false` | Live file watcher is unhealthy or reconciling after an error (no `reason`), **or** `reason = "index_derivation_outdated"`: the graph was built by an older extractor, as every store from gcx 0.8.1 or earlier was, and can hold wrong edges. Run `gcx init` on the checkout; a non-checkout branch is rebuilt by a background tree job (or `gcx index --branch`). Reported after `unavailable` and `missing` and before `stale` and `unverified`. |
 | `unavailable` | `false` | Repository or store state could not be inspected. |
+
+Each branch records the extractor derivation version (`INDEX_DERIVATION_VERSION`) in `<branch_key>.derivation`. Only a full index writes it: `gcx init`, a first index, a rebuild after an ignore-rule change, and full tree indexing. Incremental hook and watcher updates keep the recorded value, so they never certify a graph that an older extractor built. A missing or lower value is outdated.
 
 Within one MCP session, a `ready` response whose envelope is identical to the last full one sent is shortened to `{"state": "ready", "unchanged": true, "branch": …, "working_tree_verified": …}`, keeping the fields clients gate on. The full envelope is sent on the first ready response, whenever any field changes, after any non-ready, error, or cancelled response, and always for `graph_stats` and `health_report`.
 

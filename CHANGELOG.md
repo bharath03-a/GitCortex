@@ -9,6 +9,9 @@ are tag dates.
 
 ## [Unreleased]
 
+### Fixed
+- **Stores built by an older extractor are no longer reported `ready`:** Each branch now records the extractor derivation version (`INDEX_DERIVATION_VERSION`, currently 2) in a `<branch>.derivation` file when it is fully indexed. A branch with no recorded version, which includes every store built by gcx 0.8.1 or earlier, or with an older one, reports `state = "degraded"` with `reason = "index_derivation_outdated"`. MCP, `gcx status`, and `gcx doctor` all report it. Incremental hook and watcher updates keep the recorded value, so a store that may still hold wrong edges in unchanged files is never certified. Run `gcx init` to rebuild the checkout's graph and clear the state. Non-checkout branches are rebuilt by a background tree job. A golden-fixture test fails CI when extractor output changes without a version bump.
+
 ## [0.8.1] - 2026-12-24
 
 Storage reclamation, verified startup reuse, and lower save-path CPU. The graph schema stays at v15; no rebuild is needed after upgrading from 0.8.0.

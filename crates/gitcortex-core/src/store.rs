@@ -772,6 +772,18 @@ pub trait GraphStore: Send + Sync {
     /// Persist the commit SHA after a successful index run.
     fn set_last_indexed_sha(&mut self, branch: &str, sha: &str) -> Result<()>;
 
+    /// Extractor derivation version recorded by the last full index of
+    /// `branch`. `None` when never recorded.
+    fn index_derivation_version(&self, _branch: &str) -> Result<Option<u32>> {
+        Ok(None)
+    }
+
+    /// Record the extractor derivation version. Call only after a full
+    /// index: an incremental update leaves older edges in unchanged files.
+    fn set_index_derivation_version(&mut self, _branch: &str, _version: u32) -> Result<()> {
+        Ok(())
+    }
+
     /// Whether this branch contains an unverified working-tree overlay. Kept
     /// separate from the indexed commit so callers can still use a real SHA.
     fn working_tree_dirty(&self, _branch: &str) -> Result<bool> {
