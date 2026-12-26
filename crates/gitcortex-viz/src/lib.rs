@@ -689,58 +689,73 @@ async fn callers_handler(
     }))
 }
 
+const MAX_AFFECTED: usize = 500;
+
+type CallerEvidence = (Vec<Vec<Node>>, bool, (usize, usize, usize));
+
+fn caller_evidence(
+    store: &KuzuGraphStore,
+    branch: &str,
+    id: String,
+    depth: u8,
+) -> Result<CallerEvidence, anyhow::Error> {
+    // Depth 0 never reaches a gated store read; an interrupted graph must not
+    // look like an empty, low-risk one.
+    store.check_graph_readable(branch)?;
+    let mut seen = std::collections::HashSet::from([id.clone()]);
+    let mut frontier = vec![id];
+    let mut hops = Vec::new();
+    let mut truncated = false;
+    let mut mix = (0usize, 0usize, 0usize);
+
+    for _ in 0..depth {
+        let mut hop = Vec::new();
+        let mut next = Vec::new();
+        for target_id in &frontier {
+            for (caller, confidence) in
+                store.find_callers_by_id_with_confidence(branch, target_id)?
+            {
+                let caller_id = caller.id.as_str();
+                if seen.insert(caller_id.clone()) {
+                    match confidence {
+                        EdgeConfidence::Extracted => mix.0 += 1,
+                        EdgeConfidence::Resolved => mix.1 += 1,
+                        EdgeConfidence::Inferred => mix.2 += 1,
+                    }
+                    next.push(caller_id);
+                    hop.push(caller);
+                    if seen.len().saturating_sub(1) >= MAX_AFFECTED {
+                        truncated = true;
+                        break;
+                    }
+                }
+            }
+            if truncated {
+                break;
+            }
+        }
+        hops.push(hop);
+        if truncated || next.is_empty() {
+            break;
+        }
+        frontier = next;
+    }
+    Ok((hops, truncated, mix))
+}
+
 #[tracing::instrument(skip(state))]
 async fn callers_by_id_handler(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     Query(q): Query<DepthQuery>,
 ) -> Json<Value> {
-    const MAX_AFFECTED: usize = 500;
     let depth = q.depth.unwrap_or(2).min(5);
     let branch = q.branch.unwrap_or_else(|| state.branch.clone());
     let s = state.clone();
     let id_for_query = id.clone();
     let result = run_blocking("callers_by_id_handler", move || {
         with_locked_store(&s, |store| {
-            let mut seen = std::collections::HashSet::from([id_for_query.clone()]);
-            let mut frontier = vec![id_for_query];
-            let mut hops = Vec::new();
-            let mut truncated = false;
-            let mut mix = (0usize, 0usize, 0usize);
-
-            for _ in 0..depth {
-                let mut hop = Vec::new();
-                let mut next = Vec::new();
-                for target_id in &frontier {
-                    for (caller, confidence) in
-                        store.find_callers_by_id_with_confidence(&branch, target_id)?
-                    {
-                        let caller_id = caller.id.as_str();
-                        if seen.insert(caller_id.clone()) {
-                            match confidence {
-                                EdgeConfidence::Extracted => mix.0 += 1,
-                                EdgeConfidence::Resolved => mix.1 += 1,
-                                EdgeConfidence::Inferred => mix.2 += 1,
-                            }
-                            next.push(caller_id);
-                            hop.push(caller);
-                            if seen.len().saturating_sub(1) >= MAX_AFFECTED {
-                                truncated = true;
-                                break;
-                            }
-                        }
-                    }
-                    if truncated {
-                        break;
-                    }
-                }
-                hops.push(hop);
-                if truncated || next.is_empty() {
-                    break;
-                }
-                frontier = next;
-            }
-            Ok((hops, truncated, mix))
+            caller_evidence(store, &branch, id_for_query, depth)
         })
     })
     .await;
@@ -1169,6 +1184,24 @@ async fn list_local_branches_async() -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn depth_zero_caller_evidence_fails_closed_on_an_interrupted_graph() {
+        let root = tempfile::tempdir().expect("store root");
+        std::env::set_var("GCX_STORE_PATH", root.path());
+        let repo = tempfile::tempdir().expect("repo");
+        let store = KuzuGraphStore::open_for_init(repo.path()).expect("open");
+        std::fs::write(
+            gitcortex_store::branch::mutation_marker_path(store.repo_id(), "main"),
+            b"",
+        )
+        .expect("mark interrupted");
+        let result = caller_evidence(&store, "main", "any-id".into(), 0);
+        std::env::remove_var("GCX_STORE_PATH");
+        let error = result.expect_err("interrupted graph must not yield evidence");
+        assert!(error.to_string().contains("unavailable"), "{error}");
+    }
+
     use crate::export::formats::{cypher_id, cypher_str, escape_script_payload, svg_escape};
 
     #[test]
