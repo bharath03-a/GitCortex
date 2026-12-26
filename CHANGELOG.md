@@ -9,7 +9,23 @@ are tag dates.
 
 ## [Unreleased]
 
+## [0.8.2] - 2026-12-25
+
+Dependency and MSRV refresh, smaller MCP responses, safer hook handling, and more accurate method resolution.
+
+### Upgrade note
+Stores built by an older extractor report readiness `degraded` (reason `index_derivation_outdated`) and answer with incomplete evidence. Run `gcx init` once to rebuild.
+
+### Changed
+- **Dependencies and MSRV:** rmcp upgraded to 2.2 with security dependency bumps; MSRV raised to 1.89 (#203, #204). RUSTSEC-2026-0457 documented as not applicable.
+- **Smaller MCP responses:** the readiness index block is sent in full only when it changes (#205); compact search hits carry signature, doc line and span (#208); `symbol_context` and `get_subgraph` inline the body of small targets (#209), never a body the indexer may have truncated.
+- **Release gate:** aggregate non-inferiority rule for native agent lanes, with per-task derived, range-checked scores (#210); fixed per-session MCP overhead measured (#211); ten-worktree CPU replay harness committed and re-measured (#212).
+- **Docs:** component-kit research, embedder audit, ADR 0005 (#214).
+
 ### Fixed
+- **Hooks:** `gcx init` refreshes an existing managed hook block and refuses an unterminated one; `gcx doctor` flags stale hook blocks and the gcx hooks actually run; hook gcx resolution no longer evaluates hook text as shell (#206, #207).
+- **Compact ready envelope** keeps `working_tree_verified`.
+- **Method IDs:** same-name methods get owner-scoped IDs in Python, TypeScript, Go and Java; receiver calls never bind to ambiguous or rebound owners (#216).
 - **Stores built by an older extractor are no longer reported `ready`:** Each branch now records the extractor derivation version (`INDEX_DERIVATION_VERSION`, currently 2) in a `<branch>.derivation` file when it is fully indexed. A branch with no recorded version, which includes every store built by gcx 0.8.1 or earlier, or with an older one, reports `state = "degraded"` with `reason = "index_derivation_outdated"`. MCP tools still answer, with `evidence_complete: false` and a warning (`find_unused_symbols` and `detect_changes` are refused), `gcx query` warns on stderr, and `gcx status` and `gcx doctor` report it. Incremental hook and watcher updates keep the recorded value, so a store that may still hold wrong edges in unchanged files is never certified. Run `gcx init` to rebuild the checkout's graph and clear the state; a full watcher reconcile under `gcx serve` also clears it. Non-checkout branches are rebuilt by a background tree job. A golden-fixture test fails CI when extractor output changes without a version bump.
 
 ## [0.8.1] - 2026-12-24

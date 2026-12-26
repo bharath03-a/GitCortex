@@ -1320,7 +1320,7 @@ dependencies = [
 
 [[package]]
 name = "gitcortex"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anstyle",
  "anyhow",
@@ -1343,7 +1343,7 @@ dependencies = [
 
 [[package]]
 name = "gitcortex-core"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "serde",
  "thiserror 2.0.24",
@@ -1352,7 +1352,7 @@ dependencies = [
 
 [[package]]
 name = "gitcortex-indexer"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "blake3",
  "git2",
@@ -1374,7 +1374,7 @@ dependencies = [
 
 [[package]]
 name = "gitcortex-mcp"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1396,7 +1396,7 @@ dependencies = [
 
 [[package]]
 name = "gitcortex-store"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "blake3",
  "directories",
@@ -1412,7 +1412,7 @@ dependencies = [
 
 [[package]]
 name = "gitcortex-viz"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "axum",
