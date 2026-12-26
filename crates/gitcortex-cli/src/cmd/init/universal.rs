@@ -168,6 +168,14 @@ fn refresh_hook(existing: &str, block: &str) -> Result<Option<String>> {
     Ok((updated != existing).then_some(updated))
 }
 
+/// Whether `content` already holds the block `gcx init` writes for `hook`.
+pub(crate) fn hook_block_is_current(hook: &str, content: &str) -> bool {
+    HOOK_NAMES
+        .iter()
+        .find(|(name, _)| *name == hook)
+        .is_none_or(|(_, command)| matches!(refresh_hook(content, &hook_block(command)), Ok(None)))
+}
+
 pub fn initial_index(repo_root: &Path) -> Result<(usize, usize)> {
     let mut store =
         KuzuGraphStore::open_for_init(repo_root).context("failed to open graph store")?;
@@ -507,6 +515,12 @@ mod tests {
         assert!(err
             .to_string()
             .contains("remove the partial gitcortex block"));
+    }
+
+    #[test]
+    fn unterminated_block_is_not_current() {
+        let existing = format!("#!/bin/sh\n{HOOK_BLOCK_START}\ngcx hook\n");
+        assert!(!hook_block_is_current("post-commit", &existing));
     }
 
     #[test]

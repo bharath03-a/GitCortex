@@ -207,7 +207,11 @@ fn compact_and_full_clients_share_one_repository_daemon() {
 
 fn gcx(repo: &Path, data: &Path, cache: &Path) -> Command {
     let mut command = Command::new(GCX);
+    // `gcx doctor` resolves the hook's gcx through PATH; make that the binary under test.
+    let gcx_dir = Path::new(GCX).parent().expect("gcx dir");
+    let path = std::env::var("PATH").unwrap_or_default();
     command
+        .env("PATH", format!("{}:{path}", gcx_dir.display()))
         .current_dir(repo)
         .env("GCX_STORE_PATH", data)
         .env("GCX_CACHE_PATH", cache)
