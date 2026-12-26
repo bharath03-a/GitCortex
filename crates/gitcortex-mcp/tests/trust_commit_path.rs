@@ -241,7 +241,8 @@ def build_client():
         "expected Uses edge from src/requests/sessions.py::session -> Session"
     );
 
-    // Verify get_subgraph ranks production used_by ahead of test used_by and contains methods.
+    // Verified production used_by ranks ahead of tests and contains; name-only
+    // (inferred) evidence is ranked after every non-inferred row.
     let sub = agent::get_subgraph(
         &store,
         "main",
@@ -249,33 +250,44 @@ def build_client():
         2,
         "both",
         AgentQueryOptions {
-            limit: 20,
-            budget_tokens: 1200,
+            limit: 100,
+            budget_tokens: 4000,
             ..Default::default()
         },
     )
     .expect("get_subgraph");
     assert_eq!(sub.status, AgentStatus::Ok);
-    let api_pos = sub
+    let pos = |file: &str| {
+        sub.evidence
+            .iter()
+            .position(|e| e.relation == "used_by" && e.file == file)
+            .unwrap_or_else(|| panic!("{file} must appear in Session subgraph evidence"))
+    };
+    let api_pos = pos("src/requests/api.py");
+    let direct_pos = pos("src/requests/direct.py");
+    let last_verified = sub
         .evidence
         .iter()
-        .position(|e| e.relation == "used_by" && e.file == "src/requests/api.py")
-        .expect("src/requests/api.py must appear in Session subgraph evidence");
-    let direct_pos = sub
-        .evidence
-        .iter()
-        .position(|e| e.relation == "used_by" && e.file == "src/requests/direct.py")
-        .expect("src/requests/direct.py must appear in Session subgraph evidence");
-    if let Some(first_test_pos) = sub.evidence.iter().position(|e| e.is_test) {
-        assert!(
-            api_pos < first_test_pos && direct_pos < first_test_pos,
-            "production used_by ({api_pos}, {direct_pos}) must rank ahead of test evidence ({first_test_pos})"
-        );
-    }
-    if let Some(first_contains_pos) = sub.evidence.iter().position(|e| e.relation == "contains") {
-        assert!(
-            api_pos < first_contains_pos && direct_pos < first_contains_pos,
-            "used_by ({api_pos}, {direct_pos}) must rank ahead of contains ({first_contains_pos})"
-        );
+        .rposition(|e| e.confidence != "inferred")
+        .expect("verified evidence");
+    for (path, at) in [("api.py", api_pos), ("direct.py", direct_pos)] {
+        if sub.evidence[at].confidence == "inferred" {
+            assert!(
+                at > last_verified,
+                "{path} inferred row precedes verified rows"
+            );
+        } else {
+            if let Some(first_test_pos) = sub.evidence.iter().position(|e| e.is_test) {
+                assert!(at < first_test_pos, "{path} must rank ahead of tests");
+            }
+            if let Some(first_contains_pos) =
+                sub.evidence.iter().position(|e| e.relation == "contains")
+            {
+                assert!(
+                    at < first_contains_pos,
+                    "{path} must rank ahead of contains"
+                );
+            }
+        }
     }
 }

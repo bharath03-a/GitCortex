@@ -418,19 +418,27 @@ pub fn find_callers<S: GraphStore + ?Sized>(
     let mut frontier = vec![target.id.as_str()];
     let mut evidence = Vec::new();
     let mut mix = ConfidenceMix::default();
+    let mut omitted: HashSet<String> = HashSet::new();
 
     for hop in 1..=depth {
         let mut pairs = Vec::new();
         for target_id in &frontier {
             pairs.extend(store.find_callers_by_id_with_confidence(branch, target_id)?);
         }
-        if !options.include_inferred {
-            let before = pairs.len();
-            pairs.retain(|(_, confidence)| *confidence != EdgeConfidence::Inferred);
-            mix.inferred_omitted += before - pairs.len();
-        }
-        pairs.retain(|(node, _)| seen.insert(node.id.as_str()));
+        // Strongest edge first, so a caller reachable by both a verified and a
+        // name-only edge keeps the verified one.
         pairs.sort_by(rank_callers);
+        pairs.retain(|(node, confidence)| {
+            if seen.contains(&node.id.as_str()) {
+                return false;
+            }
+            if *confidence == EdgeConfidence::Inferred && !options.include_inferred {
+                omitted.insert(node.id.as_str());
+                return false;
+            }
+            seen.insert(node.id.as_str());
+            true
+        });
 
         frontier = pairs.iter().map(|(node, _)| node.id.as_str()).collect();
         let mut hop_evidence = Vec::with_capacity(pairs.len());
@@ -450,10 +458,20 @@ pub fn find_callers<S: GraphStore + ?Sized>(
     }
 
     let total = evidence.len();
-    let (_, risk_level) = weighted_risk_band(mix.extracted, mix.resolved, mix.inferred);
+    mix.inferred_omitted = omitted.difference(&seen).count();
+    // Hidden name-only callers still count toward risk: they are unverified,
+    // not absent, and a LOW band built only from the visible set would mislead.
+    let (_, risk_level) = weighted_risk_band(
+        mix.extracted,
+        mix.resolved,
+        mix.inferred + mix.inferred_omitted,
+    );
+    // Stable: verified evidence survives the limit ahead of name-only rows.
+    evidence.sort_by_key(|item| item.confidence == "inferred");
     evidence.truncate(options.limit);
 
-    let omitted_note = omitted_note(mix.inferred_omitted);
+    let omitted_count = mix.inferred_omitted;
+    let omitted_note = omitted_note(omitted_count);
     let answer = if total == 0 {
         format!(
             "No callers found for '{}' ({}).{omitted_note}",
@@ -482,7 +500,7 @@ pub fn find_callers<S: GraphStore + ?Sized>(
             truncated: false,
             confidence_mix: mix,
         },
-        next_action: None,
+        next_action: omitted_next_action(omitted_count),
     };
     apply_budget(&mut response, options.budget_tokens);
     Ok(response)
@@ -757,7 +775,12 @@ pub fn symbol_context<S: GraphStore + ?Sized>(
     let mut seen = HashSet::new();
     let mut mix = ConfidenceMix::default();
 
-    for edge in &graph.edges {
+    // Strongest confidence first so a parallel verified edge is never shadowed
+    // by a name-only one, whichever order the store returned them in.
+    let mut ordered: Vec<&gitcortex_core::graph::Edge> = graph.edges.iter().collect();
+    ordered.sort_by_key(|edge| confidence_rank(&edge.confidence));
+    let mut omitted_keys = HashSet::new();
+    for edge in ordered {
         let src = edge.src.as_str();
         let dst = edge.dst.as_str();
         let (other_id, edge_direction) = if src == target_id {
@@ -776,13 +799,15 @@ pub fn symbol_context<S: GraphStore + ?Sized>(
             (EdgeKind::Uses, "in") => &mut used_by,
             _ => continue,
         };
-        if !seen.insert((edge_direction, other_id)) {
+        let key = (edge.kind.to_string(), edge_direction, other_id);
+        if seen.contains(&key) {
             continue;
         }
         if edge.confidence == EdgeConfidence::Inferred && !options.include_inferred {
-            mix.inferred_omitted += 1;
+            omitted_keys.insert(key);
             continue;
         }
+        seen.insert(key);
         match edge.confidence {
             EdgeConfidence::Extracted => mix.extracted += 1,
             EdgeConfidence::Resolved => mix.resolved += 1,
@@ -800,6 +825,7 @@ pub fn symbol_context<S: GraphStore + ?Sized>(
             is_test: is_test_file(&other.file),
         });
     }
+    mix.inferred_omitted = omitted_keys.difference(&seen).count();
     let target_file = target.file.display().to_string();
     for bucket in [&mut callers, &mut callees, &mut used_by] {
         diversify_relation_evidence(bucket, &target_file);
@@ -817,6 +843,7 @@ pub fn symbol_context<S: GraphStore + ?Sized>(
         used_by.len(),
         omitted_note(mix.inferred_omitted)
     );
+    let next_action = omitted_next_action(mix.inferred_omitted);
     let mut response = AgentSymbolContextResponse {
         body: small_body(&target),
         status: AgentStatus::Ok,
@@ -834,7 +861,7 @@ pub fn symbol_context<S: GraphStore + ?Sized>(
             truncated: false,
             confidence_mix: mix,
         },
-        next_action: None,
+        next_action,
     };
     apply_symbol_context_budget(&mut response, options.budget_tokens);
     Ok(response)
@@ -850,7 +877,16 @@ fn relation_line(direction: &str, edge_line: Option<u32>, other: &Node) -> u32 {
     }
 }
 
-fn omitted_note(omitted: usize) -> String {
+fn omitted_next_action(omitted: usize) -> Option<String> {
+    (omitted > 0).then(|| {
+        "Repeat with include_inferred=true to see unverified name-only edges; do not treat the visible set as complete."
+            .to_owned()
+    })
+}
+
+/// Sentence appended to an answer that was rewritten for an unverified tree,
+/// so hidden name-only edges are never silently dropped from the message.
+pub fn omitted_note(omitted: usize) -> String {
     if omitted == 0 {
         String::new()
     } else {
@@ -863,6 +899,10 @@ fn omitted_note(omitted: usize) -> String {
 #[derive(Debug, Clone, Serialize)]
 pub struct PathStep {
     pub symbol: String,
+    /// Same as `symbol`; kept so clients of the pre-GCX-7 response still parse.
+    pub name: String,
+    /// Same as `line`; kept for the same reason.
+    pub start_line: u32,
     pub qualified_name: String,
     pub kind: String,
     pub file: String,
@@ -949,29 +989,25 @@ pub fn trace_path<S: GraphStore + ?Sized>(
 
     let path = store.trace_path_by_id(branch, &start_id, &end_id, options.include_inferred)?;
     if path.is_empty() {
-        let only_inferred = !options.include_inferred
-            && !store
-                .trace_path_by_id(branch, &start_id, &end_id, true)?
-                .is_empty();
-        let (answer, next) = if only_inferred {
+        let max = gitcortex_core::store::TRACE_PATH_MAX_HOPS;
+        let (answer, next) = if options.include_inferred {
             (
                 format!(
-                    "No resolved call path from '{}' to '{}' within {} hops; one exists only through name-only (inferred) edges.",
-                    start.qualified_name,
-                    end.qualified_name,
-                    gitcortex_core::store::TRACE_PATH_MAX_HOPS
+                    "No call path from '{}' to '{}' within {max} hops.",
+                    start.qualified_name, end.qualified_name
                 ),
-                Some("Repeat with include_inferred to see the unverified path.".to_owned()),
+                None,
             )
         } else {
             (
                 format!(
-                    "No call path from '{}' to '{}' within {} hops.",
-                    start.qualified_name,
-                    end.qualified_name,
-                    gitcortex_core::store::TRACE_PATH_MAX_HOPS
+                    "No resolved call path from '{}' to '{}' within {max} hops (name-only edges excluded).",
+                    start.qualified_name, end.qualified_name
                 ),
-                None,
+                Some(
+                    "Repeat with include_inferred to also follow unverified name-only call edges."
+                        .to_owned(),
+                ),
             )
         };
         return Ok(respond(
@@ -988,6 +1024,8 @@ pub fn trace_path<S: GraphStore + ?Sized>(
         .enumerate()
         .map(|(i, (node, confidence))| PathStep {
             symbol: node.name.clone(),
+            name: node.name.clone(),
+            start_line: node.span.start_line,
             qualified_name: node.qualified_name.clone(),
             kind: node.kind.to_string(),
             file: node.file.display().to_string(),
@@ -1067,8 +1105,9 @@ fn rank_subgraph_evidence(
     limit: usize,
 ) -> Vec<RelationEvidence> {
     evidence.sort_by(|a, b| {
-        relation_rank(&a.relation)
-            .cmp(&relation_rank(&b.relation))
+        (a.confidence == "inferred")
+            .cmp(&(b.confidence == "inferred"))
+            .then_with(|| relation_rank(&a.relation).cmp(&relation_rank(&b.relation)))
             .then_with(|| a.is_test.cmp(&b.is_test))
             .then_with(|| {
                 confidence_label_rank(&a.confidence).cmp(&confidence_label_rank(&b.confidence))
@@ -1088,6 +1127,7 @@ fn rank_subgraph_evidence(
             .filter_map(|(idx, item)| item.as_ref().map(|item| (idx, item)))
             .min_by_key(|(idx, item)| {
                 (
+                    item.confidence == "inferred",
                     item.is_test,
                     relation_rank(&item.relation),
                     per_file.get(&item.file).copied().unwrap_or(0),
@@ -1238,6 +1278,15 @@ fn resolve_symbol<S: GraphStore + ?Sized>(
     query: &str,
 ) -> Result<Resolution> {
     let query = query.trim();
+    // A node ID (as returned in `candidates`) is the one selector that stays
+    // unambiguous when several symbols share a qualified name.
+    if gitcortex_core::graph::NodeId::try_from(query).is_ok() {
+        let mut by_id = store.get_nodes_by_ids(branch, &[query.to_owned()])?;
+        by_id.retain(is_code_node);
+        if let Some(node) = by_id.pop() {
+            return Ok(Resolution::Exact(Box::new(node)));
+        }
+    }
     let mut exact = store.lookup_symbol(branch, query, false)?;
     exact.retain(is_code_node);
 
@@ -1255,11 +1304,16 @@ fn resolve_symbol<S: GraphStore + ?Sized>(
     // qualified-name match here should win outright rather than being
     // treated as one candidate among short-name matches.
     if query.contains("::") || query.contains('.') {
-        let qualified: Vec<Node> = searched
-            .iter()
-            .filter(|node| node.qualified_name.eq_ignore_ascii_case(query))
-            .cloned()
+        // `search_nodes` is capped and substring-ranked, so an exact qualified
+        // name can fall outside it; the exact short-name lookup cannot.
+        let leaf = query.rsplit(['.', ':']).next().unwrap_or(query);
+        let mut qualified: Vec<Node> = store
+            .lookup_symbol(branch, leaf, false)?
+            .into_iter()
+            .chain(searched.iter().cloned())
+            .filter(|node| is_code_node(node) && node.qualified_name.eq_ignore_ascii_case(query))
             .collect();
+        dedup_nodes(&mut qualified);
         if qualified.len() == 1 {
             return Ok(Resolution::Exact(Box::new(qualified[0].clone())));
         }
@@ -2217,6 +2271,7 @@ mod tests {
             mk("crates/printer/src/json.rs", "a", "resolved", false),
             mk("crates/printer/src/json.rs", "b", "resolved", false),
             mk("crates/printer/src/json.rs", "c", "resolved", false),
+            mk("crates/printer/src/text.rs", "d", "resolved", false),
             mk("crates/core/search.rs", "run", "inferred", false),
             mk("tests/search_test.rs", "t1", "resolved", true),
         ];
@@ -2228,6 +2283,7 @@ mod tests {
             files,
             vec![
                 "crates/printer/src/json.rs",
+                "crates/printer/src/text.rs",
                 "crates/printer/src/json.rs",
                 "crates/printer/src/json.rs",
                 "crates/searcher/src/mod.rs",

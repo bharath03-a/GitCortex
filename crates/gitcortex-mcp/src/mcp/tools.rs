@@ -567,7 +567,8 @@ impl GitCortexServer {
         description = "Use when asked who calls a function or method, or where it is used. Find callers of one exact function or method. Ambiguous short names \
         return qualified candidates without traversal. Evidence is confidence-ranked, \
         production-before-test, globally budgeted, and includes total coverage. depth=1 \
-        (default) is direct; depth=2..5 adds ranked transitive callers."
+        (default) is direct; depth=2..5 adds ranked transitive callers. Name-only (inferred) \
+        callers are hidden unless include_inferred=true; coverage.confidence_mix.inferred_omitted counts them."
     )]
     fn find_callers(&self, Parameters(p): Parameters<FindCallersParams>) -> CallToolResult {
         let branch = self.resolve_branch(p.branch.as_deref());
@@ -602,7 +603,8 @@ impl GitCortexServer {
         plus a risk_level (LOW/MEDIUM/HIGH/CRITICAL) based on caller count. Use the result to decide \
         how carefully to make the change and who else is affected before writing the edit. \
         Ambiguous short names return qualified candidates without traversal. depth=1 (default) is \
-        direct callers; depth=2..5 adds ranked transitive callers."
+        direct callers; depth=2..5 adds ranked transitive callers. Name-only (inferred) callers are hidden \
+        unless include_inferred=true, but still raise risk_level; check inferred_omitted."
     )]
     fn pre_edit_impact(&self, Parameters(p): Parameters<FindCallersParams>) -> CallToolResult {
         let branch = self.resolve_branch(p.branch.as_deref());
@@ -633,7 +635,7 @@ impl GitCortexServer {
     #[tool(
         description = "Use when you need a symbol's definition, callers, callees, and type users in one call. Get bounded context for a symbol in one call: where it's defined, \
         what calls it (callers), what it calls (callees), and which code references it as a type. \
-        Use this instead of chaining lookup_symbol + find_callers separately."
+        Use this instead of chaining lookup_symbol + find_callers separately. Name-only (inferred) edges are hidden unless include_inferred=true."
     )]
     fn symbol_context(&self, Parameters(p): Parameters<SymbolContextParams>) -> CallToolResult {
         let branch = self.resolve_branch(p.branch.as_deref());
@@ -2438,7 +2440,8 @@ impl GitCortexServer {
             data.insert("warning".to_owned(), json!(warning));
             if data.contains_key("risk_level") {
                 data.insert("risk_level".to_owned(), json!("UNKNOWN"));
-                data.insert("answer".to_owned(), json!(answer));
+                let note = super::agent::omitted_note(super::guidance::omitted_inferred(&data));
+                data.insert("answer".to_owned(), json!(format!("{answer}{note}")));
             }
         }
         let effective_state = if unverified {

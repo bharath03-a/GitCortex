@@ -89,8 +89,12 @@ pub fn run(cmd: QueryCmd) -> Result<()> {
             )?;
             if index.state == "unverified" {
                 response.risk_level = "UNKNOWN".to_owned();
-                response.answer =
-                    "Observed graph evidence only; working-tree coverage is unverified.".to_owned();
+                response.answer = format!(
+                    "Observed graph evidence only; working-tree coverage is unverified.{}",
+                    gitcortex_mcp::mcp::agent::omitted_note(
+                        response.coverage.confidence_mix.inferred_omitted
+                    )
+                );
             }
             match format {
                 AgentOutputFormat::AgentJson => {

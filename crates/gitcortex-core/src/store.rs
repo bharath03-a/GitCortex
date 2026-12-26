@@ -661,6 +661,9 @@ pub trait GraphStore: Send + Sync {
                     .push((edge.dst.as_str(), edge.confidence));
             }
         }
+        for list in adjacency.values_mut() {
+            list.sort_by_key(|(_, conf)| *conf == EdgeConfidence::Inferred);
+        }
         let passes: &[bool] = if include_inferred {
             &[false, true]
         } else {
@@ -671,30 +674,39 @@ pub trait GraphStore: Send + Sync {
                 std::collections::HashMap::new();
             let mut seen = std::collections::HashSet::from([from_id.to_owned()]);
             let mut level = vec![from_id.to_owned()];
-            for _ in 0..TRACE_PATH_MAX_HOPS {
+            let mut found = false;
+            'bfs: for _ in 0..TRACE_PATH_MAX_HOPS {
                 let mut next = Vec::new();
                 for cur in &level {
                     for (dst, conf) in adjacency.get(cur).into_iter().flatten() {
-                        if (*conf == EdgeConfidence::Inferred && !allow_inferred)
-                            || !seen.insert(dst.clone())
-                        {
+                        if *conf == EdgeConfidence::Inferred && !allow_inferred {
                             continue;
                         }
-                        parent.insert(dst.clone(), (cur.clone(), *conf));
-                        next.push(dst.clone());
+                        if dst == to_id {
+                            parent.insert(dst.clone(), (cur.clone(), *conf));
+                            found = true;
+                            break 'bfs;
+                        }
+                        if seen.insert(dst.clone()) {
+                            parent.insert(dst.clone(), (cur.clone(), *conf));
+                            next.push(dst.clone());
+                        }
                     }
                 }
-                if seen.contains(to_id) || next.is_empty() {
+                if next.is_empty() {
                     break;
                 }
                 level = next;
             }
-            if from_id != to_id && parent.contains_key(to_id) {
+            if found {
                 let mut rev = Vec::new();
                 let mut cur = to_id.to_owned();
                 while let Some((prev, conf)) = parent.get(&cur) {
                     if let Some(n) = nodes.get(&cur) {
                         rev.push((n.clone(), *conf));
+                    }
+                    if prev == from_id {
+                        break;
                     }
                     cur = prev.clone();
                 }
