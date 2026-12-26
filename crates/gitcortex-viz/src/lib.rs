@@ -670,7 +670,11 @@ async fn callers_handler(
         Err(j) => return j,
     };
 
-    let hops: Vec<Value> = result_val
+    Json(callers_json(&name, depth, &result_val))
+}
+
+fn callers_json(name: &str, depth: u8, result: &gitcortex_core::store::CallersDeep) -> Value {
+    let hops: Vec<Value> = result
         .hops
         .iter()
         .enumerate()
@@ -681,12 +685,13 @@ async fn callers_handler(
             })
         })
         .collect();
-    Json(json!({
+    json!({
         "name":       name,
         "depth":      depth,
-        "risk_level": result_val.risk_level,
+        "risk_level": result.risk_level,
+        "truncated":  result.truncated,
         "hops":       hops,
-    }))
+    })
 }
 
 const MAX_AFFECTED: usize = 500;
@@ -1320,5 +1325,23 @@ mod tests {
     fn cypher_id_strips_non_alphanumeric() {
         let id = cypher_id("abc-123'; DROP TABLE--");
         assert!(id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+    }
+}
+
+#[cfg(test)]
+mod callers_json_tests {
+    use super::callers_json;
+    use gitcortex_core::store::CallersDeep;
+
+    #[test]
+    fn truncated_flag_reaches_the_callers_response() {
+        let deep = CallersDeep {
+            hops: vec![Vec::new()],
+            risk_level: "UNKNOWN",
+            truncated: true,
+        };
+        let json = callers_json("go", 1, &deep);
+        assert_eq!(json["truncated"], true);
+        assert_eq!(json["risk_level"], "UNKNOWN");
     }
 }

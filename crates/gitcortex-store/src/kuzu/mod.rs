@@ -2480,13 +2480,16 @@ impl KuzuGraphStore {
     }
 
     /// Callers of many exact node IDs in one query, with edge confidence.
+    /// At most `limit` edge rows are read; the flag is true when the limit was
+    /// reached, meaning more rows may exist.
     fn callers_of_ids_with_confidence(
         &self,
         branch: &str,
         target_ids: &[String],
-    ) -> Result<Vec<(Node, EdgeConfidence)>> {
+        limit: usize,
+    ) -> Result<(Vec<(Node, EdgeConfidence)>, bool)> {
         if target_ids.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         }
         self.ensure_branch(branch)?;
         let nt = db_schema::node_table(branch);
@@ -2501,11 +2504,13 @@ impl KuzuGraphStore {
             .query(&format!(
                 "MATCH (n:{nt})-[e:{et} {{kind: 'calls'}}]->(callee:{nt}) \
                  WHERE callee.id IN [{ids}] \
-                 RETURN {NODE_COLS}, e.confidence"
+                 RETURN {NODE_COLS}, e.confidence LIMIT {limit}"
             ))
             .map_err(|e| GitCortexError::Store(e.to_string()))?;
         let mut out = Vec::new();
+        let mut rows = 0usize;
         for row in result {
+            rows += 1;
             if row.len() <= NODE_COL_COUNT {
                 continue;
             }
@@ -2516,7 +2521,7 @@ impl KuzuGraphStore {
                 Err(e) => tracing::debug!("skipping malformed row in callers_of_ids: {e}"),
             }
         }
-        Ok(out)
+        Ok((out, rows >= limit))
     }
 
     /// Direct callee IDs of one exact node ID with edge confidence, verified
@@ -2760,11 +2765,19 @@ impl GraphStore for KuzuGraphStore {
     ) -> Result<CallersDeep> {
         self.ensure_branch(branch)?;
         const BATCH: usize = 200;
+        let rank = |c: &EdgeConfidence| match c {
+            EdgeConfidence::Extracted => 0u8,
+            EdgeConfidence::Resolved => 1,
+            EdgeConfidence::Inferred => 2,
+        };
         let depth = depth.min(5);
         let mut hops: Vec<Vec<Node>> = Vec::new();
         let mut truncated = false;
-        let mut frontier: Vec<String> =
-            self.node_ids_matching(branch, function_name, Some(self.deep_max_seeds + 1))?;
+        let mut frontier: Vec<String> = self.node_ids_matching(
+            branch,
+            function_name,
+            Some(self.deep_max_seeds.saturating_add(1)),
+        )?;
         if frontier.len() > self.deep_max_seeds {
             frontier.truncate(self.deep_max_seeds);
             truncated = true;
@@ -2780,35 +2793,42 @@ impl GraphStore for KuzuGraphStore {
             // Strongest edge per caller, deduplicated as results arrive so the
             // buffer is bounded by distinct callers, not by edges.
             let mut best: HashMap<String, (Node, EdgeConfidence)> = HashMap::new();
+            let mut node_budget_hit = false;
             for chunk in frontier.chunks(BATCH) {
-                for (node, conf) in self.callers_of_ids_with_confidence(branch, chunk)? {
+                let room = self.deep_max_nodes.saturating_sub(buffered + best.len());
+                // Edge rows can repeat a caller; twice the room plus one keeps
+                // the read bounded while leaving headroom for duplicates.
+                let limit = room.saturating_mul(2).saturating_add(1);
+                let (pairs, hit_limit) =
+                    self.callers_of_ids_with_confidence(branch, chunk, limit)?;
+                for (node, conf) in pairs {
                     let id = node.id.as_str();
                     if seen.contains(&id) {
                         continue;
                     }
-                    let keep_old = best.get(&id).is_some_and(|(_, old)| {
-                        *old != EdgeConfidence::Inferred || conf == EdgeConfidence::Inferred
-                    });
+                    let keep_old = best
+                        .get(&id)
+                        .is_some_and(|(_, old)| rank(old) <= rank(&conf));
                     if !keep_old {
                         best.insert(id, (node, conf));
                     }
                 }
-                if buffered + best.len() > self.deep_max_nodes {
-                    truncated = true;
+                if hit_limit || buffered + best.len() > self.deep_max_nodes {
+                    node_budget_hit = true;
                     break;
                 }
             }
             let mut pairs: Vec<(Node, EdgeConfidence)> = best.into_values().collect();
             pairs.sort_by(|(a, ac), (b, bc)| {
-                (*ac == EdgeConfidence::Inferred)
-                    .cmp(&(*bc == EdgeConfidence::Inferred))
+                rank(ac)
+                    .cmp(&rank(bc))
                     .then_with(|| a.file.cmp(&b.file))
                     .then_with(|| a.qualified_name.cmp(&b.qualified_name))
             });
             let room = self.deep_max_nodes.saturating_sub(buffered);
             if pairs.len() > room {
                 pairs.truncate(room);
-                truncated = true;
+                node_budget_hit = true;
             }
             buffered += pairs.len();
             for (node, _) in &pairs {
@@ -2816,7 +2836,8 @@ impl GraphStore for KuzuGraphStore {
             }
             frontier = pairs.iter().map(|(n, _)| n.id.as_str()).collect();
             hops.push(pairs.into_iter().map(|(n, _)| n).collect());
-            if truncated {
+            if node_budget_hit {
+                truncated = true;
                 break;
             }
         }
@@ -2828,6 +2849,8 @@ impl GraphStore for KuzuGraphStore {
             11..=30 => "HIGH",
             _ => "CRITICAL",
         };
+        // An incomplete search must never read as safe.
+        let risk_level = if truncated { "UNKNOWN" } else { risk_level };
 
         Ok(CallersDeep {
             hops,

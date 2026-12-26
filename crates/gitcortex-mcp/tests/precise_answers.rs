@@ -721,7 +721,9 @@ fn same_name_store() -> (tempfile::TempDir, KuzuGraphStore) {
         .map(|m| {
             (
                 *m,
-                format!("def go():\n    return 1\n\ndef call_{m}():\n    return go()\n"),
+                format!(
+                    "def go():\n    return 1\n\ndef call_{m}():\n    return go()\n\ndef top_{m}():\n    return call_{m}()\n"
+                ),
             )
         })
         .map(|(m, body)| {
@@ -758,4 +760,75 @@ fn deep_callers_report_truncation_when_node_budget_exceeded() {
     let cut = store.find_callers_deep("main", "go", 2).expect("deep");
     assert!(cut.truncated);
     assert!(cut.hops.iter().map(Vec::len).sum::<usize>() <= 1);
+}
+
+#[test]
+fn truncated_deep_callers_never_report_low_risk() {
+    let _l = KUZU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_t, store) = same_name_store();
+    let store = store.with_deep_limits(1, 10_000);
+    let cut = store.find_callers_deep("main", "go", 1).expect("deep");
+    assert!(cut.truncated);
+    assert_eq!(cut.risk_level, "UNKNOWN");
+}
+
+#[test]
+fn seed_truncation_still_expands_every_hop() {
+    let _l = KUZU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_t, store) = same_name_store();
+    let store = store.with_deep_limits(2, 10_000);
+    let cut = store.find_callers_deep("main", "go", 2).expect("deep");
+    assert!(cut.truncated);
+    assert_eq!(
+        cut.hops.len(),
+        2,
+        "hop 2 must still run: {:?}",
+        cut.hops.len()
+    );
+    assert_eq!(cut.hops[0].len(), 2);
+    assert_eq!(cut.hops[1].len(), 2);
+}
+
+#[test]
+fn node_budget_keeps_extracted_over_resolved() {
+    let _l = KUZU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_t, mut store) = noise_store();
+    let id = |store: &KuzuGraphStore, n: &str| {
+        store.lookup_symbol("main", n, false).expect("l")[0]
+            .id
+            .clone()
+    };
+    let drop = GraphDiff {
+        removed_edges: vec![(
+            id(&store, "orchestrate"),
+            id(&store, "real_step_one"),
+            EdgeKind::Calls,
+        )],
+        ..Default::default()
+    };
+    store.apply_diff("main", &drop).expect("drop");
+    add_edge(
+        &mut store,
+        "orchestrate",
+        "real_step_one",
+        EdgeConfidence::Resolved,
+        10,
+    );
+    add_edge(
+        &mut store,
+        "real_step_two",
+        "real_step_one",
+        EdgeConfidence::Extracted,
+        5,
+    );
+    let store = store.with_deep_limits(100, 1);
+    let cut = store
+        .find_callers_deep("main", "real_step_one", 1)
+        .expect("deep");
+    assert!(cut.truncated);
+    assert_eq!(cut.hops[0].len(), 1);
+    assert_eq!(
+        cut.hops[0][0].name, "real_step_two",
+        "extracted must outrank resolved"
+    );
 }
