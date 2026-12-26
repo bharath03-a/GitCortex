@@ -110,7 +110,7 @@ impl SemanticIndex {
         let mut scores: Vec<(&String, f32)> = self
             .vectors
             .iter()
-            .filter(|(id, _)| allowed_ids.map_or(true, |allowed| allowed.contains(*id)))
+            .filter(|(id, _)| allowed_ids.is_none_or(|allowed| allowed.contains(*id)))
             .map(|(id, v)| (id, dot(&q, v)))
             .filter(|(_, s)| *s >= SIMILARITY_THRESHOLD)
             .collect();

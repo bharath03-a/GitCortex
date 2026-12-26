@@ -303,11 +303,12 @@ pub fn inspect_with_pending(
     let changed = changed_sources(root).ok();
     let clean = changed.as_ref().map(|paths| paths.is_empty());
     let rules_mismatch = checkout_scope
-        && (checkout_revision.as_deref().map_or(true, |head| {
-            super::ignore_rules::rules_modified(root, head).unwrap_or(true)
-        }) || super::ignore_rules::rules_hash(root).map_or(true, |current| {
-            !super::ignore_rules::indexed_rules_match(root, branch, &current).unwrap_or(false)
-        }));
+        && (checkout_revision
+            .as_deref()
+            .is_none_or(|head| super::ignore_rules::rules_modified(root, head).unwrap_or(true))
+            || super::ignore_rules::rules_hash(root).map_or(true, |current| {
+                !super::ignore_rules::indexed_rules_match(root, branch, &current).unwrap_or(false)
+            }));
     let overlay_verified = checkout_scope
         && !events_pending
         && clean == Some(false)

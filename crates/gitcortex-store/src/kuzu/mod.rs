@@ -682,7 +682,7 @@ fn resolve_calls_batch(
             let targets: Vec<&Candidate> = found
                 .iter()
                 .filter(|candidate| {
-                    qualifier.as_deref().map_or(true, |q| {
+                    qualifier.as_deref().is_none_or(|q| {
                         qualified_call_target_matches(
                             src_file,
                             &candidate.file,
@@ -1736,7 +1736,7 @@ fn apply_incremental(
             ))
         })
         .filter(|e| {
-            edge_targets.get(&e.dst.as_str()).map_or(true, |dst| {
+            edge_targets.get(&e.dst.as_str()).is_none_or(|dst| {
                 !clears.clears(&EdgeView {
                     src_id: &e.src.as_str(),
                     kind: &e.kind,

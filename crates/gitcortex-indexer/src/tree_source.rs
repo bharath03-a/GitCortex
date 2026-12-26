@@ -27,11 +27,11 @@ fn is_regular(mode: i32) -> bool {
 }
 
 /// Parses ignore bytes as `GitignoreBuilder::add` does for the checkout: strips a
-/// BOM, skips invalid globs, and stops at the first non-UTF-8 line.
+/// BOM, skips invalid globs, and skips non-UTF-8 lines.
 fn add_ignore_lines(builder: &mut GitignoreBuilder, content: &[u8]) {
     for (index, line) in content.split(|byte| *byte == b'\n').enumerate() {
         let Ok(line) = std::str::from_utf8(line) else {
-            break;
+            continue;
         };
         let line = line.strip_suffix('\r').unwrap_or(line);
         let line = if index == 0 {
@@ -757,11 +757,11 @@ mod tests {
     }
 
     #[test]
-    fn tree_ignore_stops_at_non_utf8_like_disk() {
+    fn tree_ignore_skips_non_utf8_line_like_disk() {
         assert_ignore_parity(
             b"skipped.rs\n\xff\xfe\nafter.rs\n",
-            &["skipped.rs"],
-            &["after.rs", "kept.rs"],
+            &["skipped.rs", "after.rs"],
+            &["kept.rs"],
         );
     }
 

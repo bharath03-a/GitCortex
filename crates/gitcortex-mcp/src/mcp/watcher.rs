@@ -596,7 +596,7 @@ async fn run_watcher(
                     continue;
                 };
                 let scope = (current.clone(), head.clone());
-                let branch_changed = previous_scope.as_ref().map_or(true, |previous| previous.0 != current);
+                let branch_changed = previous_scope.as_ref().is_none_or(|previous| previous.0 != current);
                 let head_changed = previous_scope.as_ref().is_some_and(|previous| previous.1 != head);
                 let due = batch_due(!pending.is_empty(), first_event, last_event, Instant::now());
                 // Coalescing OS backends can omit a create event when a rename
@@ -1271,7 +1271,7 @@ pub(crate) fn sync_commit(
         .lock()
         .map_err(|_| anyhow::anyhow!("store mutex poisoned"))?;
     let last = store.last_indexed_sha(branch)?;
-    let rules_mismatch = rules_before.as_ref().map_or(true, |rules| {
+    let rules_mismatch = rules_before.as_ref().is_none_or(|rules| {
         !super::ignore_rules::indexed_rules_match(root, branch, rules).unwrap_or(false)
     });
     let base = if rules_mismatch {

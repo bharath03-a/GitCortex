@@ -126,7 +126,7 @@ pub fn initial_index(repo_root: &Path) -> Result<(usize, usize)> {
     let last_sha = store.last_indexed_sha(&branch)?;
     let dirty_overlay = store.working_tree_dirty(&branch)?;
     let rules_before = gitcortex_mcp::mcp::ignore_rules::rules_hash(repo_root).ok();
-    let rules_mismatch = rules_before.as_ref().map_or(true, |rules| {
+    let rules_mismatch = rules_before.as_ref().is_none_or(|rules| {
         !gitcortex_mcp::mcp::ignore_rules::indexed_rules_match(repo_root, &branch, rules)
             .unwrap_or(false)
     });
@@ -230,9 +230,9 @@ pub fn write_agent_guide(repo_root: &Path) -> Result<()> {
     fs::create_dir_all(&dir)?;
     let path = dir.join("AGENT_GUIDE.md");
     let current = fs::read_to_string(&path).ok();
-    let ours = current.as_deref().map_or(true, |text| {
-        text.starts_with(AGENT_GUIDE_HEADING.trim_end())
-    });
+    let ours = current
+        .as_deref()
+        .is_none_or(|text| text.starts_with(AGENT_GUIDE_HEADING.trim_end()));
     let guide = agent_guide();
     if ours && current.as_deref() != Some(guide.as_str()) {
         fs::write(path, guide).context("write AGENT_GUIDE.md")?;

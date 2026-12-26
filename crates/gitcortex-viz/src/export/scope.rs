@@ -138,7 +138,7 @@ pub fn edge_allowed(edge: &Edge, scope: &ExportScope) -> bool {
     scope
         .edge_kinds
         .as_ref()
-        .map_or(true, |kinds| kinds.contains(&edge.kind))
+        .is_none_or(|kinds| kinds.contains(&edge.kind))
 }
 pub fn resolve_scope(
     store: &dyn GraphStore,

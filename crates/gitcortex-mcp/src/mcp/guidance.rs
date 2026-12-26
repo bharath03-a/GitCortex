@@ -119,7 +119,7 @@ pub fn is_empty_result(data: &serde_json::Map<String, serde_json::Value>) -> boo
         return hops.iter().all(|hop| {
             hop.get("callees")
                 .and_then(|v| v.as_array())
-                .map_or(true, Vec::is_empty)
+                .is_none_or(Vec::is_empty)
         });
     }
     for key in [

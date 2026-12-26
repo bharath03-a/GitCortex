@@ -931,7 +931,7 @@ fn resolve_calls(
                     .get(*dst_id)
                     .map(|target| target_kind_is_valid(&EdgeKind::Calls, target))
                     .unwrap_or(true);
-                let qualifier_matches = qualifier.map_or(true, |q| {
+                let qualifier_matches = qualifier.is_none_or(|q| {
                     dst_path
                         .zip(id_to_kind.get(*dst_id))
                         .is_some_and(|(p, kind)| {
