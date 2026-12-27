@@ -833,13 +833,7 @@ fn remove_entries_except_lock(dir: &Path) -> Result<()> {
     if !dir.try_exists()? {
         return Ok(());
     }
-    // On a full disk the rebuild markers cannot be written, and this deletion is
-    // what frees space. The claims themselves must still go first.
-    if withdraw_index_claims(dir).is_err() {
-        for claim in index_claims(dir)? {
-            swap::remove_file(&claim)?;
-        }
-    }
+    withdraw_index_claims(dir)?;
     let [db, wal] = payload_files_in_dir(dir);
     swap::remove_file(&wal)?;
     swap::remove_file(&db)?;
@@ -857,32 +851,21 @@ fn remove_entries_except_lock(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Never equal to a rules hash, so the next index run replaces every file. A
-/// missing marker would match a repository without ignore rules, and files
-/// deleted since the graph was written would keep their symbols.
-const REBUILD_RULES_MARKER: &str = "rebuild-after-restore";
-
-/// Withdraw every branch's claim to hold its last indexed commit.
+/// Withdraw every branch's claim to hold its last indexed commit, by moving the
+/// claim over the branch's rules marker. A commit SHA never equals a rules hash,
+/// so the next index run replaces every file, and files deleted since the graph
+/// was written do not keep their symbols. A move also works on a full disk.
 pub(crate) fn withdraw_index_claims(dir: &Path) -> Result<()> {
-    for path in index_claims(dir)? {
-        let rules = path.with_extension("ignore");
-        write_atomic(&rules, REBUILD_RULES_MARKER.as_bytes())?;
-        // An empty marker would mean that there are no ignore rules.
-        swap::sync_file(&rules)?;
-        swap::remove_file(&path)?;
-    }
-    Ok(())
-}
-
-fn index_claims(dir: &Path) -> Result<Vec<PathBuf>> {
-    let mut claims = Vec::new();
-    for entry in fs::read_dir(dir)? {
-        let path = entry?.path();
-        if path.extension().is_some_and(|ext| ext == "sha") {
-            claims.push(path);
+    // Listed first: a move during the listing could hide another claim.
+    let entries = fs::read_dir(dir)?.collect::<io::Result<Vec<_>>>()?;
+    for claim in entries.iter().map(fs::DirEntry::path) {
+        if claim.extension().is_some_and(|ext| ext == "sha") {
+            // gcx 0.8.1 reads an empty marker as "no ignore rules".
+            swap::sync_file(&claim)?;
+            swap::rename(&claim, &claim.with_extension("ignore"))?;
         }
     }
-    Ok(claims)
+    Ok(())
 }
 
 // ── last_sha persistence ──────────────────────────────────────────────────────
@@ -931,13 +914,14 @@ pub fn indexed_ignore_path(repo_id: &str, branch: &str) -> PathBuf {
 /// last indexed:
 /// - `Ok(None)`: no `.ignore` marker file exists (legacy store or direct SHA write).
 /// - `Ok(Some(None))`: indexed with no `.gitcortex/ignore` file present.
-/// - `Ok(Some(Some(oid)))`: indexed with `.gitcortex/ignore` matching `oid`.
+/// - `Ok(Some(Some(oid)))`: indexed with `.gitcortex/ignore` matching `oid`. An
+///   empty or withdrawn marker is returned as is and matches no rules.
 pub fn read_indexed_ignore_hash(repo_id: &str, branch: &str) -> Result<Option<Option<String>>> {
     let path = indexed_ignore_path(repo_id, branch);
     match fs::read_to_string(&path) {
         Ok(raw) => {
             let trimmed = raw.trim();
-            if trimmed.is_empty() || trimmed == "none" {
+            if trimmed == "none" {
                 Ok(Some(None))
             } else {
                 Ok(Some(Some(trimmed.to_owned())))
@@ -1080,20 +1064,6 @@ mod tests {
             RepositoryLock::try_acquire_in(&dir).unwrap(),
             Some(None)
         ));
-    }
-
-    #[test]
-    fn a_store_is_wiped_even_if_no_marker_can_be_written() {
-        let root = tempfile::tempdir().unwrap();
-        let dir = root.path();
-        for name in ["main.sha", "graph.kuzu", "graph.kuzu.wal"] {
-            fs::write(dir.join(name), b"x").unwrap();
-        }
-        // A directory in its place makes writing the marker fail.
-        fs::create_dir(dir.join("main.ignore")).unwrap();
-        assert!(withdraw_index_claims(dir).is_err());
-        remove_entries_except_lock(dir).unwrap();
-        assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
     }
 
     #[test]
