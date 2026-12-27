@@ -335,3 +335,40 @@ fn upgrade_schema_failure_never_suggests_blind_deletion() {
         message(&after_query)
     );
 }
+
+#[test]
+fn get_subgraph_include_inferred_flag_reaches_the_query() {
+    let f = Fixture::new();
+    std::fs::write(
+        f.repo.path().join("app.py"),
+        "class A:\n    def smear(self): return 1\n\nclass B:\n    def smear(self): return 2\n\ndef helper():\n    return 1\n\ndef orchestrate(obj):\n    return obj.smear() + helper()\n",
+    )
+    .unwrap();
+    f.git(&["add", "app.py"]);
+    f.git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=t@t",
+        "commit",
+        "-m",
+        "inferred",
+    ]);
+    f.init();
+
+    let base = ["query", "get-subgraph", "orchestrate", "--direction", "out"];
+    let hidden = f.run(&base);
+    assert!(hidden.status.success(), "{}", message(&hidden));
+    let text = message(&hidden);
+    assert!(!text.contains("[inferred]"), "{text}");
+    assert!(
+        text.contains("name-only (inferred) edge(s) omitted"),
+        "{text}"
+    );
+
+    let shown = f.run(&[&base[..], &["--include-inferred"]].concat());
+    assert!(shown.status.success(), "{}", message(&shown));
+    let text = message(&shown);
+    assert!(text.contains("[inferred]"), "{text}");
+    assert!(!text.contains("omitted"), "{text}");
+}

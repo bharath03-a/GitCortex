@@ -9,6 +9,9 @@ are tag dates.
 
 ## [Unreleased]
 
+### Changed
+- **`get_subgraph` hides inferred edges by default:** name-only (inferred) edges are no longer shown or traversed, so symbols reachable only through them are absent. Pass `include_inferred` (MCP) or `--include-inferred` (CLI) to restore them; the hidden count is reported in `coverage.confidence_mix.inferred_omitted` and `next_action`.
+
 ## [0.8.2] - 2026-12-25
 
 Dependency and MSRV refresh, smaller MCP responses, safer hook handling, and more accurate method resolution.
