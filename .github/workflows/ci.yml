@@ -277,13 +277,16 @@ jobs:
       - run: cargo test --workspace --locked --doc
 
   # macOS keeps bundled static KuzuDB (macOS libkuzu.dylib hides C++ exception
-  # RTTI across the dylib boundary) and stays gated to pushes on main.
+  # RTTI across the dylib boundary). Runs on pushes, merge_group and Rust-touching
+  # PRs. `CI required` reads its result directly: GitHub cancels the job when no
+  # runner is acquired (~15 min), which is waived on PRs only; a real failure
+  # is always fatal, and push/merge_group require success.
   rust-build-test-macos:
     name: rust · macos-latest
     needs: [changes, viz-bundle]
     runs-on: macos-latest
     timeout-minutes: 60
-    if: github.event_name == 'push' && needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.rust == 'true'
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CMAKE_C_COMPILER_LAUNCHER: ccache
@@ -313,6 +316,21 @@ jobs:
           NEXTEST_PROFILE: ci
       - run: cargo test --workspace --locked --doc
 
+  # Same artifact set publish.yml ships, without compiling: catches bad
+  # include/exclude, missing manifest fields, and unpublishable path deps.
+  cargo-package:
+    name: rust · cargo package
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c # master
+        with:
+          toolchain: "1.95"
+      - run: cargo package --workspace --locked --no-verify
+
   coverage:
     name: rust · coverage
     needs: [changes, viz-bundle]
@@ -340,7 +358,7 @@ jobs:
       - name: Run tests with coverage
         run: |
           cargo llvm-cov nextest --workspace --locked \
-            --ignore-filename-regex '(tools\.rs|gitcortex-viz/src/lib\.rs)' \
+            --ignore-filename-regex 'gitcortex-viz/src/lib\.rs' \
             --lcov --output-path lcov.info
       - uses: codecov/codecov-action@v7
         with:
@@ -351,7 +369,7 @@ jobs:
       - name: Coverage threshold (60%)
         run: |
           cargo llvm-cov report \
-            --ignore-filename-regex '(tools\.rs|gitcortex-viz/src/lib\.rs)' \
+            --ignore-filename-regex 'gitcortex-viz/src/lib\.rs' \
             --fail-under-lines 60
 
   # Runs in parallel with tests/lint/coverage and verifies the statically-linked
@@ -405,6 +423,9 @@ jobs:
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      actions: read
+      checks: read
     needs:
       - changes
       - workflow-lint
@@ -416,12 +437,16 @@ jobs:
       - rust-lint-doc
       - rust-build-test
       - rust-build-test-macos
+      - cargo-package
       - coverage
       - binary-smoke
     steps:
       - name: Require all applicable checks to pass
         env:
           RESULTS: ${{ toJSON(needs) }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
           EVENT_NAME: ${{ github.event_name }}
           WORKFLOWS_CHANGED: ${{ needs.changes.outputs.workflows }}
           HOOKS_CHANGED: ${{ needs.changes.outputs.hooks }}
@@ -432,6 +457,41 @@ jobs:
           python3 - <<'PY'
           import json
           import os
+          import subprocess
+
+          def gh_lines(path: str, jq: str) -> list:
+              out = subprocess.run(
+                  ["gh", "api", "--paginate", path, "--jq", jq],
+                  capture_output=True, text=True, timeout=60,
+              )
+              if out.returncode != 0:
+                  raise ValueError(out.stderr.strip() or "gh api failed")
+              return [json.loads(l) for l in out.stdout.splitlines() if l.strip()]
+
+          def macos_never_got_runner() -> bool:
+              try:
+                  repo, run_id = os.environ["REPO"], os.environ["RUN_ID"]
+                  jobs = gh_lines(
+                      f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100",
+                      ".jobs[] | {name, runner_name, runner_id, steps, check_run_url}",
+                  )
+                  job = next((j for j in jobs if j.get("name") == "rust · macos-latest"), None)
+                  if (
+                      job is None
+                      or job.get("runner_name") != ""
+                      or job.get("runner_id") != 0
+                      or job.get("steps") != []
+                  ):
+                      return False
+                  url = job.get("check_run_url") or ""
+                  prefix = f"https://api.github.com/repos/{repo}/check-runs/"
+                  if not url.startswith(prefix):
+                      return False
+                  notes = gh_lines(f"repos/{repo}/check-runs/{url[len(prefix):]}/annotations?per_page=100", ".[] | {message}")
+                  return any("was not acquired by Runner" in (n.get("message") or "") for n in notes)
+              except (ValueError, subprocess.TimeoutExpired, OSError) as exc:
+                  print(f"starvation check failed, not waiving: {exc}")
+                  return False
 
           results = json.loads(os.environ["RESULTS"])
           event_name = os.environ["EVENT_NAME"]
@@ -455,7 +515,8 @@ jobs:
               "cargo-machete": rust,
               "rust-lint-doc": rust,
               "rust-build-test": rust,
-              "rust-build-test-macos": event_name == "push" and rust,
+              "rust-build-test-macos": rust,
+              "cargo-package": rust,
               "coverage": rust,
               "binary-smoke": rust,
           }
@@ -463,6 +524,15 @@ jobs:
           failures = {}
           for job, details in results.items():
               expected = "success" if expected_to_run.get(job, True) else "skipped"
+              if (
+                  job == "rust-build-test-macos"
+                  and event_name == "pull_request"
+                  # A runner-starved job concludes "cancelled" but reaches `needs` as "abandoned".
+                  and details["result"] in ("cancelled", "abandoned")
+                  and macos_never_got_runner()
+              ):
+                  print("::warning::macOS never acquired a runner; waived on PR, enforced on merge_group and push")
+                  continue
               if details["result"] != expected:
                   failures[job] = f"got {details['result']!r}, expected {expected!r}"
           if failures:
