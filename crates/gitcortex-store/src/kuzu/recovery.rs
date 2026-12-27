@@ -1,0 +1,173 @@
+//! Resumes a compaction, restore or prune that was killed between file steps.
+
+use std::{collections::BTreeSet, fs, path::Path};
+
+use gitcortex_core::error::{GitCortexError, Result};
+
+use super::compact::verify_live_matches_backup;
+use crate::{
+    branch,
+    swap::{self, SwapFiles, BACKUP_PREFIX, DISCARD_PREFIX, STAGING_PREFIX},
+};
+
+/// Never equal to a rules hash, so the next index run replaces every file. A
+/// missing marker would match a repository without ignore rules, and files
+/// deleted since the restored graph was written would keep their symbols.
+const REBUILD_RULES_MARKER: &str = "rebuild-after-restore";
+
+/// Whether the graph may be used after recovery.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Recovery {
+    Usable,
+    /// A backup WAL without its database. gcx 0.8.x left the same files after a
+    /// harmless interrupted cleanup and after a restore that lost rows.
+    MayBeIncomplete,
+}
+
+impl Recovery {
+    pub(super) fn require_usable(self) -> Result<()> {
+        match self {
+            Self::Usable => Ok(()),
+            Self::MayBeIncomplete => Err(GitCortexError::Store(
+                "index unavailable: an interrupted compaction by an earlier gcx version may have lost rows from this graph. Run `gcx clean && gcx init` to rebuild it".to_owned(),
+            )),
+        }
+    }
+}
+
+/// Withdraw every branch's claim to hold its last indexed commit.
+fn withdraw_index_claims(dir: &Path) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|ext| ext == "sha") {
+            branch::write_atomic(
+                &path.with_extension("ignore"),
+                REBUILD_RULES_MARKER.as_bytes(),
+            )?;
+            fs::remove_file(&path)?;
+        }
+    }
+    swap::sync_dir(dir)
+}
+
+/// Swaps with files left in `dir`, oldest first.
+fn leftover_swaps(dir: &Path) -> Result<Vec<SwapFiles>> {
+    let mut suffixes = BTreeSet::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let is_dir = entry.file_type()?.is_dir();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let suffix = if is_dir {
+            // gcx only names staging directories after a timestamp.
+            name.strip_prefix(STAGING_PREFIX)
+                .filter(|suffix| suffix.parse::<u64>().is_ok())
+        } else {
+            name.strip_prefix(BACKUP_PREFIX)
+                .map(|rest| rest.strip_suffix(".wal").unwrap_or(rest))
+                .or_else(|| name.strip_prefix(DISCARD_PREFIX))
+        };
+        if let Some(suffix) = suffix.filter(|suffix| !suffix.is_empty()) {
+            suffixes.insert((suffix.parse::<u64>().ok(), suffix.to_owned()));
+        }
+    }
+    Ok(suffixes
+        .into_iter()
+        .map(|(_, suffix)| SwapFiles::new(dir, &suffix))
+        .collect())
+}
+
+fn has_backup(swap: &SwapFiles) -> bool {
+    swap::is_regular_file(&swap.backup_db)
+}
+
+fn is_discarded(swap: &SwapFiles) -> bool {
+    swap::is_regular_file(&swap.discard_db) && !swap::exists(&swap.backup_db)
+}
+
+/// Bring the files in `dir` to a state that is safe to open, or change nothing
+/// and say why not. Callers must hold the exclusive repository lock and must
+/// not have the graph open.
+pub(super) fn recover(repo_id: &str) -> Result<Recovery> {
+    recover_dir(&branch::data_dir(repo_id))
+}
+
+pub(super) fn recover_dir(dir: &Path) -> Result<Recovery> {
+    if !dir.try_exists()? {
+        return Ok(Recovery::Usable);
+    }
+    let [live_db, _] = branch::payload_files_in_dir(dir);
+    let swaps = leftover_swaps(dir)?;
+
+    let orphan_wal = swaps.iter().any(|swap| {
+        swap::exists(&swap.backup_wal)
+            && !swap::exists(&swap.backup_db)
+            && !swap::exists(&swap.discard_db)
+    });
+    if orphan_wal {
+        return Ok(Recovery::MayBeIncomplete);
+    }
+
+    if !live_db.try_exists()? {
+        restore_live_graph(dir, &swaps)?;
+    }
+    for swap in &swaps {
+        finish_swap(swap)?;
+    }
+    Ok(Recovery::Usable)
+}
+
+/// The live graph is missing: restore the newest backup, if there is one.
+///
+/// Only an unfinished swap, whose staged graph is still in place, proves the
+/// backup is the last live graph. Otherwise index claims are withdrawn first,
+/// so neither an older backup nor an empty graph is certified.
+fn restore_live_graph(dir: &Path, swaps: &[SwapFiles]) -> Result<()> {
+    let newest = swaps.iter().rev().find(|swap| has_backup(swap));
+    if let Some(swap) = newest {
+        swap.refuse_two_wals()?;
+    }
+    let is_last_live_graph = newest.is_some_and(|swap| {
+        swap::is_regular_file(&swap.staging.join("graph.kuzu")) && !swaps.iter().any(is_discarded)
+    });
+    if !is_last_live_graph {
+        withdraw_index_claims(dir)?;
+    }
+    if let Some(swap) = newest {
+        swap.restore_backup()?;
+        tracing::warn!(
+            backup = %swap.backup_db.display(),
+            "graph.kuzu was missing; restored it from a compaction backup"
+        );
+    }
+    Ok(())
+}
+
+/// Finish one swap whose live graph is in place, or was lost for good.
+fn finish_swap(swap: &SwapFiles) -> Result<()> {
+    if is_discarded(swap) {
+        return swap.finish_discard();
+    }
+    if !has_backup(swap) {
+        // Staging only ever holds copies.
+        return swap::remove_dir(&swap.staging);
+    }
+    // The staging directory outlives the swap, so without it this backup was
+    // already compared, or predates a restore. `gcx storage prune` can still
+    // compare it; doing so on every open would slow down every query.
+    if !swap::exists(&swap.staging) {
+        return Ok(());
+    }
+    let dir = swap.live_db.parent().unwrap_or(Path::new("."));
+    match verify_live_matches_backup(dir, &swap.backup_db) {
+        Ok(()) => swap.discard_backup(),
+        Err(reason) => {
+            tracing::warn!(
+                backup = %swap.backup_db.display(),
+                %reason,
+                "kept a compaction backup; run `gcx storage prune --backups` to review it"
+            );
+            swap::remove_dir(&swap.staging)
+        }
+    }
+}

@@ -15,9 +15,12 @@ use super::{
     escape::esc,
     queries::NODE_COLS,
     reclaim::{self, SwapGate},
-    KuzuGraphStore,
+    recovery, KuzuGraphStore,
 };
-use crate::{branch, meta, schema as db_schema};
+use crate::{
+    branch, meta, schema as db_schema,
+    swap::{self, SwapFiles},
+};
 
 /// Checkpoints inside [`KuzuGraphStore::compact_with`] used for fault-injection
 /// and lock-contention tests.
@@ -42,107 +45,6 @@ fn payload_size_bytes(dir: &Path) -> u64 {
         .into_iter()
         .filter_map(|p| fs::metadata(p).ok().map(|m| m.len()))
         .sum()
-}
-
-fn remove_if_exists(path: &Path) -> Result<()> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(GitCortexError::Io(err)),
-    }
-}
-
-fn remove_dir_if_exists(path: &Path) -> Result<()> {
-    match fs::remove_dir_all(path) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(GitCortexError::Io(err)),
-    }
-}
-
-/// Never equal to a rules hash, so the next index run replaces every file. A
-/// missing marker would match a repository without ignore rules, and files
-/// deleted since the restored graph was written would keep their symbols.
-const REBUILD_RULES_MARKER: &str = "rebuild-after-restore";
-
-/// Withdraw every branch's claim to hold its last indexed commit.
-fn withdraw_index_claims(dir: &Path) -> Result<()> {
-    for entry in fs::read_dir(dir)? {
-        let path = entry?.path();
-        if path.extension().is_some_and(|ext| ext == "sha") {
-            branch::write_atomic(
-                &path.with_extension("ignore"),
-                REBUILD_RULES_MARKER.as_bytes(),
-            )?;
-            remove_if_exists(&path)?;
-        }
-    }
-    Ok(())
-}
-
-/// If a previous compaction crashed between moving the live payload aside and
-/// renaming the compacted payload into place (`graph.kuzu` missing while a
-/// `graph.kuzu.pre-compact-*` backup exists), restore the backup before opening.
-///
-/// Only an unfinished swap, whose staged graph is still in place, proves the
-/// backup is the last live graph. Otherwise index claims are withdrawn first,
-/// so neither an older backup nor an empty graph is certified.
-///
-/// Callers must hold the exclusive repository lock before calling this.
-pub(super) fn recover_pre_compact_if_needed(repo_id: &str) -> Result<bool> {
-    let dir = branch::data_dir(repo_id);
-    let [live_db, live_wal] = branch::payload_files_in_dir(&dir);
-    if live_db.exists() {
-        return Ok(false);
-    }
-
-    let read_dir = match fs::read_dir(&dir) {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(err) => return Err(GitCortexError::Io(err)),
-    };
-
-    let mut candidates: Vec<(Option<u64>, String)> = Vec::new();
-    for entry in read_dir {
-        let entry = entry?;
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        let Some(suffix) = name_str.strip_prefix("graph.kuzu.pre-compact-") else {
-            continue;
-        };
-        if suffix.is_empty() || suffix.ends_with(".wal") {
-            continue;
-        }
-        candidates.push((suffix.parse::<u64>().ok(), suffix.to_owned()));
-    }
-
-    candidates.sort();
-    let Some((_, suffix)) = candidates.pop() else {
-        withdraw_index_claims(&dir)?;
-        return Ok(false);
-    };
-    let staging = dir.join(format!("compact-{suffix}"));
-    if !staging.join("graph.kuzu").is_file() {
-        withdraw_index_claims(&dir)?;
-    }
-    let bak_db = dir.join(format!("graph.kuzu.pre-compact-{suffix}"));
-    let bak_wal = dir.join(format!("graph.kuzu.pre-compact-{suffix}.wal"));
-
-    fs::rename(&bak_db, &live_db)?;
-    if bak_wal.exists() {
-        fs::rename(&bak_wal, &live_wal)?;
-    }
-
-    // Remove the matching uncommitted staging dir, if any, so recovery leaves
-    // the data directory clean.
-    let _ = remove_dir_if_exists(&staging);
-
-    tracing::warn!(
-        repo_id,
-        backup = %suffix,
-        "graph.kuzu was missing; restored it from a compaction backup"
-    );
-    Ok(true)
 }
 
 fn encode_value(val: &Value, out: &mut Vec<u8>) {
@@ -301,13 +203,12 @@ pub(crate) fn verify_live_matches_backup(
     Ok(())
 }
 
-fn allocate_compact_ts(repo_id: &str) -> u64 {
+fn allocate_swap(dir: &Path) -> SwapFiles {
     let mut ts = meta::now_unix_secs();
     loop {
-        let staging = branch::staging_dir(repo_id, ts);
-        let [bak_db, bak_wal] = branch::pre_compact_payload_files(repo_id, ts);
-        if !staging.exists() && !bak_db.exists() && !bak_wal.exists() {
-            return ts;
+        let files = SwapFiles::new(dir, &ts.to_string());
+        if !files.any_leftover_exists() {
+            return files;
         }
         ts = ts.saturating_add(1);
     }
@@ -413,7 +314,19 @@ fn require_self_contained(staging: &Path) -> Result<()> {
     }
     placeholders
         .iter()
-        .try_for_each(|path| remove_if_exists(path))
+        .try_for_each(|path| swap::remove_file(path))
+}
+
+/// Undo a failed swap. The new graph returns to staging, where it still proves
+/// that the backup is the last live graph if the rollback is interrupted.
+fn roll_back(files: &SwapFiles, staged_db: &Path) -> Result<()> {
+    if swap::exists(&files.backup_db) {
+        if swap::exists(&files.live_db) {
+            swap::rename(&files.live_db, staged_db)?;
+        }
+        files.restore_backup()?;
+    }
+    swap::remove_dir(&files.staging)
 }
 
 impl KuzuGraphStore {
@@ -457,8 +370,8 @@ impl KuzuGraphStore {
 
         let repo_id = branch::storage_repo_id(repo_root);
 
-        // If a prior compaction crashed mid-swap, restore before proceeding.
-        recover_pre_compact_if_needed(&repo_id)?;
+        // If a prior compaction crashed mid-swap, finish or undo it first.
+        recovery::recover(&repo_id)?.require_usable()?;
 
         Self::compact_locked(&repo_id, on_phase, None)?.ok_or_else(|| {
             GitCortexError::Store("compaction finished without replacing the graph".to_owned())
@@ -479,7 +392,7 @@ impl KuzuGraphStore {
         F: FnMut(CompactPhase) -> Result<()>,
     {
         let dir = branch::data_dir(repo_id);
-        let [live_db, live_wal] = branch::payload_files_in_dir(&dir);
+        let [live_db, _] = branch::payload_files_in_dir(&dir);
         if !live_db.exists() {
             return Err(GitCortexError::Store(
                 "no graph store found for repository; run `gcx init` first".to_owned(),
@@ -494,15 +407,12 @@ impl KuzuGraphStore {
         }
 
         let before = gate.map_or_else(|| payload_size_bytes(&dir), SwapGate::live_bytes);
-        let ts = allocate_compact_ts(repo_id);
-        let staging = branch::staging_dir(repo_id, ts);
+        let files = allocate_swap(&dir);
+        let staging = files.staging.clone();
         let source_dir = staging.join("source");
         let export_dir = staging.join("export");
-        let [staged_db, staged_wal] = branch::payload_files_in_dir(&staging);
-        let [bak_db, bak_wal] = branch::pre_compact_payload_files_in_dir(&dir, ts);
+        let [staged_db, _] = branch::payload_files_in_dir(&staging);
 
-        let mut old_moved_aside = false;
-        let mut new_in_place = false;
         let mut declined = false;
 
         let outcome: Result<()> = (|| {
@@ -540,7 +450,7 @@ impl KuzuGraphStore {
                 (pre_tables, pre_fingerprints, expected_registered)
             };
             // Source DB handle is dropped here before signaling Exported.
-            remove_dir_if_exists(&source_dir)?;
+            swap::remove_dir(&source_dir)?;
             on_phase(CompactPhase::Exported)?;
 
             // Phase 2: IMPORT DATABASE into staging/graph.kuzu, then drop handle.
@@ -558,102 +468,72 @@ impl KuzuGraphStore {
             // Staged DB handle is dropped here before moving files.
             on_phase(CompactPhase::Imported)?;
 
-            // Recovery keeps any present live graph, so a gated run must only
-            // publish a graph already verified and sealed in staging.
-            let sealed = match gate {
-                Some(gate) => {
-                    remove_dir_if_exists(&export_dir)?;
-                    // Refuse unexpected artifacts before Kuzu can replay them.
-                    require_self_contained(&staging)?;
-                    verify_and_checkpoint_staged(
-                        &staged_db,
-                        &pre_tables,
-                        &expected_registered,
-                        &pre_fingerprints,
-                    )?;
-                    require_self_contained(&staging)?;
-                    verify_db_at(
-                        &staged_db,
-                        SystemConfig::default().read_only(true),
-                        &pre_tables,
-                        &expected_registered,
-                        &pre_fingerprints,
-                    )?;
-                    require_self_contained(&staging)?;
-                    if !gate.allows(&dir, &staging)? {
-                        declined = true;
-                        return Ok(());
-                    }
-                    true
-                }
-                None => false,
+            // Verify and seal the graph in staging, so that publishing it is
+            // one rename and never leaves a WAL beside the live graph.
+            swap::remove_dir(&export_dir)?;
+            // Refuse unexpected artifacts before Kuzu can replay them.
+            require_self_contained(&staging)?;
+            verify_and_checkpoint_staged(
+                &staged_db,
+                &pre_tables,
+                &expected_registered,
+                &pre_fingerprints,
+            )?;
+            require_self_contained(&staging)?;
+            let verify_sealed = |path: &Path| {
+                verify_db_at(
+                    path,
+                    SystemConfig::default().read_only(true),
+                    &pre_tables,
+                    &expected_registered,
+                    &pre_fingerprints,
+                )
             };
-
-            // Phase 3: rename live payload aside to graph.kuzu.pre-compact-<ts>{,.wal}.
-            fs::rename(&live_db, &bak_db)?;
-            old_moved_aside = true;
-            if live_wal.exists() {
-                fs::rename(&live_wal, &bak_wal)?;
+            verify_sealed(&staged_db)?;
+            require_self_contained(&staging)?;
+            swap::sync_file(&staged_db)?;
+            swap::sync_dir(&staging)?;
+            if let Some(gate) = gate {
+                if !gate.allows(&dir, &staging)? {
+                    declined = true;
+                    return Ok(());
+                }
             }
+
+            // Phase 3: move the live payload to graph.kuzu.pre-compact-<ts>{,.wal}.
+            files.move_live_aside()?;
             on_phase(CompactPhase::OldMovedAside)?;
 
-            // Phase 4: rename staged payload into live position.
-            fs::rename(&staged_db, &live_db)?;
-            new_in_place = true;
-            if !sealed && staged_wal.exists() {
-                fs::rename(&staged_wal, &live_wal)?;
-            }
+            // Phase 4: publish the staged graph.
+            swap::rename(&staged_db, &live_db)?;
             on_phase(CompactPhase::NewInPlace)?;
 
-            // Phase 5: reopen live payload and verify schema version, registry keys,
-            // table set, and per-branch structural fingerprints.
-            {
-                let post_schema = branch::read_schema_version(repo_id);
-                if post_schema != SCHEMA_VERSION {
-                    return Err(GitCortexError::Store(format!(
-                        "compact verification failed: schema version {post_schema} != {SCHEMA_VERSION}"
-                    )));
-                }
-                let reopened = Database::new(&live_db, SystemConfig::default()).map_err(|e| {
-                    GitCortexError::Store(format!("reopen compacted db for verification: {e}"))
-                })?;
-                let conn = Connection::new(&reopened).map_err(|e| {
-                    GitCortexError::Store(format!("connect compacted db for verification: {e}"))
-                })?;
-                verify_compacted(&conn, &pre_tables, &expected_registered, &pre_fingerprints)?;
+            // Phase 5: verify the published graph without writing to it.
+            let post_schema = branch::read_schema_version(repo_id);
+            if post_schema != SCHEMA_VERSION {
+                return Err(GitCortexError::Store(format!(
+                    "compact verification failed: schema version {post_schema} != {SCHEMA_VERSION}"
+                )));
             }
+            verify_sealed(&live_db)?;
             on_phase(CompactPhase::Verified)?;
 
             Ok(())
         })();
 
         if let Err(err) = outcome {
-            // Best-effort rollback to the untouched pre-compact payload and clean up
-            // staging artifacts so the store remains openable with zero Unknown files.
-            if new_in_place {
-                let _ = remove_if_exists(&live_db);
-                let _ = remove_if_exists(&live_wal);
+            if let Err(rollback) = roll_back(&files, &staged_db) {
+                // Whatever is left is what the next open resumes from.
+                tracing::warn!(%rollback, "could not undo a failed compaction; the next open retries");
             }
-            if old_moved_aside {
-                if bak_db.exists() {
-                    let _ = fs::rename(&bak_db, &live_db);
-                }
-                if bak_wal.exists() {
-                    let _ = fs::rename(&bak_wal, &live_wal);
-                }
-            }
-            let _ = remove_dir_if_exists(&staging);
             return Err(err);
         }
         if declined {
-            remove_dir_if_exists(&staging)?;
+            swap::remove_dir(&staging)?;
             return Ok(None);
         }
 
-        // Verification succeeded: delete pre-compact backup and staging dir.
-        remove_if_exists(&bak_db)?;
-        remove_if_exists(&bak_wal)?;
-        remove_dir_if_exists(&staging)?;
+        files.discard_backup()?;
 
         let after = match gate {
             Some(_) => reclaim::allocated_bytes_in_dir(&dir)?,

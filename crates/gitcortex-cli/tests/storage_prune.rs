@@ -79,6 +79,39 @@ fn lost_graph_without_a_backup_is_not_ready() {
 }
 
 #[test]
+fn graph_that_may_have_lost_rows_is_refused_until_cleaned() {
+    let fixture = Fixture::new();
+    let store = index_past_a_backup(&fixture, None);
+    // Left by gcx 0.8.x when a restore stopped before moving the WAL back.
+    let wal = store.join("graph.kuzu.pre-compact-5.wal");
+    fs::write(&wal, b"rows the graph may be missing").unwrap();
+    let graph = fs::read(store.join("graph.kuzu")).unwrap();
+
+    for refused in [
+        &["query", "lookup-symbol", "brandnew"][..],
+        &["status"],
+        &["hook"],
+        &["init", "--editor", "none"],
+    ] {
+        let output = fixture.run(refused);
+        let text = message(&output);
+        assert!(!output.status.success(), "{refused:?}: {text}");
+        assert!(
+            text.contains("gcx clean && gcx init"),
+            "{refused:?}: {text}"
+        );
+    }
+    assert!(wal.exists());
+    assert!(fs::read(store.join("graph.kuzu")).unwrap() == graph);
+
+    let cleaned = fixture.run(&["clean"]);
+    assert!(cleaned.status.success(), "{}", message(&cleaned));
+    fixture.init();
+    let found = fixture.run(&["query", "lookup-symbol", "brandnew"]);
+    assert!(message(&found).contains("new.rs"), "{}", message(&found));
+}
+
+#[test]
 fn prune_keeps_the_only_usable_graph_copy() {
     let fixture = Fixture::new();
     fixture.init();

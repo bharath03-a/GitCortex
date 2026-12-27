@@ -791,7 +791,7 @@ gcx storage <SUBCOMMAND>
 |------------|-------|-------------|
 | `list` | `[--all] [--json]` | Show disk usage, status, and branch inventory for the current repository (or every local store with `--all`). |
 | `summary` | | Emit path-free JSON totals by component across the local data root and model cache. |
-| `prune` | `[--orphaned] [--backups] [--unknown-older-than <DAYS>] [--apply]` | Plan or remove orphaned repo stores, historical `*.bak-*` / `graph.kuzu.pre-compact-*` backups, or metadata-less stores with an old regular `graph.kuzu` file. Unrecognized directories without a graph are preserved. A `graph.kuzu.pre-compact-*` backup or `*.bak-*` directory is removed only when its live graph can be read and returns the same rows; otherwise it is kept and the reason is printed. |
+| `prune` | `[--orphaned] [--backups] [--unknown-older-than <DAYS>] [--apply]` | Plan or remove orphaned repo stores, historical `*.bak-*` / `graph.kuzu.pre-compact-*` backups, or metadata-less stores whose regular `graph.kuzu` file and WAL are both old. Unrecognized directories without a graph are preserved. A `graph.kuzu.pre-compact-*` backup or `*.bak-*` directory is removed only when its live graph can be read and returns the same rows; otherwise it is kept and the reason is printed. |
 | `gc` | `[--apply]` | Plan or drop deleted branch tables and stale detached snapshots for the current repository. |
 | `compact` | `[--apply] [--if-needed]` | Report the graph payload size, or with `--apply` reclaim unused space inside `graph.kuzu` via atomic payload swap. `--if-needed` requires `--apply` and makes one conditional, nonblocking attempt. |
 
@@ -832,9 +832,9 @@ and its WAL and does not estimate savings.
 dry-run: payload <size> (<n> registered branch(es)) at <data-dir>/graph.kuzu. Re-run with `--apply` to compact.
 ```
 
-`gcx storage compact --apply` takes the repository lock, replaces the graph,
-and verifies the result after the swap. It restores the previous graph if that
-verification fails.
+`gcx storage compact --apply` takes the repository lock, verifies the compacted
+graph, publishes it with one rename, and verifies it again. It restores the
+previous graph if that verification fails.
 
 `gcx storage compact --if-needed --apply` suits a scheduled job. It never waits
 for the repository lock. It copies the graph, builds the compacted graph from
@@ -852,8 +852,8 @@ status 0.
 
 - The repository has no local graph.
 - Another process holds the graph store.
-- Files from an interrupted operation sit next to the graph. These include
-  `compact-*` directories, `graph.kuzu.pre-compact-*` backups, a nonempty
+- Files that recovery could not resolve sit next to the graph. These include
+  `graph.kuzu.pre-compact-*` backups that differ from the graph, a nonempty
   `graph.kuzu.shadow`, and other `graph.kuzu.*` files apart from the WAL.
 - Allocated graph and WAL bytes total less than 32 MiB.
 - The graph is unchanged since the last finished attempt.
@@ -864,12 +864,20 @@ status 0.
   allocated bytes. The live graph stays untouched.
 
 A schema mismatch or a graph change detected before publication ends with an
-error and leaves the live graph in place. Rollback after a failure during
-publication is best-effort and may not restore the previous graph.
+error and leaves the live graph in place.
 
-An `--if-needed` run interrupted before publication can leave a
-`compact-<timestamp>` directory next to the graph. Later `--if-needed` runs skip
-while it remains. GitCortex leaves it in place for recovery.
+#### Interrupted compaction
+
+The next command that opens the graph finishes or undoes a compaction, restore,
+or prune that was killed. If the graph is missing, it restores the newest
+backup. If both exist, it compares them, deletes the backup when they hold the
+same rows, and otherwise keeps both. Review a kept backup with
+`gcx storage prune --backups`. Leftover `compact-<timestamp>` directories only
+hold copies and are deleted.
+
+A `graph.kuzu.pre-compact-<timestamp>.wal` file without its database can be left
+by gcx 0.8.x. The graph next to it may be missing rows, so queries, hooks, and
+`gcx init` refuse it and change nothing. Run `gcx clean && gcx init` to rebuild.
 
 ---
 

@@ -12,6 +12,10 @@ are tag dates.
 ### Changed
 - **`get_subgraph` hides inferred edges by default:** name-only (inferred) edges are no longer shown or traversed, so symbols reachable only through them are absent. Pass `include_inferred` (MCP) or `--include-inferred` (CLI) to restore them; the hidden count is reported in `coverage.confidence_mix.inferred_omitted` and `next_action`.
 
+### Fixed
+- **Interrupted compaction no longer loses rows or blocks later compaction:** the next open finishes or undoes a compaction, restore, or prune killed at any step, and removes its leftovers. Manual compaction now verifies the new graph before publishing it. A graph that gcx 0.8.x may have left with missing rows is refused with the command to rebuild it (`gcx clean && gcx init`).
+- **`gcx storage prune --unknown-older-than` checks the WAL:** a store whose WAL changed recently is no longer treated as old, and its age is checked again before it is deleted.
+
 ## [0.8.2] - 2026-12-25
 
 Dependency and MSRV refresh, smaller MCP responses, safer hook handling, and more accurate method resolution.
