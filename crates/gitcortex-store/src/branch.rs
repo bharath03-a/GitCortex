@@ -833,7 +833,13 @@ fn remove_entries_except_lock(dir: &Path) -> Result<()> {
     if !dir.try_exists()? {
         return Ok(());
     }
-    withdraw_index_claims(dir)?;
+    // On a full disk the rebuild markers cannot be written, and this deletion is
+    // what frees space. The claims themselves must still go first.
+    if withdraw_index_claims(dir).is_err() {
+        for claim in index_claims(dir)? {
+            swap::remove_file(&claim)?;
+        }
+    }
     let [db, wal] = payload_files_in_dir(dir);
     swap::remove_file(&wal)?;
     swap::remove_file(&db)?;
@@ -858,17 +864,25 @@ const REBUILD_RULES_MARKER: &str = "rebuild-after-restore";
 
 /// Withdraw every branch's claim to hold its last indexed commit.
 pub(crate) fn withdraw_index_claims(dir: &Path) -> Result<()> {
+    for path in index_claims(dir)? {
+        let rules = path.with_extension("ignore");
+        write_atomic(&rules, REBUILD_RULES_MARKER.as_bytes())?;
+        // An empty marker would mean that there are no ignore rules.
+        swap::sync_file(&rules)?;
+        swap::remove_file(&path)?;
+    }
+    Ok(())
+}
+
+fn index_claims(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut claims = Vec::new();
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
         if path.extension().is_some_and(|ext| ext == "sha") {
-            let rules = path.with_extension("ignore");
-            write_atomic(&rules, REBUILD_RULES_MARKER.as_bytes())?;
-            // An empty marker would mean that there are no ignore rules.
-            swap::sync_file(&rules)?;
-            swap::remove_file(&path)?;
+            claims.push(path);
         }
     }
-    Ok(())
+    Ok(claims)
 }
 
 // ── last_sha persistence ──────────────────────────────────────────────────────
@@ -1061,6 +1075,20 @@ mod tests {
             RepositoryLock::try_acquire_in(&dir).unwrap(),
             Some(None)
         ));
+    }
+
+    #[test]
+    fn a_store_is_wiped_even_if_no_marker_can_be_written() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        for name in ["main.sha", "graph.kuzu", "graph.kuzu.wal"] {
+            fs::write(dir.join(name), b"x").unwrap();
+        }
+        // A directory in its place makes writing the marker fail.
+        fs::create_dir(dir.join("main.ignore")).unwrap();
+        assert!(withdraw_index_claims(dir).is_err());
+        remove_entries_except_lock(dir).unwrap();
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
     }
 
     #[test]
