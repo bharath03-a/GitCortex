@@ -63,6 +63,7 @@ pub fn run(
     write_gitcortex_ignore(&repo_root)?;
     let spinner = start_spinner("Indexing repository…");
     let (nodes, edges) = initial_index(&repo_root)?;
+    super::auto_compact::run(&repo_root);
     finish_spinner(spinner, "Repository indexed");
     // Marked after indexing, not before: an incompatible on-disk schema
     // makes indexing wipe this repo's whole data directory, which would

@@ -395,6 +395,10 @@ fn print_compact_report(report: CompactReport) {
 fn skip_reason(reason: ReclaimSkip) -> &'static str {
     match reason {
         ReclaimSkip::NoGraph => "this repository has no local graph yet",
+        ReclaimSkip::NotGrown => "the graph has not grown enough since it was last compacted",
+        ReclaimSkip::InterruptedWrite => {
+            "an interrupted write left the graph incomplete; run `gcx init` first"
+        }
         ReclaimSkip::Busy => "the graph store is in use by another process",
         ReclaimSkip::RecoveryArtifacts => {
             "files from an interrupted operation are next to the graph and were left in place"

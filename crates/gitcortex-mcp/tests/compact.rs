@@ -910,3 +910,97 @@ fn open_refused_during_each_compact_phase() {
         .expect("lookup symbol");
     assert_eq!(hits.len(), 1);
 }
+
+fn state_path(repo_id: &str) -> PathBuf {
+    branch::data_dir(repo_id).join("last_storage_reclaim")
+}
+
+fn reclaim_if_grown(repo: &TestRepo, min_reclaim_bytes: u64) -> (ReclaimOutcome, bool) {
+    let mut started = false;
+    let outcome = KuzuGraphStore::reclaim_if_grown_with(repo.root(), min_reclaim_bytes, || {
+        started = true;
+    })
+    .expect("reclaim");
+    (outcome, started)
+}
+
+const NOT_GROWN: ReclaimOutcome = ReclaimOutcome::Skipped(ReclaimSkip::NotGrown);
+
+#[test]
+fn a_new_store_is_measured_and_left_alone_until_it_grows() {
+    let repo = TestRepo::new();
+    let (repo_id, before) = reclaimable_repo(&repo);
+    let live = live_payload_state(&repo_id);
+
+    assert_eq!(reclaim_if_grown(&repo, 1), (NOT_GROWN, false));
+    assert_eq!(reclaim_if_grown(&repo, 1), (NOT_GROWN, false));
+    assert!(live_payload_state(&repo_id) == live);
+
+    // A store from before sizes were recorded is compacted once.
+    fs::remove_file(state_path(&repo_id)).unwrap();
+    let (outcome, started) = reclaim_if_grown(&repo, 1);
+    assert!(
+        matches!(outcome, ReclaimOutcome::Reclaimed(_)) && started,
+        "{outcome:?}"
+    );
+    assert_eq!(reclaim_if_grown(&repo, 1), (NOT_GROWN, false));
+    let store = KuzuGraphStore::open(repo.root()).expect("reopen");
+    assert_eq!(fingerprint(&store, "main").diff(&before), None);
+}
+
+#[test]
+fn a_growth_check_waits_for_nothing_and_skips_interrupted_writes() {
+    let repo = TestRepo::new();
+    let (repo_id, _) = reclaimable_repo(&repo);
+    fs::remove_file(state_path(&repo_id)).unwrap();
+    let live = live_payload_state(&repo_id);
+    {
+        let _lock = RepositoryLock::try_acquire(repo.root())
+            .expect("try_acquire")
+            .expect("lock must be free");
+        assert_eq!(
+            reclaim_if_grown(&repo, 1),
+            (ReclaimOutcome::Skipped(ReclaimSkip::Busy), false)
+        );
+    }
+    let marker = branch::mutation_marker_path(&repo_id, "gone");
+    fs::write(&marker, b"").unwrap();
+    assert_eq!(
+        reclaim_if_grown(&repo, 1),
+        (
+            ReclaimOutcome::Skipped(ReclaimSkip::InterruptedWrite),
+            false
+        )
+    );
+    assert!(live_payload_state(&repo_id) == live);
+}
+
+#[test]
+fn manual_compaction_records_the_size_to_grow_from() {
+    let repo = TestRepo::new();
+    let (repo_id, _) = reclaimable_repo(&repo);
+    fs::remove_file(state_path(&repo_id)).unwrap();
+    KuzuGraphStore::compact(repo.root()).expect("compact");
+    assert_eq!(reclaim_if_grown(&repo, 1), (NOT_GROWN, false));
+}
+
+#[test]
+fn small_writes_stay_in_the_wal_when_the_store_closes() {
+    let repo = TestRepo::new();
+    let repo_id = index_small_repo(&repo);
+    KuzuGraphStore::compact(repo.root()).expect("compact");
+    let [db, wal] = branch::payload_files(&repo_id);
+    let size = fs::metadata(&db).unwrap().len();
+
+    repo.write("src/extra.rs", "pub fn extra() {}\n");
+    repo.commit("extra");
+    let written = {
+        let mut store = KuzuGraphStore::open(repo.root()).expect("open");
+        apply_tree_index(repo.root(), &mut store, "main", "main").expect("index main");
+        fingerprint(&store, "main")
+    };
+    assert_eq!(fs::metadata(&db).unwrap().len(), size);
+    assert!(fs::metadata(&wal).unwrap().len() > 0);
+    let store = KuzuGraphStore::open(repo.root()).expect("reopen");
+    assert_eq!(fingerprint(&store, "main").diff(&written), None);
+}

@@ -1863,6 +1863,8 @@ pub struct BranchGcReport {
 /// inside it. Reads open a fresh `Connection` per operation; incremental writes
 /// reuse one persistent `Writer` so its prepared statements survive between
 /// `apply_diff` calls.
+/// Replaying the WAL costs each open up to about 0.1 s at this size.
+const CHECKPOINT_WAL_BYTES: i64 = 1024 * 1024;
 const DEFAULT_TRACE_MAX_VISITED: usize = 20_000;
 const DEFAULT_TRACE_MAX_ENDPOINTS: usize = 25;
 
@@ -2147,7 +2149,11 @@ impl KuzuGraphStore {
             std::fs::create_dir_all(parent)?;
         }
 
-        let db = Database::new(&db_path, SystemConfig::default()).map_err(|error| {
+        if !db_path.exists() {
+            reclaim::mark_new_graph(&branch::data_dir(&repo_id))?;
+        }
+        let config = SystemConfig::default().checkpoint_threshold(CHECKPOINT_WAL_BYTES);
+        let db = Database::new(&db_path, config).map_err(|error| {
             let detail = error.to_string();
             if detail.to_ascii_lowercase().contains("lock") {
                 GitCortexError::Store(
@@ -2158,6 +2164,15 @@ impl KuzuGraphStore {
                 GitCortexError::Store(format!("open db: {detail}"))
             }
         })?;
+
+        // Kuzu never reuses the pages a checkpoint replaces, so checkpointing on
+        // every close would grow the file with each commit.
+        Connection::new(&db)
+            .and_then(|conn| {
+                conn.query("CALL force_checkpoint_on_close=false")
+                    .map(|_| ())
+            })
+            .map_err(|e| GitCortexError::Store(format!("configure db: {e}")))?;
 
         crate::meta::record_repo_open(&repo_id, repo_root)?;
         let registered = crate::meta::read_branch_registry(&repo_id)

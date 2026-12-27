@@ -24,19 +24,25 @@ pub fn run(args: IndexArgs) -> Result<()> {
     // match the physical root used by the other CLI commands.
     let root = repo.workdir().unwrap_or(repo.path()).canonicalize()?;
     if let Some(rev) = args.commit {
-        return index_commit(&root, &rev);
+        index_commit(&root, &rev)?;
+    } else {
+        index_branch(&root, &args.branch.context("a local branch is required")?)?;
     }
-    let branch = args.branch.context("a local branch is required")?;
-    let sha = resolve_local_branch(&root, &branch)?
-        .with_context(|| missing_branch_message(&root, &branch))?;
-    let mut store = KuzuGraphStore::open(&root).with_context(|| {
+    super::auto_compact::run(&root);
+    Ok(())
+}
+
+fn index_branch(root: &std::path::Path, branch: &str) -> Result<()> {
+    let sha = resolve_local_branch(root, branch)?
+        .with_context(|| missing_branch_message(root, branch))?;
+    let mut store = KuzuGraphStore::open(root).with_context(|| {
         format!(
             "could not open the graph to index branch {branch} (a running MCP session can index it: call any tool with branch \"{branch}\")"
         )
     })?;
-    let outcome = apply_tree_index(&root, &mut store, &branch, &sha)?;
-    let nodes = store.list_all_nodes(&branch)?.len();
-    let edges = store.list_all_edges(&branch)?.len();
+    let outcome = apply_tree_index(root, &mut store, branch, &sha)?;
+    let nodes = store.list_all_nodes(branch)?.len();
+    let edges = store.list_all_edges(branch)?.len();
     if outcome.unchanged {
         println!(
             "{branch} already indexed at {}: {nodes} nodes, {edges} edges (unchanged)",

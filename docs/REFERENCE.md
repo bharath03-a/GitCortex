@@ -855,16 +855,29 @@ status 0.
 - Files that recovery could not resolve sit next to the graph. These include
   `graph.kuzu.pre-compact-*` backups that differ from the graph, a nonempty
   `graph.kuzu.shadow`, and other `graph.kuzu.*` files apart from the WAL.
-- Allocated graph and WAL bytes total less than 32 MiB.
+- An interrupted write left the graph incomplete.
+- Allocated graph and WAL bytes total less than 16 MiB.
 - The graph is unchanged since the last finished attempt.
-- The previous attempt started less than 24 hours ago. Failed and interrupted
-  attempts count.
+- The previous attempt started less than 24 hours ago and did not compact the
+  graph.
 - Free space is below twice the apparent graph and WAL size plus 64 MiB.
-- The verified copy would free less than 32 MiB or less than one fifth of the
+- The verified copy would free less than 16 MiB or less than one fifth of the
   allocated bytes. The live graph stays untouched.
 
 A schema mismatch or a graph change detected before publication ends with an
 error and leaves the live graph in place.
+
+#### Automatic compaction
+
+Git hooks, `gcx init`, `gcx index`, and the editor daemon at startup run the same
+conditional compaction by themselves once the graph has grown to three times its
+last compacted size. That limit is at least 32 MiB and at most 256 MiB above the
+compacted size. Otherwise they only read file sizes. A hook indexes the commit
+first and then prints `compacting graph store…`; `git commit` waits a few seconds
+for it. A running daemon does not compact until its next start.
+
+A hook that finds the store in use by anything but a daemon prints a warning.
+The next hook indexes the missed commit.
 
 #### Interrupted compaction
 
