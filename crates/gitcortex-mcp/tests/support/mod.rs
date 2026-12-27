@@ -127,7 +127,7 @@ pub fn index_hook_path(repo: &TestRepo, store: &mut KuzuGraphStore, branch: &str
     assert!(!store.working_tree_dirty(branch).unwrap());
     let (diff, head) = IncrementalIndexer::new(repo.root())
         .unwrap()
-        .run(sha.as_deref())
+        .run_committed(sha.as_deref())
         .unwrap();
     if sha.is_none() {
         store
@@ -135,14 +135,10 @@ pub fn index_hook_path(repo: &TestRepo, store: &mut KuzuGraphStore, branch: &str
             .unwrap();
     }
     if !diff.is_empty() {
-        let snapshots = diff.source_hashes.iter().cloned().collect();
-        let verified =
-            gitcortex_mcp::mcp::readiness::snapshots_match_commit(repo.root(), &head, &snapshots)
-                .unwrap();
         store.set_working_tree_dirty(branch, true).unwrap();
         store.apply_diff(branch, &diff).unwrap();
         store.set_last_indexed_sha(branch, &head).unwrap();
-        store.set_working_tree_dirty(branch, !verified).unwrap();
+        store.set_working_tree_dirty(branch, false).unwrap();
     } else {
         store.set_last_indexed_sha(branch, &head).unwrap();
     }

@@ -41,6 +41,13 @@ pub(crate) const SUPPORTED_EXTENSIONS: &[&str] = &[
     "rs", "py", "ts", "tsx", "js", "jsx", "mjs", "cjs", "go", "java", "md", "markdown",
 ];
 
+pub fn is_markdown(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|extension| extension.to_str()),
+        Some("md" | "markdown")
+    )
+}
+
 // ── IncrementalIndexer ────────────────────────────────────────────────────────
 
 /// Orchestrates the differ and parser to produce a `GraphDiff` from
@@ -103,6 +110,16 @@ impl IncrementalIndexer {
         diff.removed_files
             .extend(excluded.into_iter().map(|change| change.path().to_owned()));
         Ok((diff, head_sha))
+    }
+
+    /// Index HEAD's committed blobs using the checkout's GitCortex ignore rules.
+    pub fn run_committed(&self, from_sha: Option<&str>) -> Result<(GraphDiff, String)> {
+        let source = TreeSource::with_checkout_rules(&self.repo_root, &self.ignorer)?;
+        if from_sha == Some(source.sha.as_str()) {
+            return Ok((GraphDiff::default(), source.sha));
+        }
+        let changes = source.changes(from_sha, &self.supported_extensions())?;
+        self.run_source(changes, source.sha.clone(), from_sha, &source)
     }
 
     /// Index a commit's blobs without reading the checkout or HEAD.

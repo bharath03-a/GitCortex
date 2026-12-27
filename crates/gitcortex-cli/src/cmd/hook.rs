@@ -92,23 +92,18 @@ pub fn run(branch_switch: bool) -> Result<()> {
     }
 
     let last_sha = store.last_indexed_sha(&branch)?;
-    if store.working_tree_dirty(&branch)? {
-        anyhow::bail!(
-            "graph contains an unverified working-tree overlay; run gcx init to repair it"
-        );
-    }
-
+    let dirty_overlay = store.working_tree_dirty(&branch)?;
     let rules_before = gitcortex_mcp::mcp::ignore_rules::rules_hash(&repo_root).ok();
     let rules_mismatch = rules_before.as_ref().is_none_or(|rules| {
         !gitcortex_mcp::mcp::ignore_rules::indexed_rules_match(&repo_root, &branch, rules)
             .unwrap_or(false)
     });
     let indexer = IncrementalIndexer::new(&repo_root).context("failed to create indexer")?;
-    // Only a from-scratch extraction may certify the current derivation version.
-    let from_scratch = rules_mismatch || last_sha.is_none();
+    // The overlay may have replaced files outside the commit diff.
+    let from_scratch = dirty_overlay || rules_mismatch || last_sha.is_none();
 
     let (mut diff, head_sha) = indexer
-        .run(if rules_mismatch {
+        .run_committed(if from_scratch {
             None
         } else {
             last_sha.as_deref()
@@ -124,36 +119,14 @@ pub fn run(branch_switch: bool) -> Result<()> {
         );
     }
 
-    if diff.is_empty() {
-        // Empty commits still advance the indexed revision.
-        store.bump_mutation_epoch(&branch)?;
-        if from_scratch {
-            store.set_index_derivation_version(&branch, INDEX_DERIVATION_VERSION)?;
-        }
-        if let Some(rules) = rules_before.as_ref() {
-            if gitcortex_mcp::mcp::ignore_rules::rules_hash(&repo_root).ok() == rules_before {
-                gitcortex_mcp::mcp::ignore_rules::persist_indexed_rules(
-                    &repo_root,
-                    &branch,
-                    rules.as_deref(),
-                )?;
-            }
-        }
-        store.set_last_indexed_sha(&branch, &head_sha)?;
-        let elapsed = t0.elapsed().as_millis();
-        eprintln!("gcx  [{branch}]  (no changes)  ({elapsed}ms)");
-        tracing::debug!(elapsed_ms = elapsed, "no changes");
-        return Ok(());
-    }
-
-    let snapshots = diff.source_hashes.iter().cloned().collect();
-    let verified =
-        gitcortex_mcp::mcp::readiness::snapshots_match_commit(&repo_root, &head_sha, &snapshots)?;
+    gitcortex_mcp::mcp::readiness::remove_overlay_checkpoint(&repo_root, &branch)?;
     store.bump_mutation_epoch(&branch)?;
-    store.set_working_tree_dirty(&branch, true)?;
-    store
-        .apply_diff(&branch, &diff)
-        .context("failed to apply diff")?;
+    if !diff.is_empty() {
+        store.set_working_tree_dirty(&branch, true)?;
+        store
+            .apply_diff(&branch, &diff)
+            .context("failed to apply diff")?;
+    }
     if from_scratch {
         store.set_index_derivation_version(&branch, INDEX_DERIVATION_VERSION)?;
     }
@@ -169,9 +142,16 @@ pub fn run(branch_switch: bool) -> Result<()> {
     store
         .set_last_indexed_sha(&branch, &head_sha)
         .context("failed to persist sha")?;
-    store.set_working_tree_dirty(&branch, !verified)?;
+    if dirty_overlay || !diff.is_empty() {
+        store.set_working_tree_dirty(&branch, false)?;
+    }
 
     let elapsed = t0.elapsed().as_millis();
+    if diff.is_empty() {
+        eprintln!("gcx  [{branch}]  (no changes)  ({elapsed}ms)");
+        tracing::debug!(elapsed_ms = elapsed, "no changes");
+        return Ok(());
+    }
     let added_n = diff.added_nodes.len();
     let added_e = diff.added_edges.len();
     let removed = diff.removed_files.len();

@@ -214,7 +214,12 @@ pub fn verify_overlay_checkpoint(
     Some(checkpoint)
 }
 
-/// Dirty source paths, including both sides of a rename and untracked files.
+pub(super) fn excludes_untracked_path(path: &Path, status: git2::Status) -> bool {
+    status == git2::Status::IGNORED
+        || (status == git2::Status::WT_NEW && gitcortex_indexer::indexer::is_markdown(path))
+}
+
+/// Dirty source paths, including both sides of a rename and untracked code.
 /// Git-generated setup/configuration files and ignored/unsupported paths do not
 /// make source evidence stale.
 pub fn changed_sources(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
@@ -232,6 +237,9 @@ pub fn changed_sources(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
     let mut paths = std::collections::HashSet::new();
     for entry in statuses.iter() {
         let path = PathBuf::from(std::ffi::OsStr::from_bytes(entry.path_bytes()));
+        if excludes_untracked_path(&path, entry.status()) {
+            continue;
+        }
         if indexer.includes_path(&path) {
             paths.insert(path);
         }

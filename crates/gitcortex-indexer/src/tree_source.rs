@@ -171,6 +171,13 @@ impl TreeSource {
             cache,
         })
     }
+
+    pub(crate) fn with_checkout_rules(root: &Path, rules: &Gitignore) -> Result<Self> {
+        let mut source = Self::new(root, "HEAD", None)?;
+        source.ignore = rules.clone();
+        Ok(source)
+    }
+
     fn repo(&self) -> Result<MutexGuard<'_, Repository>> {
         self.repo
             .lock()
