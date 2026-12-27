@@ -235,3 +235,21 @@ fn finish_swap(swap: &SwapFiles) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swap_numbers_skip_every_kind_of_leftover() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(next_swap_number(dir.path(), 5).unwrap(), 5);
+        for (n, name) in [(7, "discard-7"), (8, "pre-compact-8.wal")] {
+            fs::write(dir.path().join(format!("graph.kuzu.{name}")), b"x").unwrap();
+            assert_eq!(next_swap_number(dir.path(), 5).unwrap(), n + 1);
+        }
+        fs::create_dir(dir.path().join("compact-9")).unwrap();
+        assert_eq!(next_swap_number(dir.path(), 5).unwrap(), 10);
+        assert_eq!(next_swap_number(dir.path(), 50).unwrap(), 50);
+    }
+}
