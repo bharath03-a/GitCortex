@@ -527,7 +527,8 @@ jobs:
               if (
                   job == "rust-build-test-macos"
                   and event_name == "pull_request"
-                  and details["result"] == "cancelled"
+                  # A runner-starved job concludes "cancelled" but reaches `needs` as "abandoned".
+                  and details["result"] in ("cancelled", "abandoned")
                   and macos_never_got_runner()
               ):
                   print("::warning::macOS never acquired a runner; waived on PR, enforced on merge_group and push")
