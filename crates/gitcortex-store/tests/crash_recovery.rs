@@ -445,3 +445,50 @@ fn directories_gcx_did_not_name_are_never_deleted() {
     fx.assert_holds(&["a"]);
     assert!(foreign.exists());
 }
+
+/// As 0.8.x left it when killed after publishing the new database and before
+/// publishing its WAL. The published file alone lacks rows.
+fn partly_published(fx: &Fixture) {
+    fx.add_in_wal("b");
+    fs::create_dir(fx.staging()).unwrap();
+    fs::copy(fx.live(), fx.backup()).unwrap();
+    fs::rename(fx.live_wal(), fx.backup_wal()).unwrap();
+    fs::copy(fx.backup_wal(), fx.staging().join("graph.kuzu.wal")).unwrap();
+}
+
+#[test]
+fn graph_published_without_its_wal_is_rolled_back() {
+    let fx = Fixture::with_symbols(&["a"]);
+    partly_published(&fx);
+    fx.assert_holds(&["a", "b"]);
+    fx.assert_no_leftovers();
+    assert_eq!(fx.claim(), None);
+}
+
+#[test]
+fn graph_published_without_its_wal_and_written_since_is_not_certified() {
+    let fx = Fixture::with_symbols(&["a"]);
+    partly_published(&fx);
+    fs::copy(fx.backup_wal(), fx.live_wal()).unwrap();
+    drop(KuzuGraphStore::open(fx.repo()));
+    assert_eq!(fx.claim(), None);
+}
+
+#[test]
+fn a_wal_is_not_replayed_into_an_unrelated_backup() {
+    for with_backup in [true, false] {
+        let fx = Fixture::with_symbols(&["a"]);
+        if with_backup {
+            fs::copy(fx.live(), fx.backup()).unwrap();
+        }
+        fx.add_in_wal("b");
+        fs::remove_file(fx.live()).unwrap();
+        let wal = fs::read(fx.live_wal()).unwrap();
+
+        let err = error_of(KuzuGraphStore::open(fx.repo()));
+        assert!(err.contains("gcx clean && gcx init"), "{err}");
+        assert_eq!(fs::read(fx.live_wal()).unwrap(), wal);
+        assert_eq!(fx.backup().exists(), with_backup);
+        assert!(!fx.live().exists());
+    }
+}

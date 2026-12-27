@@ -726,22 +726,12 @@ pub fn plan_prune(root: &Path, policy: &PrunePolicy) -> Result<PrunePlan> {
     })
 }
 
-fn try_lock_store_dir(store_dir: &Path) -> Result<Option<fs::File>> {
+fn try_lock_store_dir(store_dir: &Path) -> Result<Option<branch::RepositoryLock>> {
     let lock_path = store_dir.join("serve.lock");
     if fs::symlink_metadata(&lock_path).is_ok_and(|m| !m.is_file()) {
         return Ok(None);
     }
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lock_path)?;
-    match fs2::FileExt::try_lock_exclusive(&file) {
-        Ok(()) => Ok(Some(file)),
-        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
-        Err(err) => Err(GitCortexError::Io(err)),
-    }
+    Ok(branch::RepositoryLock::try_acquire_in(store_dir)?.flatten())
 }
 
 /// Execute a [`PrunePlan`], skipping any target whose repository `serve.lock`
@@ -821,7 +811,7 @@ pub fn apply_prune(plan: &PrunePlan) -> Result<PruneReport> {
                     continue;
                 }
             }
-            fs::remove_dir_all(target)?;
+            branch::remove_store_dir(target)?;
         }
         report.removed = report.removed.saturating_add(usage.bytes);
     }

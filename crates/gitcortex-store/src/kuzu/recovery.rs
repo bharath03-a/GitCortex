@@ -19,8 +19,9 @@ const REBUILD_RULES_MARKER: &str = "rebuild-after-restore";
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Recovery {
     Usable,
-    /// A backup WAL without its database. gcx 0.8.x left the same files after a
-    /// harmless interrupted cleanup and after a restore that lost rows.
+    /// A WAL without its database. gcx 0.8.x left a backup WAL alone both after a
+    /// harmless interrupted cleanup and after a restore that lost rows. A live WAL
+    /// alone is left by a killed `gcx clean`.
     MayBeIncomplete,
 }
 
@@ -29,7 +30,7 @@ impl Recovery {
         match self {
             Self::Usable => Ok(()),
             Self::MayBeIncomplete => Err(GitCortexError::Store(
-                "index unavailable: an interrupted compaction by an earlier gcx version may have lost rows from this graph. Run `gcx clean && gcx init` to rebuild it".to_owned(),
+                "index unavailable: an interrupted compaction or cleanup may have lost rows from this graph. Run `gcx clean && gcx init` to rebuild it".to_owned(),
             )),
         }
     }
@@ -135,8 +136,11 @@ pub(super) fn recover_dir(dir: &Path) -> Result<Recovery> {
         return Ok(Recovery::MayBeIncomplete);
     }
 
-    if !live_db.try_exists()? {
-        restore_live_graph(dir, &swaps)?;
+    for swap in &swaps {
+        undo_partial_publish(dir, swap)?;
+    }
+    if !live_db.try_exists()? && restore_live_graph(dir, &swaps)? == Recovery::MayBeIncomplete {
+        return Ok(Recovery::MayBeIncomplete);
     }
     for swap in &swaps {
         finish_swap(swap)?;
@@ -144,18 +148,47 @@ pub(super) fn recover_dir(dir: &Path) -> Result<Recovery> {
     Ok(Recovery::Usable)
 }
 
+/// gcx 0.8.x published the new database and then its WAL. Killed in between, the
+/// live graph lacks the rows in that WAL, and an earlier version may have
+/// written to it since.
+fn undo_partial_publish(dir: &Path, swap: &SwapFiles) -> Result<()> {
+    let [staged_db, staged_wal] = branch::payload_files_in_dir(&swap.staging);
+    if !has_backup(swap)
+        || !swap::exists(&swap.live_db)
+        || swap::exists(&staged_db)
+        || !is_nonempty_file(&staged_wal)
+    {
+        return Ok(());
+    }
+    withdraw_index_claims(dir)?;
+    if !swap::exists(&swap.live_wal) {
+        // Back to an unfinished swap, whose backup is restored next.
+        swap::rename(&swap.live_db, &staged_db)?;
+    }
+    Ok(())
+}
+
+fn is_nonempty_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0)
+}
+
 /// The live graph is missing: restore the backup of an unfinished swap, or else
 /// the newest one.
 ///
 /// Only an unfinished swap, whose staged graph is still in place, proves the
 /// backup is the last live graph. Otherwise index claims are withdrawn first,
-/// so neither an older backup nor an empty graph is certified.
-fn restore_live_graph(dir: &Path, swaps: &[SwapFiles]) -> Result<()> {
+/// so neither an older backup nor an empty graph is certified, and a live WAL
+/// that may belong to another database is not replayed into either.
+fn restore_live_graph(dir: &Path, swaps: &[SwapFiles]) -> Result<Recovery> {
     let newest_first = || swaps.iter().rev().filter(|swap| has_backup(swap));
     let unfinished = newest_first().find(|swap| has_staged_graph(swap));
     let chosen = unfinished.or_else(|| newest_first().next());
     if let Some(swap) = chosen {
         swap.refuse_two_wals()?;
+    }
+    let [_, live_wal] = branch::payload_files_in_dir(dir);
+    if unfinished.is_none() && is_nonempty_file(&live_wal) {
+        return Ok(Recovery::MayBeIncomplete);
     }
     let is_last_live_graph = unfinished.is_some() && !swaps.iter().any(is_discarded);
     if !is_last_live_graph {
@@ -168,7 +201,7 @@ fn restore_live_graph(dir: &Path, swaps: &[SwapFiles]) -> Result<()> {
             "graph.kuzu was missing; restored it from a compaction backup"
         );
     }
-    Ok(())
+    Ok(Recovery::Usable)
 }
 
 /// Finish one swap whose live graph is in place, or was lost for good.
