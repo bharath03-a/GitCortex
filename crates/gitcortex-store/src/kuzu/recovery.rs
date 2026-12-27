@@ -4,7 +4,7 @@ use std::{collections::BTreeSet, fs, path::Path};
 
 use gitcortex_core::error::{GitCortexError, Result};
 
-use super::compact::verify_live_matches_backup;
+use super::compact::{compare_with_backup, BackupCheck};
 use crate::{
     branch,
     swap::{self, SwapFiles, BACKUP_PREFIX, DISCARD_PREFIX, STAGING_PREFIX},
@@ -40,18 +40,18 @@ fn withdraw_index_claims(dir: &Path) -> Result<()> {
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
         if path.extension().is_some_and(|ext| ext == "sha") {
-            branch::write_atomic(
-                &path.with_extension("ignore"),
-                REBUILD_RULES_MARKER.as_bytes(),
-            )?;
+            let rules = path.with_extension("ignore");
+            branch::write_atomic(&rules, REBUILD_RULES_MARKER.as_bytes())?;
+            // An empty marker would mean that there are no ignore rules.
+            swap::sync_file(&rules)?;
             fs::remove_file(&path)?;
         }
     }
     swap::sync_dir(dir)
 }
 
-/// Swaps with files left in `dir`, oldest first.
-fn leftover_swaps(dir: &Path) -> Result<Vec<SwapFiles>> {
+/// Suffixes of the swaps with files left in `dir`, oldest first.
+fn leftover_numbers(dir: &Path) -> Result<BTreeSet<(Option<u64>, String)>> {
     let mut suffixes = BTreeSet::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
@@ -71,10 +71,37 @@ fn leftover_swaps(dir: &Path) -> Result<Vec<SwapFiles>> {
             suffixes.insert((suffix.parse::<u64>().ok(), suffix.to_owned()));
         }
     }
-    Ok(suffixes
+    Ok(suffixes)
+}
+
+fn leftover_swaps(dir: &Path) -> Result<Vec<SwapFiles>> {
+    Ok(leftover_numbers(dir)?
         .into_iter()
         .map(|(_, suffix)| SwapFiles::new(dir, &suffix))
         .collect())
+}
+
+/// A number for the next swap, higher than that of any leftover even if the
+/// clock went back.
+pub(super) fn next_swap_number(dir: &Path, now: u64) -> Result<u64> {
+    let newest = leftover_numbers(dir)?
+        .into_iter()
+        .filter_map(|(n, _)| n)
+        .max();
+    let next = match newest {
+        Some(newest) => newest.checked_add(1).ok_or_else(|| {
+            GitCortexError::Store(format!(
+                "a compaction leftover in {} has an invalid number; review it with `gcx storage prune --backups`",
+                dir.display()
+            ))
+        })?,
+        None => 0,
+    };
+    Ok(next.max(now))
+}
+
+fn has_staged_graph(swap: &SwapFiles) -> bool {
+    swap::is_regular_file(&swap.staging.join("graph.kuzu"))
 }
 
 fn has_backup(swap: &SwapFiles) -> bool {
@@ -117,23 +144,24 @@ pub(super) fn recover_dir(dir: &Path) -> Result<Recovery> {
     Ok(Recovery::Usable)
 }
 
-/// The live graph is missing: restore the newest backup, if there is one.
+/// The live graph is missing: restore the backup of an unfinished swap, or else
+/// the newest one.
 ///
 /// Only an unfinished swap, whose staged graph is still in place, proves the
 /// backup is the last live graph. Otherwise index claims are withdrawn first,
 /// so neither an older backup nor an empty graph is certified.
 fn restore_live_graph(dir: &Path, swaps: &[SwapFiles]) -> Result<()> {
-    let newest = swaps.iter().rev().find(|swap| has_backup(swap));
-    if let Some(swap) = newest {
+    let newest_first = || swaps.iter().rev().filter(|swap| has_backup(swap));
+    let unfinished = newest_first().find(|swap| has_staged_graph(swap));
+    let chosen = unfinished.or_else(|| newest_first().next());
+    if let Some(swap) = chosen {
         swap.refuse_two_wals()?;
     }
-    let is_last_live_graph = newest.is_some_and(|swap| {
-        swap::is_regular_file(&swap.staging.join("graph.kuzu")) && !swaps.iter().any(is_discarded)
-    });
+    let is_last_live_graph = unfinished.is_some() && !swaps.iter().any(is_discarded);
     if !is_last_live_graph {
         withdraw_index_claims(dir)?;
     }
-    if let Some(swap) = newest {
+    if let Some(swap) = chosen {
         swap.restore_backup()?;
         tracing::warn!(
             backup = %swap.backup_db.display(),
@@ -150,7 +178,7 @@ fn finish_swap(swap: &SwapFiles) -> Result<()> {
     }
     if !has_backup(swap) {
         // Staging only ever holds copies.
-        return swap::remove_dir(&swap.staging);
+        return swap.remove_staging();
     }
     // The staging directory outlives the swap, so without it this backup was
     // already compared, or predates a restore. `gcx storage prune` can still
@@ -159,15 +187,18 @@ fn finish_swap(swap: &SwapFiles) -> Result<()> {
         return Ok(());
     }
     let dir = swap.live_db.parent().unwrap_or(Path::new("."));
-    match verify_live_matches_backup(dir, &swap.backup_db) {
-        Ok(()) => swap.discard_backup(),
-        Err(reason) => {
-            tracing::warn!(
-                backup = %swap.backup_db.display(),
-                %reason,
-                "kept a compaction backup; run `gcx storage prune --backups` to review it"
-            );
-            swap::remove_dir(&swap.staging)
-        }
+    let (reason, compared) = match compare_with_backup(dir, &swap.backup_db) {
+        BackupCheck::Same => return swap.discard_backup(),
+        BackupCheck::Differs => ("its rows differ from the graph".to_owned(), true),
+        BackupCheck::Unreadable(reason) => (reason, false),
+    };
+    tracing::warn!(
+        backup = %swap.backup_db.display(),
+        %reason,
+        "kept a compaction backup; run `gcx storage prune --backups` to review it"
+    );
+    if compared {
+        swap.remove_staging()?;
     }
+    Ok(())
 }

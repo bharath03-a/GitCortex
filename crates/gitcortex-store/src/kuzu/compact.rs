@@ -178,15 +178,19 @@ fn compute_db_fingerprints(
     Ok(digests)
 }
 
-/// Check that the live graph in `dir` opens and returns the same rows as
-/// `backup`. This scans tables, so damage confined to Kuzu's index pages is not
-/// detected. Kuzu can exhaust memory opening some damaged files, outside its
-/// buffer pool limit; the process then dies before anything is deleted.
-/// Both databases are opened read-only. Callers must hold the repository lock.
-pub(crate) fn verify_live_matches_backup(
-    dir: &Path,
-    backup: &Path,
-) -> std::result::Result<(), String> {
+pub(super) enum BackupCheck {
+    Same,
+    Differs,
+    /// One of the graphs could not be read, so nothing is known.
+    Unreadable(String),
+}
+
+/// Whether the live graph in `dir` returns the same rows as `backup`. This scans
+/// tables, so damage confined to Kuzu's index pages is not detected. Kuzu can
+/// exhaust memory opening some damaged files, outside its buffer pool limit; the
+/// process then dies before anything is deleted. Both databases are opened
+/// read-only. Callers must hold the repository lock.
+pub(super) fn compare_with_backup(dir: &Path, backup: &Path) -> BackupCheck {
     let contents = |path: &Path| -> Result<BTreeMap<String, [u8; 32]>> {
         let db = Database::new(path, SystemConfig::default().read_only(true))
             .map_err(|e| GitCortexError::Store(format!("open db: {e}")))?;
@@ -195,23 +199,29 @@ pub(crate) fn verify_live_matches_backup(
         compute_db_fingerprints(&conn, &db_schema::list_branch_table_keys(&conn)?)
     };
     let [live_db, _] = branch::payload_files_in_dir(dir);
-    let live = contents(&live_db).map_err(|e| format!("the live graph cannot be read: {e}"))?;
-    let saved = contents(backup).map_err(|e| format!("the backup cannot be read: {e}"))?;
-    if live != saved {
-        return Err("the live graph's rows differ from this backup".to_owned());
+    match (contents(&live_db), contents(backup)) {
+        (Err(e), _) => BackupCheck::Unreadable(format!("the live graph cannot be read: {e}")),
+        (_, Err(e)) => BackupCheck::Unreadable(format!("the backup cannot be read: {e}")),
+        (Ok(live), Ok(saved)) if live == saved => BackupCheck::Same,
+        _ => BackupCheck::Differs,
     }
-    Ok(())
 }
 
-fn allocate_swap(dir: &Path) -> SwapFiles {
-    let mut ts = meta::now_unix_secs();
-    loop {
-        let files = SwapFiles::new(dir, &ts.to_string());
-        if !files.any_leftover_exists() {
-            return files;
-        }
-        ts = ts.saturating_add(1);
+/// `Ok` once the live graph is known to hold the same rows as `backup`.
+pub(crate) fn verify_live_matches_backup(
+    dir: &Path,
+    backup: &Path,
+) -> std::result::Result<(), String> {
+    match compare_with_backup(dir, backup) {
+        BackupCheck::Same => Ok(()),
+        BackupCheck::Differs => Err("the live graph's rows differ from this backup".to_owned()),
+        BackupCheck::Unreadable(reason) => Err(reason),
     }
+}
+
+fn allocate_swap(dir: &Path) -> Result<SwapFiles> {
+    let number = recovery::next_swap_number(dir, meta::now_unix_secs())?;
+    Ok(SwapFiles::new(dir, &number.to_string()))
 }
 
 /// Copy the closed payload in `dir` into a new directory and return the copied
@@ -407,7 +417,7 @@ impl KuzuGraphStore {
         }
 
         let before = gate.map_or_else(|| payload_size_bytes(&dir), SwapGate::live_bytes);
-        let files = allocate_swap(&dir);
+        let files = allocate_swap(&dir)?;
         let staging = files.staging.clone();
         let source_dir = staging.join("source");
         let export_dir = staging.join("export");

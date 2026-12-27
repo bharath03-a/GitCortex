@@ -618,7 +618,8 @@ fn unknown_dir_reference_mtime(dir: &Path) -> Option<std::time::SystemTime> {
     }
     let graph_modified = graph.modified().ok()?;
     match fs::symlink_metadata(wal) {
-        Ok(wal) => Some(graph_modified.max(wal.modified().ok()?)),
+        Ok(wal) if wal.is_file() => Some(graph_modified.max(wal.modified().ok()?)),
+        Ok(_) => None,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(graph_modified),
         Err(_) => None,
     }

@@ -253,6 +253,7 @@ fn a_failed_step_in_a_swap_or_rollback_loses_nothing() {
     let store = Store::new();
     let saved = copy_dir(&store.dir);
     for fail_at in [None, Some(CompactPhase::NewInPlace)] {
+        let mut wal_restore_failed = false;
         for step in 0.. {
             store.reset_to(saved.path());
             let failed = Rc::new(RefCell::new(None));
@@ -271,6 +272,7 @@ fn a_failed_step_in_a_swap_or_rollback_loses_nothing() {
             drop(hook);
             let Some(path) = failed.take() else {
                 assert!(step > 5, "only {step} steps were exercised");
+                assert_eq!(wal_restore_failed, fail_at.is_some());
                 break;
             };
             let context = format!("{} failed, phase {fail_at:?}", path.display());
@@ -279,6 +281,7 @@ fn a_failed_step_in_a_swap_or_rollback_loses_nothing() {
             let [live_db, live_wal] = branch::payload_files_in_dir(&store.dir);
             let is_backup_wal = path.to_string_lossy().ends_with(".wal") && path != live_wal;
             if is_backup_wal && fail_at.is_some() {
+                wal_restore_failed = true;
                 assert!(!live_db.exists(), "{context}");
             }
             assert_recovered(&store.dir, &context);

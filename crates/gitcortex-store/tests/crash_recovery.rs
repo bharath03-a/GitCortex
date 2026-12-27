@@ -374,3 +374,74 @@ fn unknown_store_with_a_recent_wal_is_not_old() {
         .items
         .is_empty());
 }
+
+#[test]
+fn unfinished_swap_wins_over_a_kept_backup_with_a_later_number() {
+    for wal_moved in [false, true] {
+        let fx = Fixture::with_symbols(&["a"]);
+        // Kept from before the clock was set back.
+        let kept = fx
+            .dir()
+            .join(format!("graph.kuzu.pre-compact-{}", TS + 1000));
+        fs::copy(fx.live(), &kept).unwrap();
+        let saved = fs::read(&kept).unwrap();
+        fx.add_in_wal("b");
+        fs::create_dir(fx.staging()).unwrap();
+        fs::write(fx.staging().join("graph.kuzu"), b"staged").unwrap();
+        fs::rename(fx.live(), fx.backup()).unwrap();
+        if wal_moved {
+            fs::rename(fx.live_wal(), fx.backup_wal()).unwrap();
+        }
+
+        fx.assert_holds(&["a", "b"]);
+        fx.assert_no_leftovers();
+        assert_eq!(fx.claim().as_deref(), Some("abc"));
+        assert_eq!(fs::read(&kept).unwrap(), saved);
+    }
+}
+
+#[test]
+fn a_new_swap_is_numbered_after_every_leftover() {
+    let fx = Fixture::with_symbols(&["a"]);
+    let future = 9_000_000_000u64;
+    let kept = fx.dir().join(format!("graph.kuzu.pre-compact-{future}"));
+    fs::copy(fx.live(), &kept).unwrap();
+    fx.add("b");
+    let expected = fx
+        .dir()
+        .join(format!("graph.kuzu.pre-compact-{}", future + 1));
+    let mut seen = false;
+    KuzuGraphStore::compact_with_hook(fx.repo(), |phase| {
+        if phase == CompactPhase::OldMovedAside {
+            seen = expected.exists();
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert!(seen);
+    assert!(kept.exists() && !expected.exists());
+}
+
+#[test]
+fn unreadable_backup_is_compared_again_later() {
+    let fx = Fixture::with_symbols(&["a"]);
+    let good = fs::read(fx.live()).unwrap();
+    fs::write(fx.backup(), b"cannot be read").unwrap();
+    fs::create_dir(fx.staging()).unwrap();
+    fx.assert_holds(&["a"]);
+    assert!(fx.staging().exists() && fx.backup().exists());
+
+    fs::write(fx.backup(), good).unwrap();
+    fx.assert_holds(&["a"]);
+    fx.assert_no_leftovers();
+}
+
+#[test]
+fn directories_gcx_did_not_name_are_never_deleted() {
+    let fx = Fixture::with_symbols(&["a"]);
+    let foreign = fx.dir().join("compact-notes");
+    fs::create_dir(&foreign).unwrap();
+    fs::write(fx.dir().join("graph.kuzu.discard-notes"), b"old").unwrap();
+    fx.assert_holds(&["a"]);
+    assert!(foreign.exists());
+}

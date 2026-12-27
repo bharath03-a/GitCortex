@@ -26,6 +26,9 @@ pub(crate) struct SwapFiles {
     /// Never a restore source.
     pub discard_db: PathBuf,
     pub staging: PathBuf,
+    /// gcx numbers its swaps. A staging directory with any other suffix is not
+    /// known to hold only copies.
+    numbered: bool,
 }
 
 impl SwapFiles {
@@ -38,18 +41,8 @@ impl SwapFiles {
             backup_wal: dir.join(format!("{BACKUP_PREFIX}{suffix}.wal")),
             discard_db: dir.join(format!("{DISCARD_PREFIX}{suffix}")),
             staging: dir.join(format!("{STAGING_PREFIX}{suffix}")),
+            numbered: suffix.parse::<u64>().is_ok(),
         }
-    }
-
-    pub fn any_leftover_exists(&self) -> bool {
-        [
-            &self.backup_db,
-            &self.backup_wal,
-            &self.discard_db,
-            &self.staging,
-        ]
-        .into_iter()
-        .any(|path| exists(path))
     }
 
     /// Move the live payload aside.
@@ -98,8 +91,15 @@ impl SwapFiles {
     /// known to be unneeded.
     pub fn finish_discard(&self) -> Result<()> {
         remove_file(&self.backup_wal)?;
-        remove_dir(&self.staging)?;
+        self.remove_staging()?;
         remove_file(&self.discard_db)
+    }
+
+    pub fn remove_staging(&self) -> Result<()> {
+        if self.numbered {
+            remove_dir(&self.staging)?;
+        }
+        Ok(())
     }
 }
 
@@ -132,7 +132,11 @@ fn sync_parent(path: &Path) -> Result<()> {
 pub(crate) fn rename(from: &Path, to: &Path) -> Result<()> {
     before_step(from)?;
     fs::rename(from, to)?;
-    sync_parent(to)
+    sync_parent(to)?;
+    if from.parent() != to.parent() {
+        sync_parent(from)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn remove_file(path: &Path) -> Result<()> {
