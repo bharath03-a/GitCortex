@@ -9,8 +9,8 @@ use std::collections::{HashMap, HashSet};
 use gitcortex_core::{
     error::{GitCortexError, Result},
     graph::Node,
-    schema::{EdgeConfidence, EdgeKind, NodeKind, Visibility},
-    store::{GraphStore, SubGraph},
+    schema::{EdgeConfidence, EdgeKind, Visibility},
+    store::GraphStore,
 };
 use gitcortex_indexer::parser::MAX_BODY_BYTES;
 use serde::Serialize;
@@ -584,12 +584,12 @@ pub fn get_subgraph<S: GraphStore + ?Sized>(
         }
     };
 
-    let mut graph = store.get_subgraph_by_id(branch, &target.id.as_str(), depth, direction)?;
     let target_id = target.id.as_str();
-    let inferred_omitted = if options.include_inferred {
-        0
+    let (graph, inferred_omitted) = if options.include_inferred {
+        let graph = store.get_subgraph_by_id(branch, &target_id, depth, direction)?;
+        (graph, 0)
     } else {
-        drop_inferred(&mut graph, &target_id, depth, direction)
+        store.verified_subgraph_by_id(branch, &target_id, depth, direction)?
     };
     let by_id: HashMap<String, &Node> = graph
         .nodes
@@ -689,48 +689,6 @@ pub fn get_subgraph<S: GraphStore + ?Sized>(
     };
     apply_subgraph_budget(&mut response, options.budget_tokens);
     Ok(response)
-}
-
-/// Restrict `graph` to what verified edges alone reach from `seed_id`, so a
-/// node behind a name-only edge is not listed either. Returns how many
-/// name-only relationships that walk declined to follow.
-fn drop_inferred(graph: &mut SubGraph, seed_id: &str, depth: u8, direction: &str) -> usize {
-    let mut reached = HashSet::from([seed_id.to_owned()]);
-    let mut frontier = reached.clone();
-    let mut verified = HashSet::new();
-    let mut hidden = HashSet::new();
-    for _ in 0..depth {
-        let mut next = HashSet::new();
-        for edge in &graph.edges {
-            let (src, dst) = (edge.src.as_str(), edge.dst.as_str());
-            let out = direction != "in" && frontier.contains(&src);
-            let inward = direction != "out" && frontier.contains(&dst);
-            if !out && !inward {
-                continue;
-            }
-            let key = (src.clone(), dst.clone(), edge.kind.to_string());
-            if edge.confidence == EdgeConfidence::Inferred {
-                hidden.insert(key);
-                continue;
-            }
-            verified.insert(key);
-            for (followed, other) in [(out, dst), (inward, src)] {
-                if followed && reached.insert(other.clone()) {
-                    next.insert(other);
-                }
-            }
-        }
-        frontier = next;
-    }
-    graph
-        .nodes
-        .retain(|node| reached.contains(&node.id.as_str()));
-    graph.edges.retain(|edge| {
-        edge.confidence != EdgeConfidence::Inferred
-            && reached.contains(&edge.src.as_str())
-            && reached.contains(&edge.dst.as_str())
-    });
-    hidden.difference(&verified).count()
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1615,10 +1573,7 @@ fn resolve_symbol<S: GraphStore + ?Sized>(
 }
 
 fn is_code_node(node: &Node) -> bool {
-    !matches!(
-        node.kind,
-        NodeKind::Section | NodeKind::File | NodeKind::Folder | NodeKind::Module
-    )
+    node.kind.is_code()
 }
 
 fn dedup_nodes(nodes: &mut Vec<Node>) {
@@ -2121,6 +2076,7 @@ fn apply_budget(response: &mut AgentCallersResponse, budget_tokens: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gitcortex_core::schema::NodeKind;
 
     #[test]
     fn context_budget_drops_inline_body_before_evidence() {

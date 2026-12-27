@@ -109,6 +109,14 @@ pub struct SubGraph {
     pub edges: Vec<Edge>,
 }
 
+/// Distinct relationships in `hidden` that no edge in `verified` also states.
+pub fn count_unverified(hidden: Vec<Edge>, verified: &[Edge]) -> usize {
+    let key = |edge: &Edge| (edge.src.as_str(), edge.dst.as_str(), edge.kind.to_string());
+    let verified: std::collections::HashSet<_> = verified.iter().map(key).collect();
+    let hidden: std::collections::HashSet<_> = hidden.iter().map(key).collect();
+    hidden.difference(&verified).count()
+}
+
 /// Callers of a symbol grouped by hop distance.
 pub struct CallersDeep {
     /// Groups indexed 0..depth-1. `hops[0]` = direct callers (hop 1).
@@ -858,6 +866,75 @@ pub trait GraphStore: Send + Sync {
             nodes: selected_nodes,
             edges: selected_edges,
         })
+    }
+
+    /// [`GraphStore::get_subgraph_by_id`] over verified edges only, plus how
+    /// many name-only (inferred) relationships between code symbols it left out.
+    ///
+    /// The default prunes a full walk. Stores should override this so inferred
+    /// edges are never expanded.
+    fn verified_subgraph_by_id(
+        &self,
+        branch: &str,
+        seed_id: &str,
+        depth: u8,
+        direction: &str,
+    ) -> Result<(SubGraph, usize)> {
+        let full = self.get_subgraph_by_id(branch, seed_id, depth, direction)?;
+        let (inferred, verified): (Vec<Edge>, Vec<Edge>) = full
+            .edges
+            .into_iter()
+            .partition(|edge| edge.confidence == EdgeConfidence::Inferred);
+        let mut reached = std::collections::HashSet::from([seed_id.to_owned()]);
+        let mut expanded = std::collections::HashSet::new();
+        let mut frontier = reached.clone();
+        for _ in 0..depth.min(5) {
+            let mut next = std::collections::HashSet::new();
+            for edge in &verified {
+                let (src, dst) = (edge.src.as_str(), edge.dst.as_str());
+                if direction != "in" && frontier.contains(&src) && !reached.contains(&dst) {
+                    next.insert(dst.clone());
+                }
+                if direction != "out" && frontier.contains(&dst) && !reached.contains(&src) {
+                    next.insert(src);
+                }
+            }
+            expanded.extend(frontier);
+            reached.extend(next.iter().cloned());
+            frontier = next;
+        }
+        let code: std::collections::HashSet<String> = full
+            .nodes
+            .iter()
+            .filter(|node| node.kind.is_code())
+            .map(|node| node.id.as_str())
+            .collect();
+        let hidden = inferred
+            .into_iter()
+            .filter(|edge| {
+                let (src, dst) = (edge.src.as_str(), edge.dst.as_str());
+                code.contains(&src)
+                    && code.contains(&dst)
+                    && ((direction != "in" && expanded.contains(&src))
+                        || (direction != "out" && expanded.contains(&dst))
+                        || (reached.contains(&src) && reached.contains(&dst)))
+            })
+            .collect();
+        let graph = SubGraph {
+            nodes: full
+                .nodes
+                .into_iter()
+                .filter(|node| reached.contains(&node.id.as_str()))
+                .collect(),
+            edges: verified
+                .into_iter()
+                .filter(|edge| {
+                    reached.contains(&edge.src.as_str()) && reached.contains(&edge.dst.as_str())
+                })
+                .collect(),
+        };
+        let omitted = count_unverified(hidden, &graph.edges);
+        Ok((graph, omitted))
     }
 
     /// Return one bounded hop around an exact seed ID. Visualization clients

@@ -468,6 +468,14 @@ fn symbol_context_keeps_strongest_parallel_edge_in_either_order() {
                 one[0].confidence, "extracted",
                 "inferred_first={inferred_first} include={include_inferred}"
             );
+            if !include_inferred {
+                let loose = subgraph(&store, "orchestrate", 1, true);
+                assert_eq!(
+                    r.coverage.confidence_mix.inferred_omitted,
+                    loose.coverage.confidence_mix.inferred,
+                    "a parallel verified edge is not an omission"
+                );
+            }
         }
     }
 }
@@ -624,6 +632,52 @@ fn get_subgraph_does_not_traverse_inferred_edges() {
     assert_eq!(strict.coverage.graph_edges, 2, "{strict:?}");
     assert_eq!(strict.coverage.confidence_mix.inferred_omitted, 1);
     assert_eq!(loose.coverage.graph_nodes, 5, "{loose:?}");
+}
+
+#[test]
+fn get_subgraph_counts_inferred_edges_between_returned_nodes() {
+    let _l = KUZU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_t, mut store) = build_store(&[(
+        "tri.py",
+        "def a():\n    return 1\n\ndef b():\n    return 2\n\ndef s():\n    return a() + b()\n"
+            .to_owned(),
+    )]);
+    add_edge(&mut store, "a", "b", EdgeConfidence::Inferred, 1);
+    let strict = subgraph(&store, "s", 1, false);
+    assert_eq!(strict.coverage.graph_nodes, 3, "{strict:?}");
+    assert_eq!(strict.coverage.graph_edges, 2, "{strict:?}");
+    assert_eq!(strict.coverage.confidence_mix.inferred_omitted, 1);
+    assert!(strict.next_action.is_some());
+}
+
+#[test]
+fn get_subgraph_does_not_report_doc_mentions_as_omitted() {
+    let _l = KUZU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_t, store) = build_store(&[
+        ("lib.py", "def documented():\n    return 1\n".to_owned()),
+        (
+            "guide.md",
+            "# Guide\n\nCall `documented` first.\n".to_owned(),
+        ),
+    ]);
+    let edges = store.list_all_edges("main").expect("edges");
+    assert!(
+        edges
+            .iter()
+            .any(|e| e.confidence == EdgeConfidence::Inferred),
+        "fixture needs an inferred doc reference: {edges:?}"
+    );
+    let r = agent::get_subgraph(
+        &store,
+        "main",
+        "documented",
+        1,
+        "both",
+        AgentQueryOptions::default(),
+    )
+    .expect("subgraph");
+    assert_eq!(r.coverage.confidence_mix.inferred_omitted, 0, "{r:?}");
+    assert!(r.next_action.is_none(), "{:?}", r.next_action);
 }
 
 #[test]
