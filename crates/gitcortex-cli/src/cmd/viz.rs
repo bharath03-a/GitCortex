@@ -2,7 +2,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use gitcortex_core::store::GraphStore;
-use gitcortex_mcp::mcp::readiness;
+use gitcortex_mcp::mcp::{agent, readiness};
 use gitcortex_store::kuzu::KuzuGraphStore;
 use gitcortex_viz::{GraphReadiness, VizFormat};
 
@@ -30,7 +30,17 @@ pub fn run(branch: String, port: u16, format: VizFormat, allow_stale: bool) -> R
             "warning: visualising with index state '{state}' on branch '{branch}' ({next_action})"
         );
     }
-    gitcortex_viz::run(repo_root, store, branch, port, format, inspect)
+    gitcortex_viz::run(
+        repo_root,
+        store,
+        branch,
+        port,
+        format,
+        inspect,
+        |store, branch, selector, include_inferred, view| {
+            agent::select_symbol(store, branch, selector, include_inferred, view)
+        },
+    )
 }
 
 fn inspect(repo_root: &Path, store: &dyn GraphStore, branch: &str) -> GraphReadiness {

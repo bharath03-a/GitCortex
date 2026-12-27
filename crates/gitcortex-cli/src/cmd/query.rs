@@ -264,9 +264,13 @@ pub fn run(cmd: QueryCmd) -> Result<()> {
             }
         }
 
-        QueryCmd::Wiki { name, branch } => {
-            let md = wiki::render_symbol(&store, &branch, &name)?;
-            print!("{md}");
+        QueryCmd::Wiki {
+            name,
+            include_inferred,
+            branch,
+        } => {
+            let page = wiki::render_symbol(&store, &branch, &name, include_inferred)?;
+            print!("{}", page.markdown);
         }
 
         QueryCmd::Search {

@@ -233,6 +233,7 @@ function DeepCallersPanel({
   if (!result) return null;
 
   const total = result.hops.reduce((acc, h) => acc + h.nodes.length, 0);
+  const omitted = result.inferred_omitted ?? 0;
   const tone = RISK_TONE[result.risk_level] ?? "text-(--color-text-muted)";
 
   return (
@@ -250,10 +251,17 @@ function DeepCallersPanel({
       ))}
       {result.truncated && (
         <div className="rounded border border-[#8A6D28]/20 bg-[#8A6D28]/8 px-2.5 py-2 text-ui-base text-(--color-warn)">
-          Showing the first 500 affected symbols.
+          Showing the first 500 affected symbols. Other callers are not shown.
         </div>
       )}
-      {total === 0 && <EmptyHint label="No callers found" />}
+      {omitted > 0 && !result.truncated && (
+        <div className="rounded border border-[#8A6D28]/20 bg-[#8A6D28]/8 px-2.5 py-2 text-ui-base text-(--color-warn)">
+          {omitted} unverified name-only {omitted === 1 ? "caller" : "callers"} not shown.
+        </div>
+      )}
+      {total === 0 && (
+        <EmptyHint label={omitted > 0 ? "No verified callers found" : "No callers found"} />
+      )}
     </div>
   );
 }
