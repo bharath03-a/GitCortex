@@ -339,16 +339,68 @@ fn a_kill_at_any_step_of_restoring_an_older_backup_is_resumed() {
     }
 }
 
+const RULES: &str = "0123456789abcdef0123456789abcdef01234567";
+
+/// Without its WAL, the graph may still hold symbols of deleted files. Only a
+/// marker that matches neither its old rules nor "no rules" gets them replaced.
+fn assert_uncertifiable_without_wal(dir: &Path, branch: &str) {
+    let [live_db, live_wal] = branch::payload_files_in_dir(dir);
+    assert!(live_db.exists() || !live_wal.exists());
+    if live_wal.exists() || !live_db.exists() {
+        return;
+    }
+    assert!(!dir.join(format!("{branch}.sha")).exists());
+    let marker = fs::read_to_string(dir.join(format!("{branch}.ignore"))).unwrap();
+    assert!(!["", "none", RULES].contains(&marker.trim()), "{marker:?}");
+}
+
 #[test]
 fn a_store_killed_while_it_is_wiped_is_never_certified_without_its_wal() {
     let store = Store::new();
+    fs::write(store.dir.join("main.ignore"), RULES).unwrap();
     let repo_id = store.dir.file_name().unwrap().to_str().unwrap();
     let points = kill_points(&store.dir, || branch::wipe_repo_data(repo_id).unwrap());
     assert!(points.len() > 3, "{}", points.len());
     for point in &points {
-        let [live_db, live_wal] = branch::payload_files_in_dir(point.path());
-        assert!(live_wal.exists() || !point.path().join("main.sha").exists());
-        assert!(live_db.exists() || !live_wal.exists());
+        assert_uncertifiable_without_wal(point.path(), "main");
         assert_eq!(recover_dir(point.path()).unwrap(), Recovery::Usable);
     }
+}
+
+#[test]
+fn a_store_killed_while_it_is_wiped_on_a_full_disk_is_never_certified() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("store");
+    fs::create_dir(&dir).unwrap();
+    // The name leaves no room for the suffix of a temporary file, so like on a
+    // full disk no new marker can be written.
+    let branch = "b".repeat(245);
+    let marker = dir.join(format!("{branch}.ignore"));
+    fs::write(&marker, RULES).unwrap();
+    assert!(branch::write_atomic(&marker, b"x").is_err());
+    fs::write(dir.join(format!("{branch}.sha")), "abc").unwrap();
+    for payload in branch::payload_files_in_dir(&dir) {
+        fs::write(payload, "x").unwrap();
+    }
+
+    let points = kill_points(&dir, || branch::remove_store_dir(&dir).unwrap());
+    assert!(!dir.exists());
+    let without_wal = points.iter().filter(|point| {
+        let [live_db, live_wal] = branch::payload_files_in_dir(point.path());
+        live_db.exists() && !live_wal.exists()
+    });
+    assert_eq!(without_wal.count(), 1);
+    for point in &points {
+        assert_uncertifiable_without_wal(point.path(), &branch);
+    }
+}
+
+#[test]
+fn an_empty_rules_marker_does_not_mean_that_there_are_no_rules() {
+    let _root = StoreRoot::new();
+    branch::write_indexed_ignore_hash("repo", "main", None).unwrap();
+    let recorded = || branch::read_indexed_ignore_hash("repo", "main").unwrap();
+    assert_eq!(recorded(), Some(None));
+    fs::write(branch::indexed_ignore_path("repo", "main"), "").unwrap();
+    assert_ne!(recorded(), Some(None));
 }
