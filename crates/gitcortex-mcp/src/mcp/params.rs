@@ -54,13 +54,18 @@ pub struct FindCallersParams {
     /// How many hops to walk up the call graph (1–5, default 1).
     /// depth=1 returns direct callers only. depth=3 walks three levels.
     pub depth: Option<u8>,
+    /// Also return name-only (inferred) callers. Default false: resolved
+    /// and extracted callers only.
+    pub include_inferred: Option<bool>,
     pub branch: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct SymbolContextParams {
-    /// Symbol name to look up (unqualified).
+    /// Symbol name to look up: short name or exact qualified name.
     pub name: String,
+    /// Also return name-only (inferred) edges. Default false.
+    pub include_inferred: Option<bool>,
     /// Branch name (defaults to current branch if omitted).
     pub branch: Option<String>,
 }
@@ -90,6 +95,8 @@ pub struct FindCalleesParams {
     pub function_name: String,
     /// How many hops to walk forward in the call graph (1–5, default 1).
     pub depth: Option<u8>,
+    /// Also return name-only (inferred) callees. Default false.
+    pub include_inferred: Option<bool>,
     pub branch: Option<String>,
 }
 
@@ -137,10 +144,13 @@ pub struct ModuleDependenciesParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct TracePathParams {
-    /// Starting function/method name.
+    /// Starting function/method: short name or exact qualified name.
+    /// Ambiguous names return candidates instead of a path.
     pub from: String,
-    /// Target function/method name.
+    /// Target function/method: short name or exact qualified name.
     pub to: String,
+    /// Also follow name-only (inferred) call edges. Default false.
+    pub include_inferred: Option<bool>,
     pub branch: Option<String>,
 }
 

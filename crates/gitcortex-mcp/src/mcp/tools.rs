@@ -473,11 +473,13 @@ impl GitCortexServer {
             PlannedAction::FindCallers => self.find_callers(Parameters(FindCallersParams {
                 function_name: symbol,
                 depth: p.depth,
+                include_inferred: None,
                 branch: p.branch,
             })),
             PlannedAction::FindCallees => self.find_callees(Parameters(FindCalleesParams {
                 function_name: symbol,
                 depth: p.depth,
+                include_inferred: None,
                 branch: p.branch,
             })),
             PlannedAction::LookupSymbol => self.lookup_symbol(Parameters(LookupSymbolParams {
@@ -488,6 +490,7 @@ impl GitCortexServer {
             PlannedAction::PreEditImpact => self.pre_edit_impact(Parameters(FindCallersParams {
                 function_name: symbol,
                 depth: p.depth,
+                include_inferred: None,
                 branch: p.branch,
             })),
             PlannedAction::FindTypeUsages => {
@@ -498,6 +501,7 @@ impl GitCortexServer {
             }
             PlannedAction::SymbolContext => self.symbol_context(Parameters(SymbolContextParams {
                 name: symbol,
+                include_inferred: None,
                 branch: p.branch,
             })),
             PlannedAction::FindImplementors => {
@@ -564,7 +568,8 @@ impl GitCortexServer {
         description = "Use when asked who calls a function or method, or where it is used. Find callers of one exact function or method. Ambiguous short names \
         return qualified candidates without traversal. Evidence is confidence-ranked, \
         production-before-test, globally budgeted, and includes total coverage. depth=1 \
-        (default) is direct; depth=2..5 adds ranked transitive callers."
+        (default) is direct; depth=2..5 adds ranked transitive callers. Name-only (inferred) \
+        callers are hidden unless include_inferred=true; coverage.confidence_mix.inferred_omitted counts them."
     )]
     fn find_callers(&self, Parameters(p): Parameters<FindCallersParams>) -> CallToolResult {
         let branch = self.resolve_branch(p.branch.as_deref());
@@ -577,6 +582,7 @@ impl GitCortexServer {
         let options = super::agent::AgentQueryOptions {
             limit: 25,
             budget_tokens: self.response_budget.min(600),
+            include_inferred: p.include_inferred.unwrap_or(false),
         };
         match super::agent::find_callers(
             &*store,
@@ -598,7 +604,8 @@ impl GitCortexServer {
         plus a risk_level (LOW/MEDIUM/HIGH/CRITICAL) based on caller count. Use the result to decide \
         how carefully to make the change and who else is affected before writing the edit. \
         Ambiguous short names return qualified candidates without traversal. depth=1 (default) is \
-        direct callers; depth=2..5 adds ranked transitive callers."
+        direct callers; depth=2..5 adds ranked transitive callers. Name-only (inferred) callers are hidden \
+        unless include_inferred=true, but still raise risk_level; check inferred_omitted."
     )]
     fn pre_edit_impact(&self, Parameters(p): Parameters<FindCallersParams>) -> CallToolResult {
         let branch = self.resolve_branch(p.branch.as_deref());
@@ -611,6 +618,7 @@ impl GitCortexServer {
         let options = super::agent::AgentQueryOptions {
             limit: 25,
             budget_tokens: self.response_budget.min(600),
+            include_inferred: p.include_inferred.unwrap_or(false),
         };
         match super::agent::find_callers(
             &*store,
@@ -628,7 +636,7 @@ impl GitCortexServer {
     #[tool(
         description = "Use when you need a symbol's definition, callers, callees, and type users in one call. Get bounded context for a symbol in one call: where it's defined, \
         what calls it (callers), what it calls (callees), and which code references it as a type. \
-        Use this instead of chaining lookup_symbol + find_callers separately."
+        Use this instead of chaining lookup_symbol + find_callers separately. Name-only (inferred) edges are hidden unless include_inferred=true."
     )]
     fn symbol_context(&self, Parameters(p): Parameters<SymbolContextParams>) -> CallToolResult {
         let branch = self.resolve_branch(p.branch.as_deref());
@@ -641,6 +649,7 @@ impl GitCortexServer {
         let options = super::agent::AgentQueryOptions {
             limit: 25,
             budget_tokens: self.response_budget.min(800),
+            include_inferred: p.include_inferred.unwrap_or(false),
         };
         match super::agent::symbol_context(&*store, &branch, &p.name, options) {
             Ok(response) => CallToolResult::structured(json!(response)),
@@ -1038,7 +1047,8 @@ impl GitCortexServer {
     #[tool(
         description = "Use when you need what a function calls (downstream). Find all functions/methods that the named function calls. \
         Inverse of find_callers — traces forward (downstream). Use depth=1..5 to walk multiple hops. \
-        Returns callees grouped by hop distance."
+        Returns callees grouped by hop distance, verified edges first; name-only (inferred) callees are hidden unless include_inferred=true. \
+        Ambiguous names return candidates (use a qualified_name or node id)."
     )]
     fn find_callees(&self, Parameters(p): Parameters<FindCalleesParams>) -> CallToolResult {
         let branch = self.resolve_branch(p.branch.as_deref());
@@ -1049,34 +1059,13 @@ impl GitCortexServer {
                 return CallToolResult::error(vec![ContentBlock::text("store mutex poisoned")])
             }
         };
-        match store.find_callees(&branch, &p.function_name, depth) {
-            Ok(result) => {
-                let hops: Vec<_> = result
-                    .hops
-                    .iter()
-                    .enumerate()
-                    .map(|(i, nodes)| {
-                        let callees: Vec<_> = nodes
-                            .iter()
-                            .map(|n| {
-                                json!({
-                                    "kind": n.kind.to_string(),
-                                    "name": n.name,
-                                    "qualified_name": n.qualified_name,
-                                    "file": n.file.display().to_string(),
-                                    "start_line": n.span.start_line,
-                                })
-                            })
-                            .collect();
-                        json!({ "hop": i + 1, "callees": callees })
-                    })
-                    .collect();
-                CallToolResult::structured(json!({
-                    "function": p.function_name,
-                    "depth": depth,
-                    "hops": hops,
-                }))
-            }
+        let options = super::agent::AgentQueryOptions {
+            limit: 100,
+            include_inferred: p.include_inferred.unwrap_or(false),
+            ..Default::default()
+        };
+        match super::agent::find_callees(&*store, &branch, &p.function_name, depth, options) {
+            Ok(response) => CallToolResult::structured(json!(response)),
             Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("query failed: {e}"))]),
         }
     }
@@ -1309,8 +1298,9 @@ impl GitCortexServer {
 
     /// Find a call path between two symbols in the codebase.
     #[tool(
-        description = "Use when asked how function A reaches function B across files. Find a call path from one function to another. Returns the shortest chain of \
-        calls connecting `from` to `to`. Returns an empty array if no path exists within 6 hops."
+        description = "Use when asked how function A reaches function B across files. Find the shortest call path from one exact function to another, traversed by node ID \
+        over resolved call edges (name-only inferred edges only with include_inferred). Accepts short or qualified names; ambiguous names return qualified candidates \
+        instead of a path. found=false if no path exists within 6 hops."
     )]
     fn trace_path(&self, Parameters(p): Parameters<TracePathParams>) -> CallToolResult {
         let branch = self.resolve_branch(p.branch.as_deref());
@@ -1320,26 +1310,12 @@ impl GitCortexServer {
                 return CallToolResult::error(vec![ContentBlock::text("store mutex poisoned")])
             }
         };
-        match store.trace_path(&branch, &p.from, &p.to) {
-            Ok(path) => {
-                let nodes: Vec<_> = path
-                    .iter()
-                    .map(|n| {
-                        json!({
-                            "kind": n.kind.to_string(),
-                            "name": n.name,
-                            "file": n.file.display().to_string(),
-                            "start_line": n.span.start_line,
-                        })
-                    })
-                    .collect();
-                CallToolResult::structured(json!({
-                    "from": p.from,
-                    "to": p.to,
-                    "found": !path.is_empty(),
-                    "path": nodes,
-                }))
-            }
+        let options = super::agent::AgentQueryOptions {
+            include_inferred: p.include_inferred.unwrap_or(false),
+            ..Default::default()
+        };
+        match super::agent::trace_path(&*store, &branch, &p.from, &p.to, options) {
+            Ok(response) => CallToolResult::structured(json!(response)),
             Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("query failed: {e}"))]),
         }
     }
@@ -1468,6 +1444,7 @@ impl GitCortexServer {
         let options = super::agent::AgentQueryOptions {
             limit: p.limit.unwrap_or(20),
             budget_tokens: self.response_budget.min(800),
+            ..Default::default()
         };
         match super::agent::get_subgraph(
             &*store,
@@ -1917,6 +1894,7 @@ impl GitCortexServer {
                     .get("depth")
                     .and_then(|v| v.as_u64())
                     .map(|n| n as u8),
+                include_inferred: p.params.get("include_inferred").and_then(|v| v.as_bool()),
                 branch: branch_val,
             })),
             "blast_radius" => {
@@ -1942,6 +1920,7 @@ impl GitCortexServer {
                     .get("depth")
                     .and_then(|v| v.as_u64())
                     .map(|n| n as u8),
+                include_inferred: p.params.get("include_inferred").and_then(|v| v.as_bool()),
                 branch: branch_val,
             })),
             "find_callees" => self.find_callees(Parameters(FindCalleesParams {
@@ -1951,6 +1930,7 @@ impl GitCortexServer {
                     .get("depth")
                     .and_then(|v| v.as_u64())
                     .map(|n| n as u8),
+                include_inferred: p.params.get("include_inferred").and_then(|v| v.as_bool()),
                 branch: branch_val,
             })),
             "find_unused_symbols" => {
@@ -2044,6 +2024,7 @@ impl GitCortexServer {
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_owned())
                     .unwrap_or_default(),
+                include_inferred: p.params.get("include_inferred").and_then(|v| v.as_bool()),
                 branch: branch_val,
             })),
             "list_definitions" => self.list_definitions(Parameters(ListDefinitionsParams {
@@ -2052,6 +2033,7 @@ impl GitCortexServer {
             })),
             "symbol_context" => self.symbol_context(Parameters(SymbolContextParams {
                 name: str_field!("name"),
+                include_inferred: p.params.get("include_inferred").and_then(|v| v.as_bool()),
                 branch: branch_val,
             })),
             "graph_stats" => self.graph_stats(Parameters(GraphStatsParams { branch: branch_val })),
@@ -2440,7 +2422,8 @@ impl GitCortexServer {
             data.insert("warning".to_owned(), json!(warning));
             if data.contains_key("risk_level") {
                 data.insert("risk_level".to_owned(), json!("UNKNOWN"));
-                data.insert("answer".to_owned(), json!(answer));
+                let note = super::agent::omitted_note(super::guidance::omitted_inferred(&data));
+                data.insert("answer".to_owned(), json!(format!("{answer}{note}")));
             }
         }
         let effective_state = if unverified {

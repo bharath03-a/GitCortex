@@ -272,6 +272,26 @@ fn every_read_refuses_an_interrupted_graph() {
             ("find_callees", store.find_callees(b, "login", 1).is_err()),
             ("find_callees_0", store.find_callees(b, "login", 0).is_err()),
             (
+                "callees_by_id",
+                store
+                    .find_callees_by_id_with_confidence(b, &ids[0])
+                    .is_err(),
+            ),
+            (
+                "callers_by_id",
+                store
+                    .find_callers_by_id_with_confidence(b, &ids[0])
+                    .is_err(),
+            ),
+            (
+                "trace_path_by_id",
+                store.trace_path_by_id(b, &ids[0], &ids[0], true).is_err(),
+            ),
+            (
+                "trace_path",
+                store.trace_path(b, "login", "validate").is_err(),
+            ),
+            (
                 "callers_deep_0",
                 store.find_callers_deep(b, "validate", 0).is_err(),
             ),

@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
-use gitcortex_core::{graph::Node, schema::NodeKind, store::GraphStore};
+use gitcortex_core::{schema::NodeKind, store::GraphStore};
 use gitcortex_mcp::mcp::{centrality, clustering, search, tour, wiki};
 use gitcortex_store::kuzu::KuzuGraphStore;
 use serde_json::json;
@@ -72,6 +72,7 @@ pub fn run(cmd: QueryCmd) -> Result<()> {
             depth,
             limit,
             budget_tokens,
+            include_inferred,
             format,
             branch,
         } => {
@@ -83,12 +84,17 @@ pub fn run(cmd: QueryCmd) -> Result<()> {
                 gitcortex_mcp::mcp::agent::AgentQueryOptions {
                     limit,
                     budget_tokens,
+                    include_inferred,
                 },
             )?;
             if index.state == "unverified" {
                 response.risk_level = "UNKNOWN".to_owned();
-                response.answer =
-                    "Observed graph evidence only; working-tree coverage is unverified.".to_owned();
+                response.answer = format!(
+                    "Observed graph evidence only; working-tree coverage is unverified.{}",
+                    gitcortex_mcp::mcp::agent::omitted_note(
+                        response.coverage.confidence_mix.inferred_omitted
+                    )
+                );
             }
             match format {
                 AgentOutputFormat::AgentJson => {
@@ -124,6 +130,7 @@ pub fn run(cmd: QueryCmd) -> Result<()> {
             name,
             limit,
             budget_tokens,
+            include_inferred,
             format,
             branch,
         } => {
@@ -134,6 +141,7 @@ pub fn run(cmd: QueryCmd) -> Result<()> {
                 gitcortex_mcp::mcp::agent::AgentQueryOptions {
                     limit,
                     budget_tokens,
+                    include_inferred,
                 },
             )?;
             match format {
@@ -151,26 +159,21 @@ pub fn run(cmd: QueryCmd) -> Result<()> {
         QueryCmd::FindCallees {
             name,
             depth,
+            include_inferred,
             branch,
         } => {
-            let result = store.find_callees(&branch, &name, depth)?;
-            if result.hops.iter().all(|h| h.is_empty()) {
-                println!("{}", empty_msg(&format!("no callees of '{name}'"), &branch));
-            } else {
-                println!(
-                    "{} {}",
-                    paint(header_style(), "callees of"),
-                    paint(name_style(), &format!("'{name}'")),
-                );
-                for (i, hop_nodes) in result.hops.iter().enumerate() {
-                    if !hop_nodes.is_empty() {
-                        println!("  {} {}:", paint(hint_style(), "hop"), i + 1);
-                        for n in hop_nodes {
-                            println!("    {}", node_line(n));
-                        }
-                    }
-                }
-            }
+            let response = gitcortex_mcp::mcp::agent::find_callees(
+                &store,
+                &branch,
+                &name,
+                depth,
+                gitcortex_mcp::mcp::agent::AgentQueryOptions {
+                    limit: 100,
+                    include_inferred,
+                    ..Default::default()
+                },
+            )?;
+            print_agent_callees(&response, &branch);
         }
 
         QueryCmd::FindImplementors { name, branch } => {
@@ -189,35 +192,25 @@ pub fn run(cmd: QueryCmd) -> Result<()> {
         QueryCmd::TracePath {
             from,
             to,
+            include_inferred,
             format,
             branch,
         } => {
-            let path = store.trace_path(&branch, &from, &to)?;
+            let response = gitcortex_mcp::mcp::agent::trace_path(
+                &store,
+                &branch,
+                &from,
+                &to,
+                gitcortex_mcp::mcp::agent::AgentQueryOptions {
+                    include_inferred,
+                    ..Default::default()
+                },
+            )?;
             match format {
                 AgentOutputFormat::AgentJson => {
-                    print_indexed_json(trace_path_json(&path), &index, None);
+                    print_indexed_json(serde_json::to_value(&response)?, &index, None);
                 }
-                AgentOutputFormat::Text => {
-                    if path.is_empty() {
-                        println!(
-                            "{} {} {} {} {} {}",
-                            paint(hint_style(), "no path from"),
-                            paint(name_style(), &format!("'{from}'")),
-                            paint(hint_style(), "to"),
-                            paint(name_style(), &format!("'{to}'")),
-                            paint(hint_style(), &format!("on branch '{branch}'")),
-                            paint(hint_style(), "(max 6 hops)"),
-                        );
-                    } else {
-                        for (i, n) in path.iter().enumerate() {
-                            if i == 0 {
-                                println!("  {}", node_line(n));
-                            } else {
-                                println!("  {}  {}", arrow(), node_line(n));
-                            }
-                        }
-                    }
-                }
+                AgentOutputFormat::Text => print_agent_trace_path(&response),
             }
         }
 
@@ -255,6 +248,7 @@ pub fn run(cmd: QueryCmd) -> Result<()> {
                 gitcortex_mcp::mcp::agent::AgentQueryOptions {
                     limit,
                     budget_tokens,
+                    ..Default::default()
                 },
             )?;
             match format {
@@ -461,20 +455,7 @@ fn print_agent_subgraph(response: &gitcortex_mcp::mcp::agent::AgentSubgraphRespo
         paint(header_style(), "[GitCortex]"),
         paint(hint_style(), &response.answer)
     );
-    if !response.candidates.is_empty() {
-        println!("  {}", paint(header_style(), "qualified candidates:"));
-        for candidate in &response.candidates {
-            println!(
-                "    {} {}  {}",
-                paint(kind_style_from_str(&candidate.kind), &candidate.kind),
-                paint(name_style(), &candidate.qualified_name),
-                paint(
-                    path_style(),
-                    &format!("{}:{}", candidate.file, candidate.start_line)
-                )
-            );
-        }
-    }
+    print_candidates(&response.candidates);
     for item in &response.evidence {
         println!(
             "  {} {}  {}  {}",
@@ -516,20 +497,7 @@ fn print_agent_callers(response: &gitcortex_mcp::mcp::agent::AgentCallersRespons
             &response.answer,
         )
     );
-    if !response.candidates.is_empty() {
-        println!("  {}", paint(header_style(), "qualified candidates:"));
-        for candidate in &response.candidates {
-            println!(
-                "    {} {}  {}",
-                paint(kind_style_from_str(&candidate.kind), &candidate.kind),
-                paint(name_style(), &candidate.qualified_name),
-                paint(
-                    path_style(),
-                    &format!("{}:{}", candidate.file, candidate.start_line)
-                )
-            );
-        }
-    }
+    print_candidates(&response.candidates);
     for item in &response.evidence {
         println!(
             "  {} {} {}  {}  {}",
@@ -557,22 +525,95 @@ fn print_agent_callers(response: &gitcortex_mcp::mcp::agent::AgentCallersRespons
     }
 }
 
+fn print_agent_trace_path(response: &gitcortex_mcp::mcp::agent::AgentTracePathResponse) {
+    println!(
+        "{} {}",
+        paint(header_style(), "[GitCortex]"),
+        paint(hint_style(), &response.answer)
+    );
+    print_candidates(&response.candidates);
+    for (i, step) in response.path.iter().enumerate() {
+        let lead = if i == 0 {
+            " ".to_owned()
+        } else {
+            arrow().to_string()
+        };
+        println!(
+            "  {} {} {}  {}{}",
+            lead,
+            paint(name_style(), &step.qualified_name),
+            paint(kind_style_from_str(&step.kind), &format!("({})", step.kind)),
+            paint(path_style(), &format!("{}:{}", step.file, step.line)),
+            step.confidence
+                .as_deref()
+                .map(|c| format!("  {}", paint(hint_style(), &format!("[{c}]"))))
+                .unwrap_or_default(),
+        );
+    }
+    if let Some(next) = &response.next_action {
+        println!("  {}", paint(hint_style(), next));
+    }
+}
+
+fn print_agent_callees(response: &gitcortex_mcp::mcp::agent::AgentCalleesResponse, branch: &str) {
+    print_candidates(&response.candidates);
+    if response.hops.iter().all(|h| h.callees.is_empty()) {
+        println!("{}", empty_msg(&response.answer, branch));
+    } else {
+        println!(
+            "{} {}",
+            paint(header_style(), "callees of"),
+            paint(name_style(), &format!("'{}'", response.function)),
+        );
+        for hop in &response.hops {
+            if hop.callees.is_empty() {
+                continue;
+            }
+            println!("  {} {}:", paint(hint_style(), "hop"), hop.hop);
+            for c in &hop.callees {
+                println!(
+                    "    {} {} {}  {}",
+                    paint(name_style(), &c.qualified_name),
+                    paint(kind_style_from_str(&c.kind), &format!("({})", c.kind)),
+                    paint(path_style(), &format!("{}:{}", c.file, c.start_line)),
+                    paint(hint_style(), &format!("[{}]", c.confidence)),
+                );
+            }
+        }
+    }
+    if let Some(next) = &response.next_action {
+        println!("  {}", paint(hint_style(), next));
+    }
+}
+
+/// One candidate row; the node id lets a user disambiguate symbols that share
+/// a qualified name.
+pub(crate) fn candidate_line(c: &gitcortex_mcp::mcp::agent::SymbolCandidate) -> String {
+    format!(
+        "{} {}  {}  id={}",
+        c.kind,
+        c.qualified_name,
+        format_args!("{}:{}", c.file, c.start_line),
+        c.id
+    )
+}
+
+fn print_candidates(candidates: &[gitcortex_mcp::mcp::agent::SymbolCandidate]) {
+    if candidates.is_empty() {
+        return;
+    }
+    println!("  {}", paint(header_style(), "qualified candidates:"));
+    for candidate in candidates {
+        println!("    {}", paint(name_style(), &candidate_line(candidate)));
+    }
+}
+
 fn empty_msg(prefix: &str, branch: &str) -> String {
     format!(
         "{} {}",
         paint(hint_style(), prefix),
         paint(hint_style(), &format!("on branch '{branch}'"))
     )
-}
-
-fn node_json(n: &Node) -> serde_json::Value {
-    json!({
-        "kind": n.kind.to_string(),
-        "name": n.name,
-        "qualified_name": n.qualified_name,
-        "file": n.file.display().to_string(),
-        "start_line": n.span.start_line,
-    })
 }
 
 fn print_agent_symbol_context(response: &gitcortex_mcp::mcp::agent::AgentSymbolContextResponse) {
@@ -593,20 +634,7 @@ fn print_agent_symbol_context(response: &gitcortex_mcp::mcp::agent::AgentSymbolC
             )
         );
     }
-    if !response.candidates.is_empty() {
-        println!("  {}", paint(header_style(), "qualified candidates:"));
-        for candidate in &response.candidates {
-            println!(
-                "    {} {}  {}",
-                paint(kind_style_from_str(&candidate.kind), &candidate.kind),
-                paint(name_style(), &candidate.qualified_name),
-                paint(
-                    path_style(),
-                    &format!("{}:{}", candidate.file, candidate.start_line)
-                )
-            );
-        }
-    }
+    print_candidates(&response.candidates);
     for (label, relations) in [
         ("callers", &response.callers),
         ("callees", &response.callees),
@@ -641,16 +669,6 @@ fn print_agent_symbol_context(response: &gitcortex_mcp::mcp::agent::AgentSymbolC
             )
         );
     }
-}
-
-/// Agent-json for `trace-path`. The path is capped at 6 hops by the store, so
-/// no separate budget truncation is needed — the full path is always useful.
-fn trace_path_json(path: &[Node]) -> serde_json::Value {
-    json!({
-        "found": !path.is_empty(),
-        "hops": path.len().saturating_sub(1),
-        "path": path.iter().map(node_json).collect::<Vec<_>>(),
-    })
 }
 
 fn parse_node_kind(s: &str) -> Option<NodeKind> {
@@ -746,5 +764,30 @@ mod tests {
             assert_eq!(parsed["coverage"]["returned"], returned);
             assert_eq!(parsed["coverage"]["truncated"], returned < 30);
         }
+    }
+}
+
+#[cfg(test)]
+mod candidate_tests {
+    use super::candidate_line;
+    use gitcortex_mcp::mcp::agent::SymbolCandidate;
+
+    #[test]
+    fn candidate_line_carries_the_node_id() {
+        let c = SymbolCandidate {
+            id: "0b9f9e2c-0000-5000-8000-000000000001".to_owned(),
+            name: "dispatch".to_owned(),
+            qualified_name: "dispatch".to_owned(),
+            kind: "function".to_owned(),
+            file: "pkg/alpha.py".to_owned(),
+            start_line: 4,
+            visibility: "pub".to_owned(),
+        };
+        let line = candidate_line(&c);
+        assert!(
+            line.contains("id=0b9f9e2c-0000-5000-8000-000000000001"),
+            "{line}"
+        );
+        assert!(line.contains("pkg/alpha.py:4"), "{line}");
     }
 }

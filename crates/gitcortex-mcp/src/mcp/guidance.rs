@@ -72,7 +72,7 @@ config, or comments.";
 const COMPACT_PARAMS: &str = "params: object with the action's fields: question, name, \
 function_name, base, head, head_a, head_b, worktree_a, worktree_b, from, to, query, file, kind, start_line, end_line, seed_name, direction, fuzzy, \
 annotation, is_async, visibility, name_contains, min_in_degree, min_cluster_size, branch, depth, \
-limit, offset, include_details. Read index.state in every result.";
+limit, offset, include_details, include_inferred. Read index.state in every result.";
 
 pub fn compact_tool_description() -> String {
     let actions: Vec<String> = DISPATCH_ACTIONS
@@ -102,8 +102,20 @@ pub fn dispatch_action_names() -> String {
 /// Maximum length of a per-response `next` teaching hint.
 pub const MAX_NEXT_HINT_CHARS: usize = 220;
 
+/// Name-only (inferred) edges a tool hid from this payload.
+pub fn omitted_inferred(data: &serde_json::Map<String, serde_json::Value>) -> usize {
+    data.get("coverage")
+        .and_then(|c| c.get("confidence_mix"))
+        .and_then(|m| m.get("inferred_omitted"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as usize
+}
+
 /// Whether a tool's structured payload represents an empty search/query result.
 pub fn is_empty_result(data: &serde_json::Map<String, serde_json::Value>) -> bool {
+    if omitted_inferred(data) > 0 {
+        return false;
+    }
     if data.get("status").and_then(|v| v.as_str()) == Some("not_found") {
         return true;
     }
@@ -155,6 +167,12 @@ pub fn teaching_hint(
     if !matches!(state, "ready" | "unverified") {
         return Some(format!(
             "Index is {state} (not indexed/current): empty or blocked results do not mean absent. Follow index.next_action or inspect source."
+        ));
+    }
+    let hidden = omitted_inferred(data);
+    if hidden > 0 {
+        return Some(format!(
+            "{hidden} name-only (inferred) edge(s) hidden: repeat with include_inferred=true; the visible set is not the full picture."
         ));
     }
     if is_empty_result(data) {
@@ -527,5 +545,30 @@ mod tests {
             client.cancel().await.expect("cancel");
             serving.await.expect("server task");
         });
+    }
+}
+
+#[cfg(test)]
+mod omission_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn payload() -> serde_json::Map<String, serde_json::Value> {
+        json!({"coverage": {"total": 0, "confidence_mix": {"inferred_omitted": 4}}})
+            .as_object()
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn hidden_inferred_edges_are_not_an_empty_result() {
+        assert!(!is_empty_result(&payload()));
+    }
+
+    #[test]
+    fn hint_points_at_include_inferred_instead_of_absent() {
+        let hint = teaching_hint("find_callers", &payload(), "ready").unwrap_or_default();
+        assert!(hint.contains("include_inferred"), "{hint}");
+        assert!(!hint.contains("absent"), "{hint}");
     }
 }

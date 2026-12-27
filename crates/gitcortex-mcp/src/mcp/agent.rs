@@ -49,6 +49,13 @@ pub struct ConfidenceMix {
     pub extracted: usize,
     pub resolved: usize,
     pub inferred: usize,
+    /// Name-only matches left out because `include_inferred` was not set.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub inferred_omitted: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -181,6 +188,9 @@ pub struct AgentSearchResponse {
 pub struct AgentQueryOptions {
     pub limit: usize,
     pub budget_tokens: usize,
+    /// Include name-only (`inferred`) edges. Off by default: they are
+    /// guesses and crowd out resolved evidence.
+    pub include_inferred: bool,
 }
 
 impl Default for AgentQueryOptions {
@@ -188,6 +198,7 @@ impl Default for AgentQueryOptions {
         Self {
             limit: DEFAULT_LIMIT,
             budget_tokens: DEFAULT_BUDGET_TOKENS,
+            include_inferred: false,
         }
     }
 }
@@ -345,6 +356,7 @@ pub fn find_callers<S: GraphStore + ?Sized>(
     let options = AgentQueryOptions {
         limit: options.limit.clamp(1, MAX_LIMIT),
         budget_tokens: options.budget_tokens.max(MIN_BUDGET_TOKENS),
+        include_inferred: options.include_inferred,
     };
 
     let target = match resolve_symbol(store, branch, query)? {
@@ -372,7 +384,7 @@ pub fn find_callers<S: GraphStore + ?Sized>(
                     confidence_mix: ConfidenceMix::default(),
                 },
                 next_action: Some(
-                    "Repeat find_callers with one candidate's qualified_name.".to_owned(),
+                    ambiguity_next_action("find_callers"),
                 ),
             });
         }
@@ -401,21 +413,36 @@ pub fn find_callers<S: GraphStore + ?Sized>(
 
     let target_file = target.file.display().to_string();
     let target_summary = to_candidate(&target);
-    let mut seen: HashSet<String> = HashSet::new();
-    seen.insert(target.id.as_str());
+    let mut best: HashMap<String, EdgeConfidence> = HashMap::new();
+    let mut visited: HashSet<String> = HashSet::from([target.id.as_str()]);
     let mut frontier = vec![target.id.as_str()];
-    let mut evidence = Vec::new();
+    let mut hop_pairs: Vec<Vec<(Node, EdgeConfidence)>> = Vec::new();
     let mut mix = ConfidenceMix::default();
+    let mut omitted: HashSet<String> = HashSet::new();
 
-    for hop in 1..=depth {
+    for _ in 1..=depth {
         let mut pairs = Vec::new();
         for target_id in &frontier {
             pairs.extend(store.find_callers_by_id_with_confidence(branch, target_id)?);
         }
-        pairs.retain(|(node, _)| seen.insert(node.id.as_str()));
-        pairs.sort_by(rank_callers);
+        frontier = collect_hop(
+            &target.id.as_str(),
+            &mut pairs,
+            &mut best,
+            &mut visited,
+            &mut omitted,
+            options.include_inferred,
+        );
+        hop_pairs.push(pairs);
+        if frontier.is_empty() {
+            break;
+        }
+    }
+    retain_strongest(&mut hop_pairs, &best);
 
-        frontier = pairs.iter().map(|(node, _)| node.id.as_str()).collect();
+    let mut evidence = Vec::new();
+    for (i, pairs) in hop_pairs.into_iter().enumerate() {
+        let hop = (i + 1) as u8;
         let mut hop_evidence = Vec::with_capacity(pairs.len());
         for (node, confidence) in pairs {
             match confidence {
@@ -427,23 +454,31 @@ pub fn find_callers<S: GraphStore + ?Sized>(
         }
         diversify_caller_evidence(&mut hop_evidence, &target_file);
         evidence.extend(hop_evidence);
-        if frontier.is_empty() {
-            break;
-        }
     }
 
     let total = evidence.len();
-    let (_, risk_level) = weighted_risk_band(mix.extracted, mix.resolved, mix.inferred);
+    mix.inferred_omitted = omitted.iter().filter(|id| !best.contains_key(*id)).count();
+    // Hidden name-only callers still count toward risk: they are unverified,
+    // not absent, and a LOW band built only from the visible set would mislead.
+    let (_, risk_level) = weighted_risk_band(
+        mix.extracted,
+        mix.resolved,
+        mix.inferred + mix.inferred_omitted,
+    );
+    // Stable: verified evidence survives the limit ahead of name-only rows.
+    evidence.sort_by_key(|item| item.confidence == "inferred");
     evidence.truncate(options.limit);
 
+    let omitted_count = mix.inferred_omitted;
+    let omitted_note = omitted_note(omitted_count);
     let answer = if total == 0 {
         format!(
-            "No callers found for '{}' ({}).",
+            "No callers found for '{}' ({}).{omitted_note}",
             target.name, target.qualified_name
         )
     } else {
         format!(
-            "{total} caller(s) within {depth} hop(s) of '{}' — change risk {risk_level}.",
+            "{total} caller(s) within {depth} hop(s) of '{}' — change risk {risk_level}.{omitted_note}",
             target.qualified_name
         )
     };
@@ -464,7 +499,7 @@ pub fn find_callers<S: GraphStore + ?Sized>(
             truncated: false,
             confidence_mix: mix,
         },
-        next_action: None,
+        next_action: omitted_next_action(omitted_count),
     };
     apply_budget(&mut response, options.budget_tokens);
     Ok(response)
@@ -488,6 +523,7 @@ pub fn get_subgraph<S: GraphStore + ?Sized>(
     let options = AgentQueryOptions {
         limit: options.limit.clamp(1, MAX_LIMIT),
         budget_tokens: options.budget_tokens.max(MIN_BUDGET_TOKENS),
+        include_inferred: options.include_inferred,
     };
 
     let target = match resolve_symbol(store, branch, query)? {
@@ -516,7 +552,7 @@ pub fn get_subgraph<S: GraphStore + ?Sized>(
                     truncated: false,
                 },
                 next_action: Some(
-                    "Repeat get_subgraph with one candidate's qualified_name.".to_owned(),
+                    ambiguity_next_action("get_subgraph"),
                 ),
             });
         }
@@ -557,7 +593,10 @@ pub fn get_subgraph<S: GraphStore + ?Sized>(
     let mut seen = HashSet::new();
     let mut counts = std::collections::BTreeMap::new();
 
-    for edge in &graph.edges {
+    // Strongest confidence first, so a parallel verified edge is never shadowed.
+    let mut ordered: Vec<&gitcortex_core::graph::Edge> = graph.edges.iter().collect();
+    ordered.sort_by_key(|edge| confidence_rank(&edge.confidence));
+    for edge in ordered {
         let src = edge.src.as_str();
         let dst = edge.dst.as_str();
         let (other_id, edge_direction) = if src == target_id {
@@ -585,7 +624,7 @@ pub fn get_subgraph<S: GraphStore + ?Sized>(
             qualified_name: other.qualified_name.clone(),
             kind: other.kind.to_string(),
             file: other.file.display().to_string(),
-            line: edge.line.unwrap_or(other.span.start_line),
+            line: relation_line(edge_direction, edge.line, other),
             confidence: edge.confidence.to_string(),
             is_test: is_test_file(&other.file),
         });
@@ -669,6 +708,7 @@ pub fn symbol_context<S: GraphStore + ?Sized>(
     let options = AgentQueryOptions {
         limit: options.limit.clamp(1, MAX_LIMIT),
         budget_tokens: options.budget_tokens.max(MIN_BUDGET_TOKENS),
+        include_inferred: options.include_inferred,
     };
 
     let target = match resolve_symbol(store, branch, query)? {
@@ -695,7 +735,7 @@ pub fn symbol_context<S: GraphStore + ?Sized>(
                     confidence_mix: ConfidenceMix::default(),
                 },
                 next_action: Some(
-                    "Repeat symbol_context with one candidate's qualified_name.".to_owned(),
+                    ambiguity_next_action("symbol_context"),
                 ),
             });
         }
@@ -737,7 +777,12 @@ pub fn symbol_context<S: GraphStore + ?Sized>(
     let mut seen = HashSet::new();
     let mut mix = ConfidenceMix::default();
 
-    for edge in &graph.edges {
+    // Strongest confidence first so a parallel verified edge is never shadowed
+    // by a name-only one, whichever order the store returned them in.
+    let mut ordered: Vec<&gitcortex_core::graph::Edge> = graph.edges.iter().collect();
+    ordered.sort_by_key(|edge| confidence_rank(&edge.confidence));
+    let mut omitted_keys = HashSet::new();
+    for edge in ordered {
         let src = edge.src.as_str();
         let dst = edge.dst.as_str();
         let (other_id, edge_direction) = if src == target_id {
@@ -756,9 +801,15 @@ pub fn symbol_context<S: GraphStore + ?Sized>(
             (EdgeKind::Uses, "in") => &mut used_by,
             _ => continue,
         };
-        if !seen.insert((edge_direction, other_id)) {
+        let key = (edge.kind.to_string(), edge_direction, other_id);
+        if seen.contains(&key) {
             continue;
         }
+        if edge.confidence == EdgeConfidence::Inferred && !options.include_inferred {
+            omitted_keys.insert(key);
+            continue;
+        }
+        seen.insert(key);
         match edge.confidence {
             EdgeConfidence::Extracted => mix.extracted += 1,
             EdgeConfidence::Resolved => mix.resolved += 1,
@@ -771,11 +822,12 @@ pub fn symbol_context<S: GraphStore + ?Sized>(
             qualified_name: other.qualified_name.clone(),
             kind: other.kind.to_string(),
             file: other.file.display().to_string(),
-            line: edge.line.unwrap_or(other.span.start_line),
+            line: relation_line(edge_direction, edge.line, other),
             confidence: edge.confidence.to_string(),
             is_test: is_test_file(&other.file),
         });
     }
+    mix.inferred_omitted = omitted_keys.difference(&seen).count();
     let target_file = target.file.display().to_string();
     for bucket in [&mut callers, &mut callees, &mut used_by] {
         diversify_relation_evidence(bucket, &target_file);
@@ -786,12 +838,14 @@ pub fn symbol_context<S: GraphStore + ?Sized>(
         bucket.truncate(options.limit);
     }
     let answer = format!(
-        "'{}' has {} caller(s), {} callee(s), {} usage site(s).",
+        "'{}' has {} caller(s), {} callee(s), {} usage site(s).{}",
         target.qualified_name,
         callers.len(),
         callees.len(),
-        used_by.len()
+        used_by.len(),
+        omitted_note(mix.inferred_omitted)
     );
+    let next_action = omitted_next_action(mix.inferred_omitted);
     let mut response = AgentSymbolContextResponse {
         body: small_body(&target),
         status: AgentStatus::Ok,
@@ -809,10 +863,397 @@ pub fn symbol_context<S: GraphStore + ?Sized>(
             truncated: false,
             confidence_mix: mix,
         },
-        next_action: None,
+        next_action,
     };
     apply_symbol_context_budget(&mut response, options.budget_tokens);
     Ok(response)
+}
+
+/// The edge line is a call site in the caller's file, so it only pairs with
+/// an incoming row; an outgoing row names the callee's file and must use the
+/// callee's own definition line.
+fn relation_line(direction: &str, edge_line: Option<u32>, other: &Node) -> u32 {
+    match direction {
+        "in" => edge_line.unwrap_or(other.span.start_line),
+        _ => other.span.start_line,
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CalleeNode {
+    pub kind: String,
+    pub name: String,
+    pub qualified_name: String,
+    pub file: String,
+    pub start_line: u32,
+    pub confidence: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CalleeHop {
+    pub hop: usize,
+    pub callees: Vec<CalleeNode>,
+}
+
+/// Keeps the pre-GCX-7 `function`/`depth`/`hops` shape and adds resolution,
+/// confidence, and coverage fields next to it.
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentCalleesResponse {
+    pub status: AgentStatus,
+    pub answer: String,
+    pub function: String,
+    pub branch: String,
+    pub depth: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<SymbolCandidate>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub candidates: Vec<SymbolCandidate>,
+    pub hops: Vec<CalleeHop>,
+    pub coverage: Coverage,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_action: Option<String>,
+}
+
+/// Callees of exactly one resolved symbol, by node ID, strongest edge first.
+/// Name-only (inferred) edges are left out unless `include_inferred` is set.
+pub fn find_callees<S: GraphStore + ?Sized>(
+    store: &S,
+    branch: &str,
+    query: &str,
+    depth: u8,
+    options: AgentQueryOptions,
+) -> Result<AgentCalleesResponse> {
+    let depth = depth.clamp(1, 5);
+    let limit = options.limit.clamp(1, MAX_LIMIT);
+    let empty = |status, answer: String, candidates, next: Option<String>| AgentCalleesResponse {
+        status,
+        answer,
+        function: query.to_owned(),
+        branch: branch.to_owned(),
+        depth,
+        symbol: None,
+        candidates,
+        hops: Vec::new(),
+        coverage: Coverage {
+            total: 0,
+            returned: 0,
+            truncated: false,
+            confidence_mix: ConfidenceMix::default(),
+        },
+        next_action: next,
+    };
+    let target = match resolve_symbol(store, branch, query)? {
+        Resolution::Exact(node) => *node,
+        Resolution::Ambiguous(nodes) => {
+            return Ok(empty(
+                AgentStatus::Ambiguous,
+                format!(
+                    "'{query}' matches {} code symbols; choose a qualified symbol before listing callees.",
+                    nodes.len()
+                ),
+                candidate_head(nodes, 5),
+                Some(ambiguity_next_action("find_callees")),
+            ));
+        }
+        Resolution::NotFound(nodes) => {
+            return Ok(empty(
+                AgentStatus::NotFound,
+                format!("No exact code symbol matching '{query}' was found."),
+                candidate_head(nodes, 5),
+                Some("Use search_code to find the exact qualified symbol.".to_owned()),
+            ));
+        }
+    };
+
+    let mut best: HashMap<String, EdgeConfidence> = HashMap::new();
+    let mut visited: HashSet<String> = HashSet::from([target.id.as_str()]);
+    let mut omitted: HashSet<String> = HashSet::new();
+    let mut frontier = vec![target.id.as_str()];
+    let mut mix = ConfidenceMix::default();
+    let mut hops: Vec<Vec<(Node, EdgeConfidence)>> = Vec::new();
+    for _ in 0..depth {
+        let mut pairs = Vec::new();
+        for id in &frontier {
+            pairs.extend(store.find_callees_by_id_with_confidence(branch, id)?);
+        }
+        frontier = collect_hop(
+            &target.id.as_str(),
+            &mut pairs,
+            &mut best,
+            &mut visited,
+            &mut omitted,
+            options.include_inferred,
+        );
+        hops.push(pairs);
+        if frontier.is_empty() {
+            break;
+        }
+    }
+    retain_strongest(&mut hops, &best);
+    mix.inferred_omitted = omitted.iter().filter(|id| !best.contains_key(*id)).count();
+
+    let total: usize = hops.iter().map(Vec::len).sum();
+    // Verified rows across all hops claim the budget before any inferred row.
+    let mut budget = limit;
+    let mut keep: Vec<Vec<bool>> = hops.iter().map(|h| vec![false; h.len()]).collect();
+    for want_inferred in [false, true] {
+        for (hi, pairs) in hops.iter().enumerate() {
+            for (i, (_, confidence)) in pairs.iter().enumerate() {
+                if budget == 0 {
+                    break;
+                }
+                if (*confidence == EdgeConfidence::Inferred) == want_inferred {
+                    keep[hi][i] = true;
+                    budget -= 1;
+                }
+            }
+        }
+    }
+    let hops: Vec<CalleeHop> = hops
+        .into_iter()
+        .zip(keep)
+        .enumerate()
+        .map(|(i, (pairs, keep))| {
+            let callees = pairs
+                .into_iter()
+                .zip(keep)
+                .filter(|(_, kept)| *kept)
+                .map(|((node, confidence), _)| {
+                    match confidence {
+                        EdgeConfidence::Extracted => mix.extracted += 1,
+                        EdgeConfidence::Resolved => mix.resolved += 1,
+                        EdgeConfidence::Inferred => mix.inferred += 1,
+                    }
+                    CalleeNode {
+                        kind: node.kind.to_string(),
+                        name: node.name.clone(),
+                        qualified_name: node.qualified_name.clone(),
+                        file: node.file.display().to_string(),
+                        start_line: node.span.start_line,
+                        confidence: confidence.to_string(),
+                    }
+                })
+                .collect::<Vec<_>>();
+            CalleeHop {
+                hop: i + 1,
+                callees,
+            }
+        })
+        .collect();
+    let returned: usize = hops.iter().map(|h| h.callees.len()).sum();
+    let next_action = omitted_next_action(mix.inferred_omitted);
+    Ok(AgentCalleesResponse {
+        status: AgentStatus::Ok,
+        answer: format!(
+            "{total} callee(s) within {depth} hop(s) of '{}'.{}",
+            target.qualified_name,
+            omitted_note(mix.inferred_omitted)
+        ),
+        function: query.to_owned(),
+        branch: branch.to_owned(),
+        depth,
+        symbol: Some(to_candidate(&target)),
+        candidates: Vec::new(),
+        hops,
+        coverage: Coverage {
+            total,
+            returned,
+            truncated: returned < total,
+            confidence_mix: mix,
+        },
+        next_action,
+    })
+}
+
+fn ambiguity_next_action(tool: &str) -> String {
+    format!(
+        "Repeat {tool} with one candidate's qualified_name, or its node id when qualified names are identical."
+    )
+}
+
+fn omitted_next_action(omitted: usize) -> Option<String> {
+    (omitted > 0).then(|| {
+        "Repeat with include_inferred=true to see unverified name-only edges; do not treat the visible set as complete."
+            .to_owned()
+    })
+}
+
+/// Sentence appended to an answer that was rewritten for an unverified tree,
+/// so hidden name-only edges are never silently dropped from the message.
+pub fn omitted_note(omitted: usize) -> String {
+    if omitted == 0 {
+        String::new()
+    } else {
+        format!(
+            " {omitted} name-only (inferred) edge(s) omitted; pass include_inferred to see them."
+        )
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PathStep {
+    pub symbol: String,
+    /// Same as `symbol`; kept so clients of the pre-GCX-7 response still parse.
+    pub name: String,
+    /// Same as `line`; kept for the same reason.
+    pub start_line: u32,
+    pub qualified_name: String,
+    pub kind: String,
+    pub file: String,
+    pub line: u32,
+    /// Confidence of the call edge that reaches this step; absent for the start.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentTracePathResponse {
+    pub status: AgentStatus,
+    pub answer: String,
+    pub from: String,
+    pub to: String,
+    pub branch: String,
+    pub found: bool,
+    /// A traversal bound stopped the search: `found: false` is then
+    /// "not found within the bound", not "no path".
+    pub truncated: bool,
+    pub hops: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub candidates: Vec<SymbolCandidate>,
+    pub path: Vec<PathStep>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_action: Option<String>,
+}
+
+/// Shortest call path between exactly two resolved symbols. Both endpoints go
+/// through `resolve_symbol`, so an ambiguous or unknown name returns
+/// candidates instead of traversing, and traversal is by node ID so same-named
+/// symbols in different modules never merge into a fabricated path.
+pub fn trace_path<S: GraphStore + ?Sized>(
+    store: &S,
+    branch: &str,
+    from: &str,
+    to: &str,
+    options: AgentQueryOptions,
+) -> Result<AgentTracePathResponse> {
+    let respond =
+        |status, answer: String, candidates, path: Vec<PathStep>, next: Option<String>| {
+            AgentTracePathResponse {
+                status,
+                answer,
+                from: from.to_owned(),
+                to: to.to_owned(),
+                branch: branch.to_owned(),
+                found: !path.is_empty(),
+                truncated: false,
+                hops: path.len().saturating_sub(1),
+                candidates,
+                path,
+                next_action: next,
+            }
+        };
+
+    let mut endpoints = Vec::with_capacity(2);
+    for (role, query) in [("from", from), ("to", to)] {
+        match resolve_symbol(store, branch, query)? {
+            Resolution::Exact(node) => endpoints.push(*node),
+            Resolution::Ambiguous(nodes) => {
+                let total = nodes.len();
+                return Ok(respond(
+                    AgentStatus::Ambiguous,
+                    format!(
+                        "`{role}` '{query}' matches {total} code symbols; choose a qualified symbol before tracing."
+                    ),
+                    candidate_head(nodes, 5),
+                    Vec::new(),
+                    Some(ambiguity_next_action(&format!("trace_path as `{role}`"))),
+                ));
+            }
+            Resolution::NotFound(nodes) => {
+                return Ok(respond(
+                    AgentStatus::NotFound,
+                    format!("No exact code symbol matching `{role}` '{query}' was found."),
+                    candidate_head(nodes, 5),
+                    Vec::new(),
+                    Some("Use search_code to find the exact qualified symbol.".to_owned()),
+                ));
+            }
+        }
+    }
+    let (start, end) = (&endpoints[0], &endpoints[1]);
+    let (start_id, end_id) = (start.id.as_str(), end.id.as_str());
+
+    let outcome = store.trace_path_by_id(branch, &start_id, &end_id, options.include_inferred)?;
+    if outcome.truncated {
+        let mut response = respond(
+            AgentStatus::Ok,
+            format!(
+                "Search incomplete: the traversal bound was reached before '{}' could be connected to '{}'; this is not evidence that no path exists.",
+                start.qualified_name, end.qualified_name
+            ),
+            Vec::new(),
+            Vec::new(),
+            Some(
+                "Narrow the endpoints (use qualified names or node ids closer together) or trace from an intermediate symbol."
+                    .to_owned(),
+            ),
+        );
+        response.truncated = true;
+        return Ok(response);
+    }
+    let path = outcome.path;
+    if path.is_empty() {
+        let max = gitcortex_core::store::TRACE_PATH_MAX_HOPS;
+        let (answer, next) = if options.include_inferred {
+            (
+                format!(
+                    "No call path from '{}' to '{}' within {max} hops.",
+                    start.qualified_name, end.qualified_name
+                ),
+                None,
+            )
+        } else {
+            (
+                format!(
+                    "No resolved call path from '{}' to '{}' within {max} hops (name-only edges excluded).",
+                    start.qualified_name, end.qualified_name
+                ),
+                Some(
+                    "Repeat with include_inferred to also follow unverified name-only call edges."
+                        .to_owned(),
+                ),
+            )
+        };
+        return Ok(respond(
+            AgentStatus::Ok,
+            answer,
+            Vec::new(),
+            Vec::new(),
+            next,
+        ));
+    }
+
+    let steps: Vec<PathStep> = path
+        .into_iter()
+        .enumerate()
+        .map(|(i, (node, confidence))| PathStep {
+            symbol: node.name.clone(),
+            name: node.name.clone(),
+            start_line: node.span.start_line,
+            qualified_name: node.qualified_name.clone(),
+            kind: node.kind.to_string(),
+            file: node.file.display().to_string(),
+            line: node.span.start_line,
+            confidence: (i > 0).then(|| confidence.to_string()),
+        })
+        .collect();
+    let answer = format!(
+        "{} hop(s) from '{}' to '{}'.",
+        steps.len() - 1,
+        start.qualified_name,
+        end.qualified_name
+    );
+    Ok(respond(AgentStatus::Ok, answer, Vec::new(), steps, None))
 }
 
 /// Rank relation evidence so cross-file production dependents appear before
@@ -824,8 +1265,9 @@ fn diversify_relation_evidence(bucket: &mut Vec<RelationEvidence>, target_file: 
         return;
     }
     bucket.sort_by(|a, b| {
-        a.is_test
-            .cmp(&b.is_test)
+        (a.confidence == "inferred")
+            .cmp(&(b.confidence == "inferred"))
+            .then_with(|| a.is_test.cmp(&b.is_test))
             .then_with(|| (a.file == target_file).cmp(&(b.file == target_file)))
             .then_with(|| {
                 confidence_label_rank(&a.confidence).cmp(&confidence_label_rank(&b.confidence))
@@ -835,10 +1277,12 @@ fn diversify_relation_evidence(bucket: &mut Vec<RelationEvidence>, target_file: 
             .then_with(|| a.line.cmp(&b.line))
     });
 
-    let mut tiers: [Vec<Vec<RelationEvidence>>; 4] = Default::default();
-    let mut file_indices: [HashMap<String, usize>; 4] = Default::default();
+    let mut tiers: [Vec<Vec<RelationEvidence>>; 8] = Default::default();
+    let mut file_indices: [HashMap<String, usize>; 8] = Default::default();
     for item in bucket.drain(..) {
-        let tier = usize::from(item.is_test) * 2 + usize::from(item.file == target_file);
+        let tier = usize::from(item.confidence == "inferred") * 4
+            + usize::from(item.is_test) * 2
+            + usize::from(item.file == target_file);
         if let Some(&idx) = file_indices[tier].get(&item.file) {
             tiers[tier][idx].push(item);
         } else {
@@ -875,8 +1319,9 @@ fn rank_subgraph_evidence(
     limit: usize,
 ) -> Vec<RelationEvidence> {
     evidence.sort_by(|a, b| {
-        relation_rank(&a.relation)
-            .cmp(&relation_rank(&b.relation))
+        (a.confidence == "inferred")
+            .cmp(&(b.confidence == "inferred"))
+            .then_with(|| relation_rank(&a.relation).cmp(&relation_rank(&b.relation)))
             .then_with(|| a.is_test.cmp(&b.is_test))
             .then_with(|| {
                 confidence_label_rank(&a.confidence).cmp(&confidence_label_rank(&b.confidence))
@@ -896,6 +1341,7 @@ fn rank_subgraph_evidence(
             .filter_map(|(idx, item)| item.as_ref().map(|item| (idx, item)))
             .min_by_key(|(idx, item)| {
                 (
+                    item.confidence == "inferred",
                     item.is_test,
                     relation_rank(&item.relation),
                     per_file.get(&item.file).copied().unwrap_or(0),
@@ -923,10 +1369,12 @@ fn diversify_caller_evidence(bucket: &mut Vec<CallerEvidence>, target_file: &str
         return;
     }
 
-    let mut tiers: [Vec<Vec<CallerEvidence>>; 4] = Default::default();
-    let mut file_indices: [HashMap<String, usize>; 4] = Default::default();
+    let mut tiers: [Vec<Vec<CallerEvidence>>; 8] = Default::default();
+    let mut file_indices: [HashMap<String, usize>; 8] = Default::default();
     for item in bucket.drain(..) {
-        let tier = usize::from(item.is_test) * 2 + usize::from(item.file == target_file);
+        let tier = usize::from(item.confidence == "inferred") * 4
+            + usize::from(item.is_test) * 2
+            + usize::from(item.file == target_file);
         if let Some(&idx) = file_indices[tier].get(&item.file) {
             tiers[tier][idx].push(item);
         } else {
@@ -1044,6 +1492,15 @@ fn resolve_symbol<S: GraphStore + ?Sized>(
     query: &str,
 ) -> Result<Resolution> {
     let query = query.trim();
+    // A node ID (as returned in `candidates`) is the one selector that stays
+    // unambiguous when several symbols share a qualified name.
+    if let Ok(node_id) = gitcortex_core::graph::NodeId::try_from(query) {
+        let mut by_id = store.get_nodes_by_ids(branch, &[node_id.as_str()])?;
+        by_id.retain(is_code_node);
+        if let Some(node) = by_id.pop() {
+            return Ok(Resolution::Exact(Box::new(node)));
+        }
+    }
     let mut exact = store.lookup_symbol(branch, query, false)?;
     exact.retain(is_code_node);
 
@@ -1061,11 +1518,16 @@ fn resolve_symbol<S: GraphStore + ?Sized>(
     // qualified-name match here should win outright rather than being
     // treated as one candidate among short-name matches.
     if query.contains("::") || query.contains('.') {
-        let qualified: Vec<Node> = searched
-            .iter()
-            .filter(|node| node.qualified_name.eq_ignore_ascii_case(query))
-            .cloned()
+        // `search_nodes` is capped and substring-ranked, so an exact qualified
+        // name can fall outside it; the exact short-name lookup cannot.
+        let leaf = query.rsplit(['.', ':']).next().unwrap_or(query);
+        let mut qualified: Vec<Node> = store
+            .lookup_symbol(branch, leaf, false)?
+            .into_iter()
+            .chain(searched.iter().cloned())
+            .filter(|node| is_code_node(node) && node.qualified_name.eq_ignore_ascii_case(query))
             .collect();
+        dedup_nodes(&mut qualified);
         if qualified.len() == 1 {
             return Ok(Resolution::Exact(Box::new(qualified[0].clone())));
         }
@@ -1127,6 +1589,54 @@ fn candidate_rank(node: &Node) -> (u8, u8) {
         Visibility::Private => 2,
     };
     (test, visibility)
+}
+
+/// Sorts one hop strongest-first and drops rows already held at equal or
+/// stronger confidence. A node first reached by a name-only edge stays
+/// eligible for a later verified edge; only first-time nodes extend the
+/// frontier. Returns the next frontier.
+fn collect_hop(
+    target_id: &str,
+    pairs: &mut Vec<(Node, EdgeConfidence)>,
+    best: &mut HashMap<String, EdgeConfidence>,
+    visited: &mut HashSet<String>,
+    omitted: &mut HashSet<String>,
+    include_inferred: bool,
+) -> Vec<String> {
+    pairs.sort_by(rank_callers);
+    let mut next = Vec::new();
+    pairs.retain(|(node, confidence)| {
+        let id = node.id.as_str();
+        if id == target_id {
+            return false;
+        }
+        if *confidence == EdgeConfidence::Inferred && !include_inferred {
+            omitted.insert(id);
+            return false;
+        }
+        if best
+            .get(&id)
+            .is_some_and(|held| confidence_rank(held) <= confidence_rank(confidence))
+        {
+            return false;
+        }
+        best.insert(id.clone(), *confidence);
+        if visited.insert(id.clone()) {
+            next.push(id);
+        }
+        true
+    });
+    next
+}
+
+/// Drops earlier name-only rows whose node later gained a verified edge.
+fn retain_strongest(
+    hops: &mut [Vec<(Node, EdgeConfidence)>],
+    best: &HashMap<String, EdgeConfidence>,
+) {
+    for pairs in hops {
+        pairs.retain(|(node, confidence)| best.get(&node.id.as_str()) == Some(confidence));
+    }
 }
 
 fn rank_callers(
@@ -1786,6 +2296,7 @@ mod tests {
                     extracted: 1,
                     resolved: 0,
                     inferred: 54,
+                    inferred_omitted: 0,
                 },
             },
             next_action: None,
@@ -2022,22 +2533,24 @@ mod tests {
             mk("crates/printer/src/json.rs", "a", "resolved", false),
             mk("crates/printer/src/json.rs", "b", "resolved", false),
             mk("crates/printer/src/json.rs", "c", "resolved", false),
+            mk("crates/printer/src/text.rs", "d", "resolved", false),
             mk("crates/core/search.rs", "run", "inferred", false),
             mk("tests/search_test.rs", "t1", "resolved", true),
         ];
         diversify_relation_evidence(&mut bucket, "crates/searcher/src/mod.rs");
         let files: Vec<&str> = bucket.iter().map(|e| e.file.as_str()).collect();
-        // Cross-file production files get one slot each before json.rs repeats;
-        // same-file production follows cross-file production; tests come last.
+        // Non-inferred evidence always precedes inferred; within it, cross-file
+        // production comes before same-file production, then tests.
         assert_eq!(
             files,
             vec![
                 "crates/printer/src/json.rs",
-                "crates/core/search.rs",
+                "crates/printer/src/text.rs",
                 "crates/printer/src/json.rs",
                 "crates/printer/src/json.rs",
                 "crates/searcher/src/mod.rs",
                 "tests/search_test.rs",
+                "crates/core/search.rs",
             ]
         );
     }
@@ -2122,7 +2635,7 @@ mod tests {
     }
 
     #[test]
-    fn diversify_caller_evidence_prioritizes_cross_file_and_spreads_files() {
+    fn diversify_caller_evidence_ranks_inferred_last_then_spreads_files() {
         let mk = |file: &str, sym: &str, confidence: &str, is_test: bool| CallerEvidence {
             hop: 1,
             symbol: sym.to_owned(),
@@ -2162,11 +2675,11 @@ mod tests {
         assert_eq!(
             files,
             vec![
+                "django/db/models/query.py",
+                "django/db/models/query.py",
                 "django/contrib/admin/filters.py",
                 "django/contrib/admin/options.py",
                 "django/contrib/admin/filters.py",
-                "django/db/models/query.py",
-                "django/db/models/query.py",
                 "tests/queries/tests.py",
             ]
         );

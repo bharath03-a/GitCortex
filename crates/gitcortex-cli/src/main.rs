@@ -239,6 +239,9 @@ pub enum QueryCmd {
         /// Global response budget used by agent-json output.
         #[arg(long, default_value_t = 600)]
         budget_tokens: usize,
+        /// Include name-only (inferred) edges, excluded by default.
+        #[arg(long)]
+        include_inferred: bool,
         #[arg(long, value_enum, default_value_t = AgentOutputFormat::Text)]
         format: AgentOutputFormat,
         #[arg(long, default_value_t = default_branch())]
@@ -259,6 +262,9 @@ pub enum QueryCmd {
         /// Global response budget used by agent-json output.
         #[arg(long, default_value_t = 800)]
         budget_tokens: usize,
+        /// Include name-only (inferred) edges, excluded by default.
+        #[arg(long)]
+        include_inferred: bool,
         #[arg(long, value_enum, default_value_t = AgentOutputFormat::Text)]
         format: AgentOutputFormat,
         #[arg(long, default_value_t = default_branch())]
@@ -269,6 +275,9 @@ pub enum QueryCmd {
         name: String,
         #[arg(long, default_value_t = 1)]
         depth: u8,
+        /// Include name-only (inferred) edges, excluded by default.
+        #[arg(long)]
+        include_inferred: bool,
         #[arg(long, default_value_t = default_branch())]
         branch: String,
     },
@@ -280,8 +289,12 @@ pub enum QueryCmd {
     },
     /// Find the shortest call path between two functions (max 6 hops).
     TracePath {
+        /// Short or exact qualified name; ambiguous names return candidates.
         from: String,
         to: String,
+        /// Include name-only (inferred) edges, excluded by default.
+        #[arg(long)]
+        include_inferred: bool,
         #[arg(long, value_enum, default_value_t = AgentOutputFormat::Text)]
         format: AgentOutputFormat,
         #[arg(long, default_value_t = default_branch())]
