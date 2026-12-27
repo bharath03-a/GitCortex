@@ -322,6 +322,9 @@ pub enum QueryCmd {
         /// Global response budget used by agent-json output.
         #[arg(long, default_value_t = 400)]
         budget_tokens: usize,
+        /// Also traverse name-only (inferred) edges.
+        #[arg(long)]
+        include_inferred: bool,
         #[arg(long, value_enum, default_value_t = AgentOutputFormat::Text)]
         format: AgentOutputFormat,
         #[arg(long, default_value_t = default_branch())]

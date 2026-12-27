@@ -252,7 +252,7 @@ def build_client():
         AgentQueryOptions {
             limit: 20,
             budget_tokens: 1200,
-            ..Default::default()
+            include_inferred: true,
         },
     )
     .expect("get_subgraph");
@@ -299,7 +299,7 @@ def build_client():
         AgentQueryOptions {
             limit: 100,
             budget_tokens: 4000,
-            ..Default::default()
+            include_inferred: true,
         },
     )
     .expect("get_subgraph");

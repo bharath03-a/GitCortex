@@ -1290,7 +1290,7 @@ fn agent_subgraph_returns_compact_relation_digest() {
         AgentQueryOptions {
             limit: 10,
             budget_tokens: 400,
-            ..Default::default()
+            include_inferred: true,
         },
     )
     .expect("agent get_subgraph");

@@ -187,6 +187,8 @@ pub struct GetSubgraphParams {
     /// Max ranked direct-relation evidence rows (default 20, capped at 100).
     /// Coverage still reports the full neighborhood and direct-relation totals.
     pub limit: Option<usize>,
+    /// Also traverse name-only (inferred) edges. Default false.
+    pub include_inferred: Option<bool>,
     pub branch: Option<String>,
 }
 

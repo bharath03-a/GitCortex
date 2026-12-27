@@ -10,7 +10,7 @@ use gitcortex_core::{
     error::{GitCortexError, Result},
     graph::Node,
     schema::{EdgeConfidence, EdgeKind, NodeKind, Visibility},
-    store::GraphStore,
+    store::{GraphStore, SubGraph},
 };
 use gitcortex_indexer::parser::MAX_BODY_BYTES;
 use serde::Serialize;
@@ -117,6 +117,7 @@ pub struct NeighborhoodCoverage {
     pub direct_relations: usize,
     pub returned: usize,
     pub truncated: bool,
+    pub confidence_mix: ConfidenceMix,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -550,6 +551,7 @@ pub fn get_subgraph<S: GraphStore + ?Sized>(
                     direct_relations: 0,
                     returned: 0,
                     truncated: false,
+                    confidence_mix: ConfidenceMix::default(),
                 },
                 next_action: Some(
                     ambiguity_next_action("get_subgraph"),
@@ -575,23 +577,33 @@ pub fn get_subgraph<S: GraphStore + ?Sized>(
                     direct_relations: 0,
                     returned: 0,
                     truncated: false,
+                    confidence_mix: ConfidenceMix::default(),
                 },
                 next_action: Some("Use search_code to find the exact qualified symbol.".to_owned()),
             });
         }
     };
 
-    let graph = store.get_subgraph_by_id(branch, &target.id.as_str(), depth, direction)?;
+    let mut graph = store.get_subgraph_by_id(branch, &target.id.as_str(), depth, direction)?;
+    let target_id = target.id.as_str();
+    let inferred_omitted = if options.include_inferred {
+        0
+    } else {
+        drop_inferred(&mut graph, &target_id, depth, direction)
+    };
     let by_id: HashMap<String, &Node> = graph
         .nodes
         .iter()
         .filter(|node| is_code_node(node))
         .map(|node| (node.id.as_str(), node))
         .collect();
-    let target_id = target.id.as_str();
     let mut evidence = Vec::new();
     let mut seen = HashSet::new();
     let mut counts = std::collections::BTreeMap::new();
+    let mut mix = ConfidenceMix {
+        inferred_omitted,
+        ..Default::default()
+    };
 
     // Strongest confidence first, so a parallel verified edge is never shadowed.
     let mut ordered: Vec<&gitcortex_core::graph::Edge> = graph.edges.iter().collect();
@@ -617,6 +629,11 @@ pub fn get_subgraph<S: GraphStore + ?Sized>(
             continue;
         }
         *counts.entry(relation.to_owned()).or_insert(0) += 1;
+        match edge.confidence {
+            EdgeConfidence::Extracted => mix.extracted += 1,
+            EdgeConfidence::Resolved => mix.resolved += 1,
+            EdgeConfidence::Inferred => mix.inferred += 1,
+        }
         evidence.push(RelationEvidence {
             relation: relation.to_owned(),
             direction: edge_direction.to_owned(),
@@ -636,14 +653,15 @@ pub fn get_subgraph<S: GraphStore + ?Sized>(
         .map(|(relation, count)| format!("{relation}={count}"))
         .collect::<Vec<_>>()
         .join(", ");
+    let omitted_note = omitted_note(inferred_omitted);
     let answer = if count_summary.is_empty() {
         format!(
-            "'{}' has no direct relationships in the selected direction.",
+            "'{}' has no direct relationships in the selected direction.{omitted_note}",
             target.qualified_name
         )
     } else {
         format!(
-            "Direct relationships for '{}': {count_summary}.",
+            "Direct relationships for '{}': {count_summary}.{omitted_note}",
             target.qualified_name
         )
     };
@@ -665,11 +683,54 @@ pub fn get_subgraph<S: GraphStore + ?Sized>(
             direct_relations,
             returned: 0,
             truncated: false,
+            confidence_mix: mix,
         },
-        next_action: None,
+        next_action: omitted_next_action(inferred_omitted),
     };
     apply_subgraph_budget(&mut response, options.budget_tokens);
     Ok(response)
+}
+
+/// Restrict `graph` to what verified edges alone reach from `seed_id`, so a
+/// node behind a name-only edge is not listed either. Returns how many
+/// name-only relationships that walk declined to follow.
+fn drop_inferred(graph: &mut SubGraph, seed_id: &str, depth: u8, direction: &str) -> usize {
+    let mut reached = HashSet::from([seed_id.to_owned()]);
+    let mut frontier = reached.clone();
+    let mut verified = HashSet::new();
+    let mut hidden = HashSet::new();
+    for _ in 0..depth {
+        let mut next = HashSet::new();
+        for edge in &graph.edges {
+            let (src, dst) = (edge.src.as_str(), edge.dst.as_str());
+            let out = direction != "in" && frontier.contains(&src);
+            let inward = direction != "out" && frontier.contains(&dst);
+            if !out && !inward {
+                continue;
+            }
+            let key = (src.clone(), dst.clone(), edge.kind.to_string());
+            if edge.confidence == EdgeConfidence::Inferred {
+                hidden.insert(key);
+                continue;
+            }
+            verified.insert(key);
+            for (followed, other) in [(out, dst), (inward, src)] {
+                if followed && reached.insert(other.clone()) {
+                    next.insert(other);
+                }
+            }
+        }
+        frontier = next;
+    }
+    graph
+        .nodes
+        .retain(|node| reached.contains(&node.id.as_str()));
+    graph.edges.retain(|edge| {
+        edge.confidence != EdgeConfidence::Inferred
+            && reached.contains(&edge.src.as_str())
+            && reached.contains(&edge.dst.as_str())
+    });
+    hidden.difference(&verified).count()
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2362,6 +2423,7 @@ mod tests {
                 direct_relations: 21,
                 returned: 0,
                 truncated: false,
+                confidence_mix: ConfidenceMix::default(),
             },
             next_action: None,
         };

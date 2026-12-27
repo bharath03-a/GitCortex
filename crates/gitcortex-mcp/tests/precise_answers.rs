@@ -508,6 +508,7 @@ fn get_subgraph_ranks_inferred_last() {
         "out",
         AgentQueryOptions {
             limit: 3,
+            include_inferred: true,
             ..Default::default()
         },
     )
@@ -542,29 +543,87 @@ fn get_subgraph_keeps_strongest_parallel_edge_in_either_order() {
     let _l = KUZU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for inferred_first in [true, false] {
         let (_t, store) = parallel_edge_store(inferred_first);
-        let r = agent::get_subgraph(
-            &store,
-            "main",
-            "orchestrate",
-            1,
-            "out",
-            AgentQueryOptions {
-                limit: 100,
-                ..Default::default()
-            },
-        )
-        .expect("subgraph");
-        let one: Vec<_> = r
-            .evidence
-            .iter()
-            .filter(|e| e.symbol == "real_step_one")
-            .collect();
-        assert_eq!(one.len(), 1, "inferred_first={inferred_first} {one:?}");
-        assert_eq!(
-            one[0].confidence, "extracted",
-            "inferred_first={inferred_first}"
+        for include_inferred in [false, true] {
+            let r = subgraph(&store, "orchestrate", 1, include_inferred);
+            let one: Vec<_> = r
+                .evidence
+                .iter()
+                .filter(|e| e.symbol == "real_step_one")
+                .collect();
+            assert_eq!(one.len(), 1, "inferred_first={inferred_first} {one:?}");
+            assert_eq!(
+                one[0].confidence, "extracted",
+                "inferred_first={inferred_first} include={include_inferred}"
+            );
+        }
+    }
+}
+
+fn subgraph(
+    store: &KuzuGraphStore,
+    seed: &str,
+    depth: u8,
+    include_inferred: bool,
+) -> agent::AgentSubgraphResponse {
+    agent::get_subgraph(
+        store,
+        "main",
+        seed,
+        depth,
+        "out",
+        AgentQueryOptions {
+            limit: 100,
+            budget_tokens: 4000,
+            include_inferred,
+        },
+    )
+    .expect("subgraph")
+}
+
+#[test]
+fn get_subgraph_excludes_inferred_by_default_and_reports_it() {
+    let _l = KUZU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_t, store) = noise_store();
+    let strict = subgraph(&store, "orchestrate", 1, false);
+    let loose = subgraph(&store, "orchestrate", 1, true);
+
+    assert!(strict.evidence.iter().all(|e| e.confidence != "inferred"));
+    assert!(loose.evidence.iter().any(|e| e.confidence == "inferred"));
+    let hidden = strict.coverage.confidence_mix.inferred_omitted;
+    assert_eq!(hidden, loose.coverage.confidence_mix.inferred);
+    assert!(hidden > 0);
+    assert!(
+        strict.answer.contains("include_inferred"),
+        "{}",
+        strict.answer
+    );
+    let next = strict.next_action.clone().expect("next_action");
+    assert!(next.contains("include_inferred"), "{next}");
+    assert_eq!(loose.coverage.confidence_mix.inferred_omitted, 0);
+    assert!(loose.next_action.is_none(), "{:?}", loose.next_action);
+
+    for row in &strict.evidence {
+        assert!(
+            loose.evidence.iter().any(|l| l.relation == row.relation
+                && l.qualified_name == row.qualified_name
+                && l.confidence == row.confidence),
+            "flag-on result is missing {row:?}"
         );
     }
+}
+
+#[test]
+fn get_subgraph_does_not_traverse_inferred_edges() {
+    let _l = KUZU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_t, mut store) = chain_store();
+    add_edge(&mut store, "f0", "f3", EdgeConfidence::Inferred, 1);
+    let strict = subgraph(&store, "f0", 2, false);
+    let loose = subgraph(&store, "f0", 2, true);
+    // f0, f1, f2 are verified; f3 and f4 hang off the inferred shortcut.
+    assert_eq!(strict.coverage.graph_nodes, 3, "{strict:?}");
+    assert_eq!(strict.coverage.graph_edges, 2, "{strict:?}");
+    assert_eq!(strict.coverage.confidence_mix.inferred_omitted, 1);
+    assert_eq!(loose.coverage.graph_nodes, 5, "{loose:?}");
 }
 
 #[test]

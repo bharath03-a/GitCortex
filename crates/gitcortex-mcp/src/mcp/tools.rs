@@ -1431,7 +1431,8 @@ impl GitCortexServer {
         short names return qualified candidates without traversal. Evidence is ranked into \
         callers/callees/type/import relation buckets with total coverage counts; raw graph \
         arrays are intentionally omitted. Direction='out' downstream, 'in' upstream, or \
-        'both' (default); depth defaults to 1. ONE successful call is sufficient."
+        'both' (default); depth defaults to 1. Name-only (inferred) edges are neither shown nor \
+        traversed unless include_inferred=true. ONE successful call is sufficient."
     )]
     fn get_subgraph(&self, Parameters(p): Parameters<GetSubgraphParams>) -> CallToolResult {
         let branch = self.resolve_branch(p.branch.as_deref());
@@ -1444,7 +1445,7 @@ impl GitCortexServer {
         let options = super::agent::AgentQueryOptions {
             limit: p.limit.unwrap_or(20),
             budget_tokens: self.response_budget.min(800),
-            ..Default::default()
+            include_inferred: p.include_inferred.unwrap_or(false),
         };
         match super::agent::get_subgraph(
             &*store,
@@ -1965,6 +1966,7 @@ impl GitCortexServer {
                     .get("limit")
                     .and_then(|v| v.as_u64())
                     .map(|n| n as usize),
+                include_inferred: p.params.get("include_inferred").and_then(|v| v.as_bool()),
                 branch: branch_val,
             })),
             "search_code" => self.search_code(Parameters(SearchCodeParams {
