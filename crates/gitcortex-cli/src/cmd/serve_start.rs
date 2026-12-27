@@ -24,17 +24,12 @@ pub enum Ownership {
     AlreadyServed,
 }
 
-/// Whether a daemon, which indexes commits itself, accepts connections.
-pub fn daemon_answers(repo_root: &Path) -> bool {
-    let socket = gitcortex_mcp::mcp::server::daemon_socket_path(repo_root);
-    std::os::unix::net::UnixStream::connect(socket).is_ok()
-}
-
 /// Wait out short-lived graph owners instead of failing the editor's connect.
 pub fn wait_for_repository(repo_root: &Path) -> Result<Ownership> {
+    let socket = gitcortex_mcp::mcp::server::daemon_socket_path(repo_root);
     let deadline = Instant::now() + LOCK_WAIT;
     loop {
-        if daemon_answers(repo_root) {
+        if std::os::unix::net::UnixStream::connect(&socket).is_ok() {
             return Ok(Ownership::AlreadyServed);
         }
         if RepositoryLock::try_acquire(repo_root)?.is_some() || Instant::now() >= deadline {

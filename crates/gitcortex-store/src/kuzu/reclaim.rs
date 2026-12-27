@@ -150,7 +150,8 @@ impl Attempt {
     }
 
     fn skip(&self, now: u64, payload: &Payload) -> Option<ReclaimSkip> {
-        if self.payload.as_ref() == Some(payload) {
+        // Versions that recorded no size also used a higher savings limit.
+        if self.baseline.is_some() && self.payload.as_ref() == Some(payload) {
             return Some(ReclaimSkip::Unchanged);
         }
         // A timestamp from the future must not suppress attempts indefinitely.
@@ -537,7 +538,13 @@ mod tests {
         fs::write(&marker, br#"{"at":7,"payload":null}"#).unwrap();
         let old = Attempt::read(&marker).unwrap().unwrap();
         assert!(old.cooldown && old.baseline.is_none());
-        assert!(old.has_grown(&payload(dir.path()).unwrap()));
+        let current = payload(dir.path()).unwrap();
+        assert!(old.has_grown(&current));
+        let finished = Attempt {
+            payload: Some(payload(dir.path()).unwrap()),
+            ..old
+        };
+        assert_eq!(finished.skip(7 + COOLDOWN_SECS, &current), None);
 
         fs::write(&marker, b"{").unwrap();
         assert_eq!(Attempt::read(&marker).unwrap(), None);

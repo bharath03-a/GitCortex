@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use gitcortex_core::store::GraphStore;
@@ -6,7 +6,9 @@ use gitcortex_indexer::{IncrementalIndexer, INDEX_DERIVATION_VERSION};
 use gitcortex_mcp::mcp::branch_gc::{prune_stale_branches, GitKeepState};
 use gitcortex_store::{branch as store_branch, kuzu::KuzuGraphStore, meta};
 
-use crate::cmd::{auto_compact, export, init::helpers::repo_root, serve_lock, serve_start};
+use crate::cmd::{auto_compact, export, init::helpers::repo_root, serve_lock};
+
+const DAEMON_ANSWER_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Git inventory for a due branch GC. Taken before the store is opened so a
 /// stalled Git never holds the repository lock.
@@ -75,7 +77,7 @@ pub fn run(branch_switch: bool) -> Result<()> {
     if serve_lock::is_active(&repo_root)? {
         // Any other owner will not index this commit.
         anyhow::ensure!(
-            serve_start::daemon_answers(&repo_root),
+            daemon_answers(&repo_root)?,
             "the graph store is in use ({}); the next hook indexes this commit",
             store_branch::repository_lock_owner(&repo_root)
         );
@@ -89,6 +91,15 @@ pub fn run(branch_switch: bool) -> Result<()> {
     index_head(&repo_root, branch_switch)?;
     auto_compact::run(&repo_root);
     Ok(())
+}
+
+fn daemon_answers(repo_root: &std::path::Path) -> Result<bool> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("failed to build tokio runtime")?;
+    let answers = gitcortex_mcp::mcp::server::daemon_answers(repo_root, DAEMON_ANSWER_TIMEOUT);
+    Ok(runtime.block_on(answers))
 }
 
 fn index_head(repo_root: &std::path::Path, branch_switch: bool) -> Result<()> {
