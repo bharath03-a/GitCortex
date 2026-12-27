@@ -95,6 +95,18 @@ impl SwapFiles {
         remove_file(&self.discard_db)
     }
 
+    /// Leave a placeholder where an unfinished swap has its staged graph.
+    pub fn mark_unfinished(&self) -> Result<()> {
+        if self.numbered {
+            fs::create_dir_all(&self.staging)?;
+            let placeholder = self.staging.join("graph.kuzu");
+            File::create(&placeholder)?.sync_all()?;
+            sync_dir(&self.staging)?;
+            sync_parent(&self.staging)?;
+        }
+        Ok(())
+    }
+
     pub fn remove_staging(&self) -> Result<()> {
         if self.numbered {
             remove_dir(&self.staging)?;
