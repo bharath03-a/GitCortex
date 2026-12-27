@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use gitcortex_core::{
     error::{GitCortexError, Result},
     graph::Node,
-    schema::{EdgeConfidence, EdgeKind, NodeKind, Visibility},
+    schema::{EdgeConfidence, EdgeKind, Visibility},
     store::GraphStore,
 };
 use gitcortex_indexer::parser::MAX_BODY_BYTES;
@@ -117,6 +117,7 @@ pub struct NeighborhoodCoverage {
     pub direct_relations: usize,
     pub returned: usize,
     pub truncated: bool,
+    pub confidence_mix: ConfidenceMix,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -550,6 +551,7 @@ pub fn get_subgraph<S: GraphStore + ?Sized>(
                     direct_relations: 0,
                     returned: 0,
                     truncated: false,
+                    confidence_mix: ConfidenceMix::default(),
                 },
                 next_action: Some(
                     ambiguity_next_action("get_subgraph"),
@@ -575,23 +577,33 @@ pub fn get_subgraph<S: GraphStore + ?Sized>(
                     direct_relations: 0,
                     returned: 0,
                     truncated: false,
+                    confidence_mix: ConfidenceMix::default(),
                 },
                 next_action: Some("Use search_code to find the exact qualified symbol.".to_owned()),
             });
         }
     };
 
-    let graph = store.get_subgraph_by_id(branch, &target.id.as_str(), depth, direction)?;
+    let target_id = target.id.as_str();
+    let (graph, inferred_omitted) = if options.include_inferred {
+        let graph = store.get_subgraph_by_id(branch, &target_id, depth, direction)?;
+        (graph, 0)
+    } else {
+        store.verified_subgraph_by_id(branch, &target_id, depth, direction)?
+    };
     let by_id: HashMap<String, &Node> = graph
         .nodes
         .iter()
         .filter(|node| is_code_node(node))
         .map(|node| (node.id.as_str(), node))
         .collect();
-    let target_id = target.id.as_str();
     let mut evidence = Vec::new();
     let mut seen = HashSet::new();
     let mut counts = std::collections::BTreeMap::new();
+    let mut mix = ConfidenceMix {
+        inferred_omitted,
+        ..Default::default()
+    };
 
     // Strongest confidence first, so a parallel verified edge is never shadowed.
     let mut ordered: Vec<&gitcortex_core::graph::Edge> = graph.edges.iter().collect();
@@ -617,6 +629,11 @@ pub fn get_subgraph<S: GraphStore + ?Sized>(
             continue;
         }
         *counts.entry(relation.to_owned()).or_insert(0) += 1;
+        match edge.confidence {
+            EdgeConfidence::Extracted => mix.extracted += 1,
+            EdgeConfidence::Resolved => mix.resolved += 1,
+            EdgeConfidence::Inferred => mix.inferred += 1,
+        }
         evidence.push(RelationEvidence {
             relation: relation.to_owned(),
             direction: edge_direction.to_owned(),
@@ -636,14 +653,15 @@ pub fn get_subgraph<S: GraphStore + ?Sized>(
         .map(|(relation, count)| format!("{relation}={count}"))
         .collect::<Vec<_>>()
         .join(", ");
+    let omitted_note = omitted_note(inferred_omitted);
     let answer = if count_summary.is_empty() {
         format!(
-            "'{}' has no direct relationships in the selected direction.",
+            "'{}' has no direct relationships in the selected direction.{omitted_note}",
             target.qualified_name
         )
     } else {
         format!(
-            "Direct relationships for '{}': {count_summary}.",
+            "Direct relationships for '{}': {count_summary}.{omitted_note}",
             target.qualified_name
         )
     };
@@ -665,8 +683,9 @@ pub fn get_subgraph<S: GraphStore + ?Sized>(
             direct_relations,
             returned: 0,
             truncated: false,
+            confidence_mix: mix,
         },
-        next_action: None,
+        next_action: omitted_next_action(inferred_omitted),
     };
     apply_subgraph_budget(&mut response, options.budget_tokens);
     Ok(response)
@@ -1554,10 +1573,7 @@ fn resolve_symbol<S: GraphStore + ?Sized>(
 }
 
 fn is_code_node(node: &Node) -> bool {
-    !matches!(
-        node.kind,
-        NodeKind::Section | NodeKind::File | NodeKind::Folder | NodeKind::Module
-    )
+    node.kind.is_code()
 }
 
 fn dedup_nodes(nodes: &mut Vec<Node>) {
@@ -2060,6 +2076,7 @@ fn apply_budget(response: &mut AgentCallersResponse, budget_tokens: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gitcortex_core::schema::NodeKind;
 
     #[test]
     fn context_budget_drops_inline_body_before_evidence() {
@@ -2362,6 +2379,7 @@ mod tests {
                 direct_relations: 21,
                 returned: 0,
                 truncated: false,
+                confidence_mix: ConfidenceMix::default(),
             },
             next_action: None,
         };

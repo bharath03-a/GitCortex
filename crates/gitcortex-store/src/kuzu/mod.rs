@@ -13,8 +13,8 @@ use gitcortex_core::{
     },
     schema::{EdgeConfidence, EdgeKind, NodeKind, SCHEMA_VERSION},
     store::{
-        AttributeFilter, CallSite, CallersDeep, GraphStats, GraphStore, SubGraph, SymbolContext,
-        TypeHierarchy,
+        count_unverified, AttributeFilter, CallSite, CallersDeep, GraphStats, GraphStore, SubGraph,
+        SymbolContext, TypeHierarchy,
     },
 };
 use kuzu::{Connection, Database, LogicalType, SystemConfig, Value};
@@ -2555,6 +2555,145 @@ impl KuzuGraphStore {
     }
 }
 
+impl KuzuGraphStore {
+    /// Breadth-first walk from one node ID. Also returns the IDs whose edges
+    /// were followed. `verified_only` never reads across a name-only edge.
+    fn walk_subgraph(
+        &self,
+        branch: &str,
+        seed_id: &str,
+        depth: u8,
+        direction: &str,
+        verified_only: bool,
+    ) -> Result<(SubGraph, Vec<String>)> {
+        // A missing confidence reads as extracted (`EdgeConfidence::from_label`).
+        let verified = if verified_only {
+            " AND (e.confidence IS NULL OR e.confidence <> 'inferred')"
+        } else {
+            ""
+        };
+        self.ensure_branch(branch)?;
+        let depth = depth.min(5);
+        let nt = db_schema::node_table(branch);
+        let et = db_schema::edge_table(branch);
+        let seed_esc = esc(seed_id);
+        let conn = self.conn()?;
+        let mut seed_result = conn
+            .query(&format!(
+                "MATCH (n:{nt}) WHERE n.id = '{seed_esc}' RETURN {NODE_COLS} LIMIT 1"
+            ))
+            .map_err(|e| GitCortexError::Store(e.to_string()))?;
+        let seed_nodes = rows_to_nodes(&mut seed_result)?;
+        if seed_nodes.is_empty() {
+            let empty = SubGraph {
+                nodes: Vec::new(),
+                edges: Vec::new(),
+            };
+            return Ok((empty, Vec::new()));
+        }
+
+        let mut all_node_ids = HashSet::new();
+        let mut all_nodes = Vec::new();
+        for node in seed_nodes {
+            all_node_ids.insert(node.id.as_str());
+            all_nodes.push(node);
+        }
+        let mut frontier = vec![seed_id.to_owned()];
+        let mut expanded = Vec::new();
+
+        for _ in 0..depth {
+            let mut next = Vec::new();
+            for id in &frontier {
+                let id_esc = esc(id);
+                if direction == "out" || direction == "both" {
+                    let conn2 = self.conn()?;
+                    let mut result = conn2
+                        .query(&format!(
+                            "MATCH (seed:{nt})-[e:{et}]->(n:{nt}) \
+                             WHERE seed.id = '{id_esc}'{verified} RETURN {NODE_COLS}"
+                        ))
+                        .map_err(|e| GitCortexError::Store(e.to_string()))?;
+                    for node in rows_to_nodes(&mut result)? {
+                        let node_id = node.id.as_str();
+                        if all_node_ids.insert(node_id.clone()) {
+                            next.push(node_id);
+                            all_nodes.push(node);
+                        }
+                    }
+                }
+                if direction == "in" || direction == "both" {
+                    let conn3 = self.conn()?;
+                    let mut result = conn3
+                        .query(&format!(
+                            "MATCH (n:{nt})-[e:{et}]->(seed:{nt}) \
+                             WHERE seed.id = '{id_esc}'{verified} RETURN {NODE_COLS}"
+                        ))
+                        .map_err(|e| GitCortexError::Store(e.to_string()))?;
+                    for node in rows_to_nodes(&mut result)? {
+                        let node_id = node.id.as_str();
+                        if all_node_ids.insert(node_id.clone()) {
+                            next.push(node_id);
+                            all_nodes.push(node);
+                        }
+                    }
+                }
+            }
+            expanded.append(&mut frontier);
+            if next.is_empty() {
+                break;
+            }
+            frontier = next;
+        }
+
+        let ids = all_node_ids
+            .iter()
+            .map(|id| format!("'{}'", esc(id)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let edges = self.query_edges(
+            branch,
+            &format!("s.id IN [{ids}] AND d.id IN [{ids}]{verified}"),
+        )?;
+        let graph = SubGraph {
+            nodes: all_nodes,
+            edges,
+        };
+        Ok((graph, expanded))
+    }
+
+    /// Edges `(s)-[e]->(d)` matching a trusted Cypher `filter`.
+    fn query_edges(&self, branch: &str, filter: &str) -> Result<Vec<Edge>> {
+        let nt = db_schema::node_table(branch);
+        let et = db_schema::edge_table(branch);
+        let conn = self.conn()?;
+        let result = conn
+            .query(&format!(
+                "MATCH (s:{nt})-[e:{et}]->(d:{nt}) WHERE {filter} \
+                 RETURN s.id, d.id, e.kind, e.line, e.confidence"
+            ))
+            .map_err(|e| GitCortexError::Store(e.to_string()))?;
+        let mut edges = Vec::new();
+        for row in result {
+            let src = str_val(&row[0])?;
+            let dst = str_val(&row[1])?;
+            let kind = str_val(&row[2])?;
+            edges.push(Edge {
+                src: NodeId::try_from(src.as_str())
+                    .map_err(|e| GitCortexError::Store(format!("bad src id: {e}")))?,
+                dst: NodeId::try_from(dst.as_str())
+                    .map_err(|e| GitCortexError::Store(format!("bad dst id: {e}")))?,
+                kind: edge_kind_from_str(&kind),
+                line: i64_val(&row[3])
+                    .ok()
+                    .filter(|line| *line >= 0)
+                    .map(|line| line as u32),
+                confidence: EdgeConfidence::from_label(&str_val(&row[4]).unwrap_or_default()),
+            });
+        }
+        Ok(edges)
+    }
+}
+
 impl GraphStore for KuzuGraphStore {
     // ── Write path ────────────────────────────────────────────────────────────
 
@@ -3745,112 +3884,50 @@ impl GraphStore for KuzuGraphStore {
         depth: u8,
         direction: &str,
     ) -> Result<SubGraph> {
-        self.ensure_branch(branch)?;
-        let depth = depth.min(5);
-        let nt = db_schema::node_table(branch);
-        let et = db_schema::edge_table(branch);
-        let seed_esc = esc(seed_id);
-        let conn = self.conn()?;
-        let mut seed_result = conn
-            .query(&format!(
-                "MATCH (n:{nt}) WHERE n.id = '{seed_esc}' RETURN {NODE_COLS} LIMIT 1"
-            ))
-            .map_err(|e| GitCortexError::Store(e.to_string()))?;
-        let seed_nodes = rows_to_nodes(&mut seed_result)?;
-        if seed_nodes.is_empty() {
-            return Ok(SubGraph {
-                nodes: Vec::new(),
-                edges: Vec::new(),
-            });
-        }
+        Ok(self
+            .walk_subgraph(branch, seed_id, depth, direction, false)?
+            .0)
+    }
 
-        let mut all_node_ids = HashSet::new();
-        let mut all_nodes = Vec::new();
-        for node in seed_nodes {
-            all_node_ids.insert(node.id.as_str());
-            all_nodes.push(node);
+    fn verified_subgraph_by_id(
+        &self,
+        branch: &str,
+        seed_id: &str,
+        depth: u8,
+        direction: &str,
+    ) -> Result<(SubGraph, usize)> {
+        let (graph, expanded) = self.walk_subgraph(branch, seed_id, depth, direction, true)?;
+        if expanded.is_empty() {
+            return Ok((graph, 0));
         }
-        let mut frontier = vec![seed_id.to_owned()];
-
-        for _ in 0..depth {
-            let mut next = Vec::new();
-            for id in &frontier {
-                let id_esc = esc(id);
-                if direction == "out" || direction == "both" {
-                    let conn2 = self.conn()?;
-                    let mut result = conn2
-                        .query(&format!(
-                            "MATCH (seed:{nt})-[:{et}]->(n:{nt}) \
-                             WHERE seed.id = '{id_esc}' RETURN {NODE_COLS}"
-                        ))
-                        .map_err(|e| GitCortexError::Store(e.to_string()))?;
-                    for node in rows_to_nodes(&mut result)? {
-                        let node_id = node.id.as_str();
-                        if all_node_ids.insert(node_id.clone()) {
-                            next.push(node_id);
-                            all_nodes.push(node);
-                        }
-                    }
-                }
-                if direction == "in" || direction == "both" {
-                    let conn3 = self.conn()?;
-                    let mut result = conn3
-                        .query(&format!(
-                            "MATCH (n:{nt})-[:{et}]->(seed:{nt}) \
-                             WHERE seed.id = '{id_esc}' RETURN {NODE_COLS}"
-                        ))
-                        .map_err(|e| GitCortexError::Store(e.to_string()))?;
-                    for node in rows_to_nodes(&mut result)? {
-                        let node_id = node.id.as_str();
-                        if all_node_ids.insert(node_id.clone()) {
-                            next.push(node_id);
-                            all_nodes.push(node);
-                        }
-                    }
-                }
-            }
-            if next.is_empty() {
-                break;
-            }
-            frontier = next;
+        let list = |ids: &[String]| {
+            ids.iter()
+                .map(|id| format!("'{}'", esc(id)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let reached: Vec<String> = graph.nodes.iter().map(|node| node.id.as_str()).collect();
+        let (expanded, reached) = (list(&expanded), list(&reached));
+        let mut touching = vec![format!("(s.id IN [{reached}] AND d.id IN [{reached}])")];
+        if direction != "in" {
+            touching.push(format!("s.id IN [{expanded}]"));
         }
-
-        let ids = all_node_ids
-            .iter()
-            .map(|id| format!("'{}'", esc(id)))
-            .collect::<Vec<_>>()
+        if direction != "out" {
+            touching.push(format!("d.id IN [{expanded}]"));
+        }
+        let non_code = NodeKind::NON_CODE
+            .map(|kind| format!("'{kind}'"))
             .join(", ");
-        let conn4 = self.conn()?;
-        let result = conn4
-            .query(&format!(
-                "MATCH (s:{nt})-[e:{et}]->(d:{nt}) \
-                 WHERE s.id IN [{ids}] AND d.id IN [{ids}] \
-                 RETURN s.id, d.id, e.kind, e.line, e.confidence"
-            ))
-            .map_err(|e| GitCortexError::Store(e.to_string()))?;
-        let mut edges = Vec::new();
-        for row in result {
-            let src = str_val(&row[0])?;
-            let dst = str_val(&row[1])?;
-            let kind = str_val(&row[2])?;
-            edges.push(Edge {
-                src: NodeId::try_from(src.as_str())
-                    .map_err(|e| GitCortexError::Store(format!("bad src id: {e}")))?,
-                dst: NodeId::try_from(dst.as_str())
-                    .map_err(|e| GitCortexError::Store(format!("bad dst id: {e}")))?,
-                kind: edge_kind_from_str(&kind),
-                line: i64_val(&row[3])
-                    .ok()
-                    .filter(|line| *line >= 0)
-                    .map(|line| line as u32),
-                confidence: EdgeConfidence::from_label(&str_val(&row[4]).unwrap_or_default()),
-            });
-        }
-
-        Ok(SubGraph {
-            nodes: all_nodes,
-            edges,
-        })
+        let hidden = self.query_edges(
+            branch,
+            &format!(
+                "e.confidence = 'inferred' AND NOT s.kind IN [{non_code}] \
+                 AND NOT d.kind IN [{non_code}] AND ({})",
+                touching.join(" OR ")
+            ),
+        )?;
+        let omitted = count_unverified(hidden, &graph.edges);
+        Ok((graph, omitted))
     }
 
     fn get_neighborhood_by_id(

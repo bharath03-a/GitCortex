@@ -401,3 +401,81 @@ async fn protocol_refuses_interrupted_mutation_in_both_tool_modes() {
         service.cancel().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn protocol_get_subgraph_include_inferred_reaches_both_tool_modes() {
+    let _kuzu_guard = KUZU_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-b", "main"]);
+    std::fs::write(
+        root.join("app.py"),
+        "class A:\n    def smear(self): return 1\n\nclass B:\n    def smear(self): return 2\n\ndef helper():\n    return 1\n\ndef orchestrate(obj):\n    return obj.smear() + helper()\n",
+    )
+    .unwrap();
+    git(root, &["add", "app.py"]);
+    git(
+        root,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-m",
+            "seed",
+        ],
+    );
+    let head = git(root, &["rev-parse", "HEAD"]);
+    let mut store = KuzuGraphStore::open(root).unwrap();
+    gitcortex_mcp::mcp::tree_jobs::apply_tree_index(root, &mut store, "main", &head).unwrap();
+    drop(store);
+
+    for compact in [false, true] {
+        let server = GitCortexServer::new_with_mode(root, compact).unwrap();
+        let (server_io, client_io) = tokio::io::duplex(65536);
+        let task = tokio::spawn(async move { server.serve(server_io).await.unwrap() });
+        let client = ().serve(client_io).await.unwrap();
+        let service = task.await.unwrap();
+
+        for include_inferred in [None, Some(true)] {
+            let mut params = json!({"seed_name": "orchestrate", "direction": "out"});
+            if let Some(flag) = include_inferred {
+                params["include_inferred"] = json!(flag);
+            }
+            let (name, arguments) = if compact {
+                ("gcx", json!({"action": "get_subgraph", "params": params}))
+            } else {
+                ("get_subgraph", params)
+            };
+            let result = client
+                .call_tool(
+                    CallToolRequestParams::new(name)
+                        .with_arguments(arguments.as_object().unwrap().clone()),
+                )
+                .await
+                .unwrap();
+            let data = result.structured_content.expect("structured_content");
+            let inferred = data["evidence"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|row| row["confidence"] == "inferred")
+                .count();
+            let omitted = data["coverage"]["confidence_mix"]["inferred_omitted"]
+                .as_u64()
+                .unwrap_or(0);
+            if include_inferred.is_some() {
+                assert!(inferred > 0, "compact={compact}: {data}");
+                assert_eq!(omitted, 0, "compact={compact}: {data}");
+            } else {
+                assert_eq!(inferred, 0, "compact={compact}: {data}");
+                assert!(omitted > 0, "compact={compact}: {data}");
+                let next = data["next_action"].as_str().unwrap_or_default();
+                assert!(next.contains("include_inferred"), "{data}");
+            }
+        }
+        client.cancel().await.unwrap();
+        service.cancel().await.unwrap();
+    }
+}

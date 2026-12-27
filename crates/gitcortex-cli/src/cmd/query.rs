@@ -236,6 +236,7 @@ pub fn run(cmd: QueryCmd) -> Result<()> {
             direction,
             limit,
             budget_tokens,
+            include_inferred,
             format,
             branch,
         } => {
@@ -248,7 +249,7 @@ pub fn run(cmd: QueryCmd) -> Result<()> {
                 gitcortex_mcp::mcp::agent::AgentQueryOptions {
                     limit,
                     budget_tokens,
-                    ..Default::default()
+                    include_inferred,
                 },
             )?;
             match format {

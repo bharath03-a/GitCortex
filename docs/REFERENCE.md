@@ -431,7 +431,7 @@ gcx query find-unused --kind struct --branch feat/cleanup
 #### gcx query get-subgraph
 
 ```
-gcx query get-subgraph <NAME> [--depth <1-5>] [--direction <in|out|both>] [--limit <N>] [--budget-tokens <N>] [--format <text|agent-json>] [--branch <BRANCH>]
+gcx query get-subgraph <NAME> [--depth <1-5>] [--direction <in|out|both>] [--limit <N>] [--budget-tokens <N>] [--include-inferred] [--format <text|agent-json>] [--branch <BRANCH>]
 ```
 
 Return all nodes and edges within N hops of a seed symbol.
@@ -442,6 +442,7 @@ Return all nodes and edges within N hops of a seed symbol.
 | `--direction` | `both` | `in` (ancestors), `out` (descendants), `both` |
 | `--limit` | `20` | Maximum nodes returned |
 | `--budget-tokens` | `400` | Global response budget used by `agent-json` output |
+| `--include-inferred` | off | Also show and traverse name-only (inferred) edges |
 | `--format` | `text` | `text` or `agent-json` |
 
 ```bash
@@ -1383,6 +1384,7 @@ Return the neighbourhood subgraph centred on a seed symbol.
 | `depth` | `integer` | no | `1` | Hops to expand (1–5). Depth 2+ on high-degree nodes can return large graphs — raise deliberately. |
 | `direction` | `string` | no | `"both"` | `"in"` (ancestors/callers), `"out"` (descendants/callees), `"both"` |
 | `limit` | `integer` | no | `30` | Max nodes returned (capped at 200). Edges are filtered to the kept node set. |
+| `include_inferred` | `boolean` | no | `false` | Also show and traverse name-only (inferred) edges. When off, nodes reachable only through them are absent, and `coverage.confidence_mix.inferred_omitted` and `next_action` report the omission. |
 | `branch` | `string` | no | current | — |
 
 **Returns:** `{ seed, depth, direction, node_count, edge_count, returned_nodes, returned_edges, truncated, nodes[], edges[] }`.

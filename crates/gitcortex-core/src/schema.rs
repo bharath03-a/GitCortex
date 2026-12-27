@@ -38,6 +38,20 @@ pub enum NodeKind {
     Route,
 }
 
+impl NodeKind {
+    /// Containers and documentation, as opposed to code symbols.
+    pub const NON_CODE: [NodeKind; 4] = [
+        NodeKind::Section,
+        NodeKind::File,
+        NodeKind::Folder,
+        NodeKind::Module,
+    ];
+
+    pub fn is_code(&self) -> bool {
+        !Self::NON_CODE.contains(self)
+    }
+}
+
 impl std::fmt::Display for NodeKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let s = match self {
