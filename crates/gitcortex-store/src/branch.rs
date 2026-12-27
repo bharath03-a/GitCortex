@@ -1066,7 +1066,12 @@ mod tests {
                 assert!(!pruned.exists());
             }));
         });
-        assert!(RepositoryLock::try_acquire_in(&dir).unwrap().is_none());
+        // Usually `None`. It is `Some(None)` if another test forks while the hook
+        // holds the lock, because the child keeps it until it runs its program.
+        assert!(!matches!(
+            RepositoryLock::try_acquire_in(&dir).unwrap(),
+            Some(Some(_))
+        ));
 
         fs::create_dir(&dir).unwrap();
         let held = RepositoryLock::try_acquire_in(&dir).unwrap().flatten();
