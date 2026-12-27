@@ -31,19 +31,91 @@ use std::fmt::Write;
 use gitcortex_core::{
     error::Result,
     graph::Node,
-    store::{GraphStore, SymbolContext},
+    store::{GraphStore, SymbolContext, SymbolSelection, SymbolView},
 };
 
-/// Markdown wiki rendering for `name` on `branch`.
-/// Returns an `Err` only when the store itself fails; "symbol not found" is
-/// surfaced by the upstream `symbol_context` error.
+use super::agent::{self, AgentStatus, SymbolCandidate};
+
+const CANDIDATE_LIMIT: usize = 5;
+
+#[derive(Debug, Clone)]
+pub struct WikiPage {
+    pub status: AgentStatus,
+    /// The page, or the candidate list when the selector did not resolve.
+    pub markdown: String,
+    pub candidates: Vec<SymbolCandidate>,
+    pub inferred_omitted: usize,
+    pub next_action: Option<String>,
+}
+
+/// Markdown wiki for one symbol, selected by name, qualified name or node ID.
+/// An ambiguous or unknown selector returns candidates instead of a page.
 pub fn render_symbol<S: GraphStore + ?Sized>(
     store: &S,
     branch: &str,
-    name: &str,
-) -> Result<String> {
-    let ctx = store.symbol_context(branch, name)?;
-    Ok(format(ctx))
+    selector: &str,
+    include_inferred: bool,
+) -> Result<WikiPage> {
+    let selection =
+        agent::select_symbol(store, branch, selector, include_inferred, SymbolView::Page)?;
+    Ok(match selection {
+        SymbolSelection::Resolved {
+            context,
+            inferred_omitted,
+        } => {
+            let mut markdown = format(*context);
+            let note = agent::omitted_note(inferred_omitted);
+            if !note.is_empty() {
+                let _ = writeln!(markdown, "_{}_", note.trim_start());
+            }
+            WikiPage {
+                status: AgentStatus::Ok,
+                markdown,
+                candidates: Vec::new(),
+                inferred_omitted,
+                next_action: agent::omitted_next_action(inferred_omitted),
+            }
+        }
+        SymbolSelection::Ambiguous(nodes) => unresolved(
+            AgentStatus::Ambiguous,
+            format!(
+                "'{selector}' matches {} symbols; choose a qualified symbol or node id.",
+                nodes.len()
+            ),
+            agent::candidate_head(nodes, CANDIDATE_LIMIT),
+            agent::ambiguity_next_action("the wiki query (MCP: wiki_symbol)"),
+        ),
+        SymbolSelection::NotFound(nodes) => unresolved(
+            AgentStatus::NotFound,
+            format!("No exact symbol matching '{selector}' was found."),
+            agent::candidate_head(nodes, CANDIDATE_LIMIT),
+            "Use search_code to find the exact qualified symbol.".to_owned(),
+        ),
+    })
+}
+
+fn unresolved(
+    status: AgentStatus,
+    answer: String,
+    candidates: Vec<SymbolCandidate>,
+    next_action: String,
+) -> WikiPage {
+    let mut markdown = format!("{answer}\n\n");
+    for c in &candidates {
+        let _ = writeln!(
+            markdown,
+            "- `{}` ({})  — `{}:{}`  — node id `{}`",
+            c.qualified_name, c.kind, c.file, c.start_line, c.id
+        );
+    }
+    let _ = writeln!(markdown, "\n{next_action}");
+    WikiPage {
+        status,
+        markdown,
+        candidates,
+        inferred_omitted: 0,
+        next_action: Some(next_action),
+    }
 }
 
 fn format(ctx: SymbolContext) -> String {

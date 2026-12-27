@@ -453,10 +453,12 @@ gcx query get-subgraph handle_request --direction out --depth 3
 #### gcx query wiki
 
 ```
-gcx query wiki <NAME> [--branch <BRANCH>]
+gcx query wiki <NAME> [--include-inferred] [--branch <BRANCH>]
 ```
 
 Render a markdown wiki page for a symbol: signature, doc-comment, top callers/callees, cyclomatic complexity.
+
+`NAME` may be a name, qualified name, or node ID. An ambiguous name lists candidates with their node IDs instead of a page, except that a type wins over its own same-named members. Modules, files, folders and doc sections render when no code symbol matches. Name-only (inferred) edges are omitted unless `--include-inferred` is set.
 
 ```bash
 gcx query wiki apply_diff
@@ -1429,10 +1431,11 @@ Render a Markdown wiki page for a symbol.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `name` | `string` | yes | Symbol name (unqualified) |
+| `name` | `string` | yes | Name, qualified name, or node ID |
+| `include_inferred` | `bool` | no | Also list name-only (inferred) neighbors (default `false`) |
 | `branch` | `string` | no | — |
 
-**Returns:** `{ symbol, branch, markdown }`.
+**Returns:** `{ status, symbol, branch, markdown, candidates, coverage, next_action }`. `status` is `ok`, `ambiguous`, or `not_found`; `candidates` carry node IDs.
 
 The Markdown includes: kind + file + line, cyclomatic complexity (for functions/methods), visibility, doc-comment (if any), signature, top callers, top callees.
 

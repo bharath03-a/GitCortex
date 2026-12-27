@@ -338,3 +338,17 @@ fn a_kill_at_any_step_of_restoring_an_older_backup_is_resumed() {
         assert!(!dir.join("compact-7").exists());
     }
 }
+
+#[test]
+fn a_store_killed_while_it_is_wiped_is_never_certified_without_its_wal() {
+    let store = Store::new();
+    let repo_id = store.dir.file_name().unwrap().to_str().unwrap();
+    let points = kill_points(&store.dir, || branch::wipe_repo_data(repo_id).unwrap());
+    assert!(points.len() > 3, "{}", points.len());
+    for point in &points {
+        let [live_db, live_wal] = branch::payload_files_in_dir(point.path());
+        assert!(live_wal.exists() || !point.path().join("main.sha").exists());
+        assert!(live_db.exists() || !live_wal.exists());
+        assert_eq!(recover_dir(point.path()).unwrap(), Recovery::Usable);
+    }
+}

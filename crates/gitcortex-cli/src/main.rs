@@ -332,7 +332,11 @@ pub enum QueryCmd {
     },
     /// Render a wiki-style markdown page for a symbol.
     Wiki {
+        /// Symbol name, qualified name, or node id.
         name: String,
+        /// Include name-only (inferred) edges, excluded by default.
+        #[arg(long)]
+        include_inferred: bool,
         #[arg(long, default_value_t = default_branch())]
         branch: String,
     },

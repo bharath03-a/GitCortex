@@ -1463,6 +1463,8 @@ impl GitCortexServer {
     /// Render a wiki-style markdown summary for a symbol.
     #[tool(
         description = "Use when you need a deep explanation of one symbol. Markdown wiki for a symbol: signature, doc-comment, top callers/callees. \
+        name accepts a name, qualified name or node id; ambiguous names return candidates with ids. \
+        Name-only (inferred) edges are omitted unless include_inferred=true. \
         Use lookup_symbol for a quick definition."
     )]
     fn wiki_symbol(&self, Parameters(p): Parameters<WikiSymbolParams>) -> CallToolResult {
@@ -1473,11 +1475,18 @@ impl GitCortexServer {
                 return CallToolResult::error(vec![ContentBlock::text("store mutex poisoned")])
             }
         };
-        match super::wiki::render_symbol(&*store, &branch, &p.name) {
-            Ok(markdown) => CallToolResult::structured(json!({
+        let include_inferred = p.include_inferred.unwrap_or(false);
+        match super::wiki::render_symbol(&*store, &branch, &p.name, include_inferred) {
+            Ok(page) => CallToolResult::structured(json!({
+                "status": page.status,
                 "symbol": p.name,
                 "branch": branch,
-                "markdown": markdown,
+                "markdown": page.markdown,
+                "candidates": page.candidates,
+                "coverage": {
+                    "confidence_mix": { "inferred_omitted": page.inferred_omitted },
+                },
+                "next_action": page.next_action,
             })),
             Err(e) => CallToolResult::error(vec![ContentBlock::text(format!("wiki failed: {e}"))]),
         }
@@ -2009,6 +2018,7 @@ impl GitCortexServer {
             })),
             "wiki_symbol" => self.wiki_symbol(Parameters(WikiSymbolParams {
                 name: str_field!("name"),
+                include_inferred: p.params.get("include_inferred").and_then(|v| v.as_bool()),
                 branch: branch_val,
             })),
             "trace_path" => self.trace_path(Parameters(TracePathParams {
