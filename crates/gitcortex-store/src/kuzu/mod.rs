@@ -1891,6 +1891,7 @@ pub struct KuzuGraphStore {
     /// Held for the store's lifetime so every in-process Kuzu owner participates
     /// in the same cross-process exclusion protocol.
     _repository_lock: Option<branch::RepositoryLock>,
+    created_graph: bool,
 }
 
 fn busy_lock_message(owner: &str) -> String {
@@ -1946,6 +1947,11 @@ impl KuzuGraphStore {
     pub fn open_for_init(repo_root: &Path) -> Result<Self> {
         let lock = acquire_repository_lock(repo_root, "initialization")?;
         Self::open_with_schema_policy(repo_root, true, Some(lock))
+    }
+
+    /// Whether opening this store created its graph file.
+    pub fn created_graph(&self) -> bool {
+        self.created_graph
     }
 
     /// Storage directory identifier for this open store.
@@ -2149,9 +2155,7 @@ impl KuzuGraphStore {
             std::fs::create_dir_all(parent)?;
         }
 
-        if !db_path.exists() {
-            reclaim::mark_new_graph(&branch::data_dir(&repo_id))?;
-        }
+        let created_graph = !db_path.exists();
         let config = SystemConfig::default().checkpoint_threshold(CHECKPOINT_WAL_BYTES);
         let db = Database::new(&db_path, config).map_err(|error| {
             let detail = error.to_string();
@@ -2192,6 +2196,7 @@ impl KuzuGraphStore {
             trace_max_endpoints: DEFAULT_TRACE_MAX_ENDPOINTS,
             deep_max_seeds: 1_000,
             deep_max_nodes: 50_000,
+            created_graph,
             _repository_lock: repository_lock,
         })
     }

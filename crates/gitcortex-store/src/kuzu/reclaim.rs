@@ -127,9 +127,6 @@ struct Attempt {
     baseline: Option<u64>,
     #[serde(default = "cools_down")]
     cooldown: bool,
-    /// The graph was just created, so its first full index is the baseline.
-    #[serde(default)]
-    new_graph: bool,
 }
 
 fn cools_down() -> bool {
@@ -144,7 +141,6 @@ impl Attempt {
             baseline: Some(allocated_bytes(&payload)),
             payload: Some(payload),
             cooldown: false,
-            new_graph: false,
         }
     }
 
@@ -227,23 +223,12 @@ fn growth_limit(baseline: u64) -> u64 {
     baseline
         .saturating_mul(GROWTH_FACTOR)
         .max(baseline.saturating_add(GROWTH_BYTES))
-        .min(baseline.saturating_add(MAX_GROWTH_BYTES))
+        // A third of a very large graph, which leaves enough savings to compact.
+        .min(baseline.saturating_add(MAX_GROWTH_BYTES.max(baseline / 3)))
 }
 
-/// Record that the graph about to be created has no size to grow from yet.
-pub(super) fn mark_new_graph(dir: &Path) -> Result<()> {
-    Attempt {
-        at: 0,
-        payload: None,
-        baseline: None,
-        cooldown: false,
-        new_graph: true,
-    }
-    .write(&dir.join(ATTEMPT_FILE))
-}
-
-/// Record the size of a graph that was just compacted. Losing it costs at most
-/// one extra compaction.
+/// Record the size of a graph that was just compacted, or created and filled in
+/// one go. Losing it costs at most one extra compaction.
 pub(super) fn record_compacted_size(dir: &Path) {
     let recorded = payload(dir).and_then(|payload| {
         Attempt::settled(meta::now_unix_secs(), payload).write(&dir.join(ATTEMPT_FILE))
@@ -329,6 +314,12 @@ impl KuzuGraphStore {
         Self::reclaim_with_hook(repo_root, MIN_RECLAIM_BYTES, |_| Ok(()))
     }
 
+    /// Take the present graph size as the one growth is measured from. Only
+    /// correct right after an index run that created the graph, once it is closed.
+    pub fn record_new_graph_size(repo_root: &Path) {
+        record_compacted_size(&branch::data_dir(&branch::storage_repo_id(repo_root)));
+    }
+
     /// Compact the graph if it has grown well past its last compacted size. Call
     /// it with the store closed. Usually this only reads file sizes; `on_start`
     /// runs before the slow part.
@@ -343,8 +334,12 @@ impl KuzuGraphStore {
         on_start: impl FnMut(),
     ) -> Result<ReclaimOutcome> {
         let dir = branch::data_dir(&branch::storage_repo_id(repo_root));
-        if let Some(last) = Attempt::read(&dir.join(ATTEMPT_FILE))? {
-            if last.baseline.is_some() && !last.has_grown(&payload(&dir)?) {
+        let live = payload(&dir)?;
+        if live[0].is_some() {
+            if allocated_bytes(&live) < min_reclaim_bytes {
+                return Ok(ReclaimOutcome::Skipped(ReclaimSkip::PayloadTooSmall));
+            }
+            if Attempt::read(&dir.join(ATTEMPT_FILE))?.is_some_and(|last| !last.has_grown(&live)) {
                 return Ok(ReclaimOutcome::Skipped(ReclaimSkip::NotGrown));
             }
         }
@@ -402,14 +397,9 @@ impl KuzuGraphStore {
         let now = meta::now_unix_secs();
         let marker = dir.join(ATTEMPT_FILE);
         let last = Attempt::read(&marker)?;
-        if only_if_grown && live[0].is_some() {
-            if last.as_ref().is_some_and(|last| last.new_graph) {
-                Attempt::settled(now, live).write(&marker)?;
-                return Ok(ReclaimOutcome::Skipped(ReclaimSkip::NotGrown));
-            }
-            if last.as_ref().is_some_and(|last| !last.has_grown(&live)) {
-                return Ok(ReclaimOutcome::Skipped(ReclaimSkip::NotGrown));
-            }
+        let grown = last.as_ref().is_none_or(|last| last.has_grown(&live));
+        if only_if_grown && live[0].is_some() && !grown {
+            return Ok(ReclaimOutcome::Skipped(ReclaimSkip::NotGrown));
         }
         if let Some(reason) = preflight_skip(&dir, &live, now, min_reclaim_bytes, last.as_ref())? {
             return Ok(ReclaimOutcome::Skipped(reason));
@@ -421,7 +411,6 @@ impl KuzuGraphStore {
             payload: None,
             baseline: last.and_then(|last| last.baseline),
             cooldown: true,
-            new_graph: false,
         }
         .write(&marker)?;
         let gate = SwapGate {
@@ -484,7 +473,10 @@ mod tests {
         assert_eq!(growth_limit(MIB), 33 * MIB);
         assert_eq!(growth_limit(16 * MIB), 48 * MIB);
         assert_eq!(growth_limit(25 * MIB), 75 * MIB);
-        assert_eq!(growth_limit(1000 * MIB), 1256 * MIB);
+        assert_eq!(growth_limit(600 * MIB), 856 * MIB);
+        let huge = 3000 * MIB;
+        assert_eq!(growth_limit(huge), 4000 * MIB);
+        assert!(enough_savings(growth_limit(huge), huge, MIN_RECLAIM_BYTES));
     }
 
     #[test]
@@ -544,7 +536,7 @@ mod tests {
         // Written by 0.8.1 and 0.8.2.
         fs::write(&marker, br#"{"at":7,"payload":null}"#).unwrap();
         let old = Attempt::read(&marker).unwrap().unwrap();
-        assert!(old.cooldown && !old.new_graph && old.baseline.is_none());
+        assert!(old.cooldown && old.baseline.is_none());
         assert!(old.has_grown(&payload(dir.path()).unwrap()));
 
         fs::write(&marker, b"{").unwrap();

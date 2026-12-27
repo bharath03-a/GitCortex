@@ -871,8 +871,9 @@ error and leaves the live graph in place.
 
 Git hooks, `gcx init`, `gcx index`, and the editor daemon at startup run the same
 conditional compaction by themselves once the graph has grown to three times its
-last compacted size. That limit is at least 32 MiB and at most 256 MiB above the
-compacted size. Otherwise they only read file sizes. A hook indexes the commit
+last compacted size. That limit is at least 32 MiB above the compacted size, and at
+most 256 MiB or a third above it, whichever is larger. A graph whose compacted
+size was never recorded is compacted once. Otherwise they only read file sizes. A hook indexes the commit
 first and then prints `compacting graph store…`; `git commit` waits a few seconds
 for it. A running daemon does not compact until its next start.
 

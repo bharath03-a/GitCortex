@@ -927,16 +927,17 @@ fn reclaim_if_grown(repo: &TestRepo, min_reclaim_bytes: u64) -> (ReclaimOutcome,
 const NOT_GROWN: ReclaimOutcome = ReclaimOutcome::Skipped(ReclaimSkip::NotGrown);
 
 #[test]
-fn a_new_store_is_measured_and_left_alone_until_it_grows() {
+fn a_store_is_compacted_once_unless_its_size_was_recorded() {
     let repo = TestRepo::new();
     let (repo_id, before) = reclaimable_repo(&repo);
     let live = live_payload_state(&repo_id);
 
-    assert_eq!(reclaim_if_grown(&repo, 1), (NOT_GROWN, false));
+    KuzuGraphStore::record_new_graph_size(repo.root());
     assert_eq!(reclaim_if_grown(&repo, 1), (NOT_GROWN, false));
     assert!(live_payload_state(&repo_id) == live);
 
-    // A store from before sizes were recorded is compacted once.
+    // Written by an earlier version, a daemon or a hook: nothing says that this
+    // size is a compact one.
     fs::remove_file(state_path(&repo_id)).unwrap();
     let (outcome, started) = reclaim_if_grown(&repo, 1);
     assert!(
@@ -952,7 +953,6 @@ fn a_new_store_is_measured_and_left_alone_until_it_grows() {
 fn a_growth_check_waits_for_nothing_and_skips_interrupted_writes() {
     let repo = TestRepo::new();
     let (repo_id, _) = reclaimable_repo(&repo);
-    fs::remove_file(state_path(&repo_id)).unwrap();
     let live = live_payload_state(&repo_id);
     {
         let _lock = RepositoryLock::try_acquire(repo.root())
@@ -978,8 +978,7 @@ fn a_growth_check_waits_for_nothing_and_skips_interrupted_writes() {
 #[test]
 fn manual_compaction_records_the_size_to_grow_from() {
     let repo = TestRepo::new();
-    let (repo_id, _) = reclaimable_repo(&repo);
-    fs::remove_file(state_path(&repo_id)).unwrap();
+    reclaimable_repo(&repo);
     KuzuGraphStore::compact(repo.root()).expect("compact");
     assert_eq!(reclaim_if_grown(&repo, 1), (NOT_GROWN, false));
 }

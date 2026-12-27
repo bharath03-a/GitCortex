@@ -70,3 +70,18 @@ fn a_hook_defers_to_a_daemon_that_answers() {
     let hook = f.run(&["hook"]);
     assert!(hook.status.success(), "{}", message(&hook));
 }
+
+#[test]
+fn only_an_init_that_creates_the_graph_records_its_size() {
+    let f = Fixture::new();
+    let state = f.data.path().join(repo_id(&f)).join("last_storage_reclaim");
+    // Opening the store to read it creates an empty graph.
+    f.run(&["query", "lookup-symbol", "greet"]);
+    f.init();
+    assert!(!state.exists());
+
+    let clean = f.run(&["clean"]);
+    assert!(clean.status.success(), "{}", message(&clean));
+    f.init();
+    assert!(state.exists());
+}
