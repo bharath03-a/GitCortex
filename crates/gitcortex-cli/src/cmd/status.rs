@@ -91,18 +91,23 @@ fn report_status(repo_root: &Path, store: &dyn GraphStore, branch: &str) -> Resu
                 readiness.branch, readiness.next_action
             )))
         }
-        "indexing" | "degraded" => Err(anyhow::Error::new(CliExit::NotReady).context(format!(
-            "index {}{} on branch '{}': {}",
-            readiness.state,
-            readiness
-                .reason
-                .map(|reason| format!(" ({reason})"))
-                .unwrap_or_default(),
-            readiness.branch,
-            readiness.next_action
-        ))),
+        "indexing" | "degraded" => report_not_ready(&readiness),
+        _ if readiness.mutation_unavailable() => report_not_ready(&readiness),
         _ => diagnose_unavailable(repo_root, store, &readiness),
     }
+}
+
+fn report_not_ready(readiness: &gitcortex_mcp::mcp::readiness::IndexReadiness) -> Result<()> {
+    Err(anyhow::Error::new(CliExit::NotReady).context(format!(
+        "index {}{} on branch '{}': {}",
+        readiness.state,
+        readiness
+            .reason
+            .map(|reason| format!(" ({reason})"))
+            .unwrap_or_default(),
+        readiness.branch,
+        readiness.next_action
+    )))
 }
 
 fn diagnose_unavailable(

@@ -311,3 +311,93 @@ async fn protocol_enforces_response_budget_including_index_envelope() {
     client.cancel().await.unwrap();
     service.cancel().await.unwrap();
 }
+
+#[tokio::test]
+async fn protocol_refuses_interrupted_mutation_in_both_tool_modes() {
+    let _kuzu_guard = KUZU_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-b", "main"]);
+    std::fs::write(
+        root.join("lib.rs"),
+        "pub fn callee() {}\npub fn caller() { callee(); }\n",
+    )
+    .unwrap();
+    git(root, &["add", "lib.rs"]);
+    git(
+        root,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-m",
+            "seed",
+        ],
+    );
+    let head = git(root, &["rev-parse", "HEAD"]);
+    let mut store = KuzuGraphStore::open(root).unwrap();
+    gitcortex_mcp::mcp::tree_jobs::apply_tree_index(root, &mut store, "main", &head).unwrap();
+    assert_eq!(store.find_callers("main", "callee").unwrap().len(), 1);
+    store
+        .apply_diff(
+            "main",
+            &gitcortex_core::graph::GraphDiff {
+                removed_files: vec!["lib.rs".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let marker = gitcortex_store::branch::mutation_marker_path(store.repo_id(), "main");
+    std::fs::File::create(marker).unwrap().sync_all().unwrap();
+    drop(store);
+
+    for compact in [true, false] {
+        let server = GitCortexServer::new_with_mode(root, compact).unwrap();
+        let (server_io, client_io) = tokio::io::duplex(65536);
+        let task = tokio::spawn(async move { server.serve(server_io).await.unwrap() });
+        let client = ().serve(client_io).await.unwrap();
+        let service = task.await.unwrap();
+        let call = |action: &str, params: Value| {
+            let (name, args) = if compact {
+                (
+                    "gcx".to_owned(),
+                    json!({"action": action, "params": params}),
+                )
+            } else {
+                (action.to_owned(), params)
+            };
+            CallToolRequestParams::new(name).with_arguments(args.as_object().unwrap().clone())
+        };
+        let result = client
+            .call_tool(call("find_callers", json!({"function_name": "callee"})))
+            .await
+            .unwrap();
+        let data = result.structured_content.unwrap();
+        assert_eq!(result.is_error, Some(true), "{data}");
+        assert_eq!(data["status"], "index_not_ready");
+        assert_eq!(data["index"]["state"], "unavailable");
+        assert!(data["index"]["next_action"]
+            .as_str()
+            .unwrap()
+            .contains("gcx init"));
+        assert_eq!(data["message"], data["index"]["next_action"]);
+        assert!(data.get("evidence").is_none(), "{data}");
+
+        let result = client
+            .call_tool(call("graph_stats", json!({})))
+            .await
+            .unwrap();
+        let data = result.structured_content.unwrap();
+        assert_eq!(data["status"], "index_not_ready");
+        assert_eq!(data["index"]["state"], "unavailable");
+        assert!(data["index"]["next_action"]
+            .as_str()
+            .unwrap()
+            .contains("gcx init"));
+        assert!(data.get("total_edges").is_none(), "{data}");
+        client.cancel().await.unwrap();
+        service.cancel().await.unwrap();
+    }
+}

@@ -215,6 +215,7 @@ fn inventory_classifies_every_known_entry() {
         "schema_version",
         "main.sha",
         "main.dirty",
+        "main.mutating",
         "main.overlay",
         "main.ignore",
         "main.epoch",
@@ -260,6 +261,7 @@ fn inventory_classifies_every_known_entry() {
         "schema_version",
         "main.sha",
         "main.dirty",
+        "main.mutating",
         "main.overlay",
         "main.ignore",
         "main.epoch",
@@ -287,7 +289,7 @@ fn inventory_classifies_every_known_entry() {
 
     // Closed snapshot contract: returns only Payload + Durable, never Runtime.
     let snap = inv.snapshot_entries().expect("snapshot entries");
-    assert_eq!(snap.len(), 14);
+    assert_eq!(snap.len(), 15);
     for p in snap {
         let rel = p.strip_prefix(&dir).unwrap();
         assert_ne!(by_rel[rel], EntryClass::Runtime);

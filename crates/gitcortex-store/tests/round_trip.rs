@@ -406,6 +406,13 @@ fn incremental_references_survive_late_write_failure_and_reopen() {
         error.to_string().contains("corrupt mutation epoch"),
         "{error}"
     );
+    assert!(
+        !branch::mutation_marker_path(store.repo_id(), "main").exists(),
+        "the graph committed; only the epoch write failed"
+    );
+    store
+        .list_reference_facts("main")
+        .expect("committed graph stays readable");
     std::fs::remove_file(epoch).expect("remove the injected failure");
 
     for name in ["first_target", "second_target"] {
@@ -722,6 +729,9 @@ fn apply_diff_bumps_mutation_epoch_on_empty_and_incremental_paths() {
         after_bulk > 0,
         "empty-table apply_diff fast path must bump mutation_epoch"
     );
+    assert!(!store
+        .mutation_interrupted("main")
+        .expect("after bulk apply"));
 
     // Second apply hits the incremental path.
     let second = make_node("beta", NodeKind::Function, "src/other.rs", 1);
@@ -741,6 +751,9 @@ fn apply_diff_bumps_mutation_epoch_on_empty_and_incremental_paths() {
         after_inc > after_bulk,
         "incremental apply_diff must advance mutation_epoch ({after_inc} <= {after_bulk})"
     );
+    assert!(!store
+        .mutation_interrupted("main")
+        .expect("after incremental apply"));
 }
 
 #[test]
@@ -1432,7 +1445,7 @@ fn incremental_rename_matches_fresh_full_index() {
 }
 
 #[test]
-fn failed_mid_transaction_apply_leaves_store_writable() {
+fn interrupted_mutation_after_committed_delete_requires_rebuild() {
     let (mut store, dir) = tmp_store();
     let repo_id = branch::repo_id(dir.path());
     let existing = make_node("existing", NodeKind::Function, "src/a.rs", 1);
@@ -1447,21 +1460,49 @@ fn failed_mid_transaction_apply_leaves_store_writable() {
         )
         .expect("seed");
 
-    // Re-adding a stored id without replacing its file violates the primary
-    // key inside the node transaction, after the delete transaction commits.
+    // Delete the anchor, then make the insert transaction fail on a duplicate
+    // primary key. The first transaction has already committed.
     let orphan = make_node("orphan", NodeKind::Function, "src/c.rs", 1);
     store
         .apply_diff(
             "main",
             &GraphDiff {
+                removed_files: vec![anchor.file.clone()],
                 added_nodes: vec![orphan.clone(), existing.clone()],
                 ..Default::default()
             },
         )
         .expect_err("duplicate primary key must fail");
+    let err = store
+        .lookup_symbol("main", "anchor", false)
+        .expect_err("must refuse to read the partially applied graph");
+    assert!(err.to_string().contains("gcx init"), "{err}");
+    drop(store);
+
+    let mut store = KuzuGraphStore::open_for_init(dir.path()).expect("reopen");
+    assert!(store.lookup_symbol("main", "anchor", false).is_err());
+    assert!(store.lookup_symbol("MAIN", "anchor", false).is_err());
+    assert!(store.apply_diff("main", &GraphDiff::default()).is_err());
+    assert!(store
+        .prune_branches(&|_| false)
+        .expect("branch GC")
+        .dropped
+        .is_empty());
+    store
+        .rebuild_interrupted_graph(
+            "main",
+            &GraphDiff {
+                added_nodes: vec![existing, anchor.clone()],
+                ..Default::default()
+            },
+        )
+        .expect("explicit rebuild");
+    assert!(!store
+        .mutation_interrupted("main")
+        .expect("read mutation marker"));
     assert!(store
         .lookup_symbol("main", "orphan", false)
-        .expect("read after failure")
+        .expect("read after recovery")
         .is_empty());
 
     for round in 0..2 {

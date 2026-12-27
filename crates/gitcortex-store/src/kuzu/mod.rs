@@ -388,6 +388,7 @@ fn rows_to_edges(result: kuzu::QueryResult) -> Result<Vec<Edge>> {
 /// Bulk-load a fresh branch's nodes, reconciled edges, and raw reference facts
 /// via CSV `COPY`. Stages CSVs in a unique temp dir, loads them, then removes
 /// the dir. See [`bulk`] for the rationale.
+#[allow(clippy::too_many_arguments)]
 fn bulk_apply(
     conn: &Connection,
     nt: &str,
@@ -396,6 +397,7 @@ fn bulk_apply(
     nodes: &[Node],
     edges: &[Edge],
     refs: &[RawReference],
+    written: &std::sync::atomic::AtomicBool,
 ) -> Result<()> {
     // Unique staging dir per call: pid + nanos + a process-wide atomic counter,
     // so concurrent `apply_diff`s (e.g. parallel tests in one binary) never
@@ -420,6 +422,7 @@ fn bulk_apply(
             nodes: nt,
             edges: et,
             refs: rt,
+            written,
         },
         &stage,
         nodes,
@@ -1219,6 +1222,15 @@ fn clear_resolved_references(w: &Writer, nt: &str, et: &str, facts: &[RawReferen
 #[cfg(test)]
 thread_local! {
     static FAIL_RECONCILE_AFTER_CLEAR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAULT_POINT: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn injected_fault(point: &str) -> Result<()> {
+    if FAULT_POINT.with(std::cell::Cell::get) == Some(point) {
+        return Err(GitCortexError::Store(format!("injected fault at {point}")));
+    }
+    Ok(())
 }
 
 fn reconcile_reference_facts(
@@ -1318,6 +1330,7 @@ fn apply_incremental(
         nodes: nt,
         edges: et,
         refs: rt,
+        written,
     } = tables;
     let replaced_files: HashSet<String> = diff
         .removed_files
@@ -1443,6 +1456,8 @@ fn apply_incremental(
     // can produce NULL for the last STRING column in newly created nodes.
     // Splitting into separate transactions avoids this.
     w.begin("begin delete transaction")?;
+    #[cfg(test)]
+    injected_fault("after_tx1_begin")?;
 
     if !skip_reference_work {
         for chunk in replaced_files
@@ -1581,6 +1596,7 @@ fn apply_incremental(
         )?;
     }
 
+    written.store(true, std::sync::atomic::Ordering::SeqCst);
     w.commit("commit deletes")?;
 
     // Build a remap table: for each Folder node in the diff, if a folder at
@@ -1941,6 +1957,7 @@ impl KuzuGraphStore {
     /// Check the complete set of branch tables without creating missing ones.
     /// Compare exact physical names, including the branch sanitization suffix.
     pub fn has_branch_tables(&self, branch: &str) -> Result<bool> {
+        self.check_graph_readable(branch)?;
         let tables = compact::list_all_table_names(&self.conn()?)?;
         Ok(tables.contains(&db_schema::node_table(branch))
             && tables.contains(&db_schema::edge_table(branch))
@@ -1950,6 +1967,7 @@ impl KuzuGraphStore {
     /// Read the source paths represented in an existing graph without creating
     /// tables or loading definition bodies into memory.
     pub fn indexed_source_paths(&self, branch: &str) -> Result<Vec<std::path::PathBuf>> {
+        self.check_graph_readable(branch)?;
         let nt = db_schema::node_table(branch);
         let conn = self.conn()?;
         let mut rows = conn
@@ -1988,7 +2006,10 @@ impl KuzuGraphStore {
         let mut dropped = Vec::new();
         let mut kept = 0usize;
         for entry in &entries {
-            if entry.kind == branch::BranchKind::Commit || keep(entry) {
+            if entry.kind == branch::BranchKind::Commit
+                || keep(entry)
+                || self.mutation_interrupted(&entry.name)?
+            {
                 kept += 1;
             } else {
                 dropped.push(entry.name.clone());
@@ -2034,15 +2055,16 @@ impl KuzuGraphStore {
         let mut dropped = Vec::new();
         let mut dropped_reference_tables = Vec::new();
 
-        // Each drop is crash-consistent on its own: the `.sha` claim goes
-        // first and the registry entry last, so an interrupted run never
-        // leaves a branch that reads as indexed without tables, and a rerun
-        // finds and finishes any half-dropped entry.
+        // Interrupted graphs require explicit recovery.
         for entry in entries {
-            if entry.kind == branch::BranchKind::Commit || keep(&entry) {
+            if entry.kind == branch::BranchKind::Commit
+                || keep(&entry)
+                || self.mutation_interrupted(&entry.name)?
+            {
                 kept += 1;
                 continue;
             }
+            branch::begin_graph_mutation(&self.repo_id, &entry.name, false)?;
             remove_if_exists(&dir.join(format!("{}.sha", entry.key)))?;
             if let Ok(mut set) = self.schema_ensured.write() {
                 set.remove(&entry.key.to_ascii_lowercase());
@@ -2060,6 +2082,7 @@ impl KuzuGraphStore {
             ] {
                 remove_if_exists(&sidecar)?;
             }
+            branch::finish_graph_mutation(&self.repo_id, &entry.name)?;
             registry.retain(|e| e.key != entry.key);
             crate::meta::write_branch_registry(&self.repo_id, &registry)?;
             if let Ok(mut set) = self.registered_branches.write() {
@@ -2188,7 +2211,20 @@ impl KuzuGraphStore {
             .map_err(|e| GitCortexError::Store(format!("open connection: {e}")))
     }
 
+    /// Refuse access to a graph with an unfinished mutation.
+    pub fn check_graph_readable(&self, branch: &str) -> Result<()> {
+        if self.mutation_interrupted(branch)? {
+            return Err(branch::interrupted_mutation_error(branch));
+        }
+        Ok(())
+    }
+
     fn ensure_branch(&self, branch: &str) -> Result<()> {
+        self.check_graph_readable(branch)?;
+        self.ensure_branch_tables(branch)
+    }
+
+    fn ensure_branch_tables(&self, branch: &str) -> Result<()> {
         let key = branch::sanitize(branch);
         let schema_key = key.to_ascii_lowercase();
         let ensured = self
@@ -2216,31 +2252,21 @@ impl KuzuGraphStore {
         }
         Ok(())
     }
-}
 
-/// Rolls back the writer if `apply_incremental` unwinds mid-transaction.
-struct RecoverOnUnwind<'a, 'db>(&'a Writer<'db>);
-
-impl Drop for RecoverOnUnwind<'_, '_> {
-    fn drop(&mut self) {
-        self.0.recover_after_error();
-    }
-}
-
-// ── GraphStore impl ───────────────────────────────────────────────────────────
-
-impl GraphStore for KuzuGraphStore {
-    // ── Write path ────────────────────────────────────────────────────────────
-
-    fn apply_diff(&mut self, branch: &str, diff: &GraphDiff) -> Result<()> {
-        if diff.is_empty() {
-            return Ok(());
-        }
-
+    /// `written` is raised before the first statement that can persist rows; a
+    /// failure while it is still false leaves the graph untouched.
+    fn apply_diff_inner(
+        &mut self,
+        branch: &str,
+        diff: &GraphDiff,
+        written: &std::sync::atomic::AtomicBool,
+    ) -> Result<()> {
         // A broken writer may still hold Kuzu's single write transaction, which
-        // would block the DDL in ensure_branch.
+        // would block the DDL in ensure_branch_tables.
         self.replace_broken_writer()?;
-        self.ensure_branch(branch)?;
+        self.ensure_branch_tables(branch)?;
+        #[cfg(test)]
+        injected_fault("before_write")?;
         let nt = db_schema::node_table(branch);
         let et = db_schema::edge_table(branch);
         let rt = db_schema::reference_table(branch);
@@ -2305,6 +2331,7 @@ impl GraphStore for KuzuGraphStore {
                     &diff.added_nodes,
                     &reconciled_edges,
                     &unique_refs,
+                    written,
                 )?;
             } else {
                 let affected_names = diff
@@ -2331,11 +2358,11 @@ impl GraphStore for KuzuGraphStore {
                     &diff.added_nodes,
                     &diff.added_edges,
                     &[],
+                    written,
                 )?;
                 persist_reference_facts(&fresh, &rt, &new_reference_facts)?;
                 reconcile_reference_names(&fresh, &nt, &et, &rt, &affected_names)?;
             }
-            branch::bump_mutation_epoch(&self.repo_id, branch)?;
             drop(fresh);
             self.reference_tables_empty
                 .insert(reference_table_key, refs_empty && !has_new_facts);
@@ -2351,6 +2378,7 @@ impl GraphStore for KuzuGraphStore {
                     nodes: &nt,
                     edges: &et,
                     refs: &rt,
+                    written,
                 },
                 diff,
                 skip_reference_work,
@@ -2363,16 +2391,79 @@ impl GraphStore for KuzuGraphStore {
             result
         });
         if applied.is_err() {
+            if self.db.with_dependent(|_, writer| writer.is_broken()) {
+                written.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
             self.replace_broken_writer()?;
         }
         applied?;
 
-        branch::bump_mutation_epoch(&self.repo_id, branch)?;
         if known_empty.is_none() && !has_new_facts {
             self.reference_tables_empty
                 .insert(reference_table_key, refs_empty);
         }
 
+        Ok(())
+    }
+}
+
+/// Rolls back the writer if `apply_incremental` unwinds mid-transaction.
+struct RecoverOnUnwind<'a, 'db>(&'a Writer<'db>);
+
+impl Drop for RecoverOnUnwind<'_, '_> {
+    fn drop(&mut self) {
+        self.0.recover_after_error();
+    }
+}
+
+// ── GraphStore impl ───────────────────────────────────────────────────────────
+
+impl GraphStore for KuzuGraphStore {
+    // ── Write path ────────────────────────────────────────────────────────────
+
+    fn apply_diff(&mut self, branch: &str, diff: &GraphDiff) -> Result<()> {
+        if diff.is_empty() {
+            return self.check_graph_readable(branch);
+        }
+        branch::begin_graph_mutation(&self.repo_id, branch, false)?;
+        let written = std::sync::atomic::AtomicBool::new(false);
+        if let Err(error) = self.apply_diff_inner(branch, diff, &written) {
+            // Only an untouched graph may be released; otherwise it stays
+            // marked until a rebuild.
+            if !written.load(std::sync::atomic::Ordering::SeqCst) {
+                if let Err(clear) = branch::finish_graph_mutation(&self.repo_id, branch) {
+                    tracing::warn!("could not clear mutation marker: {clear}");
+                }
+            }
+            return Err(error);
+        }
+        branch::finish_graph_mutation(&self.repo_id, branch)?;
+        branch::bump_mutation_epoch(&self.repo_id, branch)?;
+        Ok(())
+    }
+
+    fn rebuild_interrupted_graph(&mut self, branch: &str, diff: &GraphDiff) -> Result<()> {
+        branch::begin_graph_mutation(&self.repo_id, branch, true)?;
+        // Replace the prepared writer before dropping its tables.
+        self.db.with_dependent_mut(|db, writer| -> Result<()> {
+            *writer = Writer::persistent(db)?;
+            Ok(())
+        })?;
+        let key = branch::sanitize(branch).to_ascii_lowercase();
+        if let Ok(mut set) = self.schema_ensured.write() {
+            set.remove(&key);
+        }
+        self.reference_tables_empty
+            .remove(&db_schema::reference_table(branch).to_ascii_lowercase());
+        db_schema::drop_branch(&mut self.conn()?, branch)?;
+        if diff.is_empty() {
+            self.ensure_branch_tables(branch)?;
+        } else {
+            let written = std::sync::atomic::AtomicBool::new(true);
+            self.apply_diff_inner(branch, diff, &written)?;
+        }
+        branch::finish_graph_mutation(&self.repo_id, branch)?;
+        branch::bump_mutation_epoch(&self.repo_id, branch)?;
         Ok(())
     }
 
@@ -2503,6 +2594,7 @@ impl GraphStore for KuzuGraphStore {
         function_name: &str,
         depth: u8,
     ) -> Result<CallersDeep> {
+        self.ensure_branch(branch)?;
         let depth = depth.min(5);
         let mut hops: Vec<Vec<Node>> = Vec::new();
         // Track seen node IDs to avoid cycles.
@@ -2775,10 +2867,10 @@ impl GraphStore for KuzuGraphStore {
     }
 
     fn get_nodes_by_ids(&self, branch: &str, ids: &[String]) -> Result<Vec<Node>> {
+        self.ensure_branch(branch)?;
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        self.ensure_branch(branch)?;
         let nt = db_schema::node_table(branch);
         let conn = self.conn()?;
         let id_list = ids
@@ -2927,6 +3019,7 @@ impl GraphStore for KuzuGraphStore {
     }
 
     fn find_callees(&self, branch: &str, function_name: &str, depth: u8) -> Result<CallersDeep> {
+        self.ensure_branch(branch)?;
         let depth = depth.min(5);
         let mut hops: Vec<Vec<Node>> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
@@ -3520,6 +3613,14 @@ impl GraphStore for KuzuGraphStore {
     }
 
     // ── Indexing state ────────────────────────────────────────────────────────
+
+    fn mutation_interrupted(&self, branch: &str) -> Result<bool> {
+        match std::fs::symlink_metadata(branch::mutation_marker_path(&self.repo_id, branch)) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
 
     fn last_indexed_sha(&self, branch_name: &str) -> Result<Option<String>> {
         branch::read_last_sha(&self.repo_id, branch_name)

@@ -179,6 +179,9 @@ impl GitCortexServer {
     ) -> super::readiness::IndexReadiness {
         // Unknown checkout: this scope may be the watcher's key, so start no job.
         let Some(checkout) = checkout else {
+            if let Some(state) = super::readiness::mutation_readiness(store, scope) {
+                return state;
+            }
             return super::readiness::without_evidence(
                 "unavailable",
                 scope,
@@ -193,9 +196,10 @@ impl GitCortexServer {
             .load(std::sync::atomic::Ordering::Acquire);
         let mut state =
             super::readiness::inspect_with_pending(&self.repo_root, store, scope, pending);
-        if self
-            .watcher_unhealthy
-            .load(std::sync::atomic::Ordering::Acquire)
+        if !state.mutation_unavailable()
+            && self
+                .watcher_unhealthy
+                .load(std::sync::atomic::Ordering::Acquire)
         {
             state.state = "degraded";
             state.reason = None;
@@ -319,6 +323,9 @@ impl GitCortexServer {
         store: &dyn GraphStore,
         key: &str,
     ) -> super::readiness::IndexReadiness {
+        if let Some(state) = super::readiness::mutation_readiness(store, key) {
+            return state;
+        }
         match store.last_indexed_sha(key) {
             Ok(Some(sha)) => super::readiness::inspect_commit(store, key, &sha),
             Ok(None) => super::readiness::without_evidence(
@@ -2357,7 +2364,8 @@ impl GitCortexServer {
                         && scope.next_action
                             == "A branch index is being written to the graph; retry shortly."
                 }));
-        if blocked || (diagnostic && store_busy) {
+        let mutation_unavailable = before.iter().find(|scope| scope.mutation_unavailable());
+        if blocked || (diagnostic && (store_busy || mutation_unavailable.is_some())) {
             self.index_memo.reset();
             let blocking_state = before
                 .iter()
@@ -2369,7 +2377,10 @@ impl GitCortexServer {
                 ("index".to_owned(), index),
                 (
                     "message".to_owned(),
-                    json!("Graph coverage cannot support this query. Empty or stale evidence does not establish that there are no dependencies. Inspect source and relevant tests."),
+                    json!(mutation_unavailable.map_or(
+                        "Graph coverage cannot support this query. Empty or stale evidence does not establish that there are no dependencies. Inspect source and relevant tests.",
+                        |scope| scope.next_action.as_str(),
+                    )),
                 ),
             ]);
             if let Some(next) = super::guidance::teaching_hint(&action, &payload, blocking_state) {

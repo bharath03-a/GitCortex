@@ -2,7 +2,10 @@
 use super::helpers::detect_current_branch;
 use gitcortex_core::{graph::GraphDiff, store::GraphStore};
 use gitcortex_indexer::IncrementalIndexer;
-use gitcortex_store::{branch::sanitize, kuzu::KuzuGraphStore};
+use gitcortex_store::{
+    branch::{interrupted_mutation_action, sanitize},
+    kuzu::KuzuGraphStore,
+};
 use std::{
     collections::{BTreeSet, HashMap},
     path::{Path, PathBuf},
@@ -74,8 +77,8 @@ pub fn apply_tree_index(
     rev: &str,
 ) -> anyhow::Result<TreeIndexOutcome> {
     let sha = resolve_commit(root, rev)?;
+    let plan = begin_tree_apply(store, key, sha, true)?;
     super::readiness::remove_overlay_checkpoint(root, key)?;
-    let plan = begin_tree_apply(store, key, sha)?;
     let diff = tree_diff(root, &plan)?;
     finish_tree_apply(root, store, key, plan, diff)
 }
@@ -88,12 +91,12 @@ pub(crate) fn bootstrap_tree_index(
     key: &str,
     sha: &str,
 ) -> anyhow::Result<()> {
-    super::readiness::remove_overlay_checkpoint(root, key)?;
     // The diff is always full, so apply it as a full rebuild.
     let plan = TreeApply {
         baseline: None,
-        ..begin_tree_apply(store, key, sha.to_owned())?
+        ..begin_tree_apply(store, key, sha.to_owned(), false)?
     };
+    super::readiness::remove_overlay_checkpoint(root, key)?;
     let (diff, _) = IncrementalIndexer::new(root)?.run_tree_unreserved(&plan.sha)?;
     finish_tree_apply(root, store, key, plan, diff)?;
     Ok(())
@@ -104,16 +107,19 @@ struct TreeApply {
     previous: Option<String>,
     baseline: Option<String>,
     epoch: u64,
+    interrupted: bool,
 }
 
 fn begin_tree_apply(
     store: &mut dyn GraphStore,
     key: &str,
     sha: String,
+    allow_recovery: bool,
 ) -> anyhow::Result<TreeApply> {
-    // A dirty key may hold a partial apply or a working-tree overlay, and an
-    // older extractor's graph keeps wrong edges in unchanged files, so neither
-    // SHA is a trustworthy incremental baseline.
+    let interrupted = store.mutation_interrupted(key)?;
+    if interrupted && !allow_recovery {
+        anyhow::bail!("{}", interrupted_mutation_action(key));
+    }
     let dirty = store.working_tree_dirty(key)?;
     let current = gitcortex_indexer::is_derivation_current(store.index_derivation_version(key)?);
     let previous = store.last_indexed_sha(key)?;
@@ -121,9 +127,12 @@ fn begin_tree_apply(
     store.set_working_tree_dirty(key, true)?;
     Ok(TreeApply {
         sha,
-        baseline: previous.clone().filter(|_| !dirty && current),
+        baseline: previous
+            .clone()
+            .filter(|_| !interrupted && !dirty && current),
         previous,
         epoch,
+        interrupted,
     })
 }
 
@@ -139,7 +148,7 @@ fn finish_tree_apply(
     plan: TreeApply,
     mut diff: GraphDiff,
 ) -> anyhow::Result<TreeIndexOutcome> {
-    if plan.baseline.is_none() {
+    if plan.baseline.is_none() && !plan.interrupted {
         // Full rebuild: drop files absent from the target tree too.
         let files: BTreeSet<PathBuf> = store
             .list_all_nodes(key)?
@@ -148,12 +157,14 @@ fn finish_tree_apply(
             .collect();
         diff.removed_files.extend(files);
     }
-    // Before writing: a crash mid-apply leaves `.dirty`, and an overlay beside it
-    // could certify bytes this job wrote.
     super::readiness::remove_overlay_checkpoint(root, key)?;
     let tree_rules = super::ignore_rules::committed_rules_hash(root, &plan.sha)?;
     store.bump_mutation_epoch(key)?;
-    store.apply_diff(key, &diff)?;
+    if plan.interrupted {
+        store.rebuild_interrupted_graph(key, &diff)?;
+    } else {
+        store.apply_diff(key, &diff)?;
+    }
     if plan.baseline.is_none() {
         store.set_index_derivation_version(key, gitcortex_indexer::INDEX_DERIVATION_VERSION)?;
     }
@@ -202,9 +213,10 @@ fn apply_tree_index_shared<G>(
         if checkout_owns_key(root, key)? {
             return Ok(None);
         }
-        // After the check: a checked-out key's overlay belongs to the watcher.
+        let plan = begin_tree_apply(&mut *store, key, sha, false)?;
+        // A checked-out key's overlay belongs to the watcher.
         super::readiness::remove_overlay_checkpoint(root, key)?;
-        begin_tree_apply(&mut *store, key, sha)?
+        plan
     };
     let diff = tree_diff(root, &plan)?;
     let _finishing = before_finish();
@@ -215,6 +227,7 @@ fn apply_tree_index_shared<G>(
     {
         return Ok(None);
     }
+    store.check_graph_readable(key)?;
     finish_tree_apply(root, &mut *store, key, plan, diff).map(Some)
 }
 

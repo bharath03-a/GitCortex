@@ -376,6 +376,8 @@ pub(super) struct BranchTables<'a> {
     pub(super) nodes: &'a str,
     pub(super) edges: &'a str,
     pub(super) refs: &'a str,
+    /// Set just before the first statement that can persist graph rows.
+    pub(super) written: &'a std::sync::atomic::AtomicBool,
 }
 
 /// Bulk-load `nodes`, `edges`, and `refs` into the fresh branch tables via
@@ -393,6 +395,7 @@ pub(super) fn bulk_load(
     refs: &[RawReference],
 ) -> Result<usize> {
     let (nt, et, rt) = (tables.nodes, tables.edges, tables.refs);
+    let written = tables.written;
     let nodes_csv = tmp_dir.join("nodes.csv");
     let edges_csv = tmp_dir.join("edges.csv");
     let refs_csv = tmp_dir.join("refs.csv");
@@ -493,6 +496,7 @@ pub(super) fn bulk_load(
     // doubled-quote escaping. Flipping this risks reintroducing a crash class
     // adjacent to the one fixed in 361cbbf, on a now-archived dependency with
     // no upstream to report a regression to.
+    written.store(true, std::sync::atomic::Ordering::SeqCst);
     conn.query(&format!(
         "COPY {nt} FROM '{nodes_path}' (HEADER=false, PARALLEL=false, ESCAPE='\"')"
     ))

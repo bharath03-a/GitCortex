@@ -850,6 +850,71 @@ pub fn write_indexed_ignore_hash(repo_id: &str, branch: &str, hash: Option<&str>
     write_atomic(&path, value.as_bytes())
 }
 
+/// Path to the interruption marker for the branch's physical Kuzu tables.
+pub fn mutation_marker_path(repo_id: &str, branch: &str) -> PathBuf {
+    // The Kuzu catalog compares table names case-insensitively.
+    data_dir(repo_id).join(format!(
+        "{}.mutating",
+        sanitize(branch).to_ascii_lowercase()
+    ))
+}
+
+pub fn interrupted_mutation_action(branch: &str) -> String {
+    let recovery = if key_kind(branch) == BranchKind::Commit {
+        format!("Run gcx index --commit {branch} to rebuild this snapshot.")
+    } else {
+        "Run gcx init on the affected checkout to rebuild the index.".to_owned()
+    };
+    format!("A graph mutation was interrupted. {recovery}")
+}
+
+pub(crate) fn interrupted_mutation_error(branch: &str) -> GitCortexError {
+    GitCortexError::Store(format!(
+        "index unavailable on branch '{branch}': {}",
+        interrupted_mutation_action(branch)
+    ))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FAIL_MARKER_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn begin_graph_mutation(repo_id: &str, branch: &str, resume: bool) -> Result<()> {
+    let file = OpenOptions::new()
+        .write(true)
+        .create(resume)
+        .create_new(!resume)
+        .truncate(false)
+        .open(mutation_marker_path(repo_id, branch))
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                interrupted_mutation_error(branch)
+            } else {
+                error.into()
+            }
+        })?;
+    let synced = (|| -> Result<()> {
+        #[cfg(test)]
+        if FAIL_MARKER_SYNC.with(std::cell::Cell::get) {
+            return Err(GitCortexError::Store("injected marker sync failure".into()));
+        }
+        file.sync_all()?;
+        File::open(data_dir(repo_id))?.sync_all()?;
+        Ok(())
+    })();
+    if synced.is_err() && !resume {
+        let _ = fs::remove_file(mutation_marker_path(repo_id, branch));
+    }
+    synced
+}
+
+pub(crate) fn finish_graph_mutation(repo_id: &str, branch: &str) -> Result<()> {
+    fs::remove_file(mutation_marker_path(repo_id, branch))?;
+    File::open(data_dir(repo_id))?.sync_all()?;
+    Ok(())
+}
+
 /// Path to the monotonic mutation epoch file for a specific branch.
 pub fn mutation_epoch_path(repo_id: &str, branch: &str) -> PathBuf {
     data_dir(repo_id).join(format!("{}.epoch", sanitize(branch)))

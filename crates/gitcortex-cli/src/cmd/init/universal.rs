@@ -181,6 +181,7 @@ pub fn initial_index(repo_root: &Path) -> Result<(usize, usize)> {
         KuzuGraphStore::open_for_init(repo_root).context("failed to open graph store")?;
     let branch = current_branch(repo_root)?;
     let head_sha = head_sha(repo_root)?;
+    let interrupted = store.mutation_interrupted(&branch)?;
     let last_sha = store.last_indexed_sha(&branch)?;
     let dirty_overlay = store.working_tree_dirty(&branch)?;
     let outdated = !is_derivation_current(store.index_derivation_version(&branch)?);
@@ -190,9 +191,8 @@ pub fn initial_index(repo_root: &Path) -> Result<(usize, usize)> {
             .unwrap_or(false)
     });
 
-    if dirty_overlay || rules_mismatch || outdated || last_sha.as_deref() != Some(head_sha.as_str())
-    {
-        let full_rebuild = dirty_overlay || rules_mismatch || outdated;
+    let full_rebuild = interrupted || dirty_overlay || rules_mismatch || outdated;
+    if full_rebuild || last_sha.as_deref() != Some(head_sha.as_str()) {
         let indexer = IncrementalIndexer::new(repo_root).context("failed to create indexer")?;
         let (mut diff, indexed_head_sha) = indexer
             .run(if full_rebuild {
@@ -201,7 +201,7 @@ pub fn initial_index(repo_root: &Path) -> Result<(usize, usize)> {
                 last_sha.as_deref()
             })
             .context("initial index failed")?;
-        if full_rebuild {
+        if full_rebuild && !interrupted {
             // Explicit init may repair a prior overlay or ignore-rule change,
             // including untracked or newly ignored files that must be dropped.
             diff.removed_files.extend(
@@ -221,7 +221,13 @@ pub fn initial_index(repo_root: &Path) -> Result<(usize, usize)> {
         gitcortex_mcp::mcp::readiness::remove_overlay_checkpoint(repo_root, &branch)?;
         store.bump_mutation_epoch(&branch)?;
         store.set_working_tree_dirty(&branch, true)?;
-        store.apply_diff(&branch, &diff).context("apply diff")?;
+        if interrupted {
+            store
+                .rebuild_interrupted_graph(&branch, &diff)
+                .context("rebuild interrupted index")?;
+        } else {
+            store.apply_diff(&branch, &diff).context("apply diff")?;
+        }
         if full_rebuild || last_sha.is_none() {
             store.set_index_derivation_version(&branch, INDEX_DERIVATION_VERSION)?;
         }

@@ -288,6 +288,7 @@ fn clean_startup(
     head: &str,
     revision: &AtomicU64,
 ) -> Option<Option<String>> {
+    store.check_graph_readable(branch).ok()?;
     let indexer = IncrementalIndexer::new(root).ok()?;
     let committed = committed_paths(root, head, &indexer)?;
     let indexed = store.last_indexed_sha(branch).ok()?;
@@ -1015,6 +1016,12 @@ pub(crate) fn reconcile_disk(
     revision: &AtomicU64,
     snapshots: &mut HashMap<PathBuf, Option<String>>,
 ) -> anyhow::Result<()> {
+    let indexed = {
+        let store = store
+            .lock()
+            .map_err(|_| anyhow::anyhow!("store mutex poisoned"))?;
+        store.list_all_nodes(branch)?
+    };
     // Broad work only on startup, scope change, or explicit event-loss recovery.
     let out = std::process::Command::new("git")
         .args([
@@ -1034,19 +1041,13 @@ pub(crate) fn reconcile_disk(
         .map(|bytes| root.join(std::ffi::OsStr::from_bytes(bytes)))
         .filter(|path| should_watch(path))
         .collect();
-    {
-        let store = store
-            .lock()
-            .map_err(|_| anyhow::anyhow!("store mutex poisoned"))?;
-        paths.extend(
-            store
-                .list_all_nodes(branch)?
-                .into_iter()
-                .filter(|node| node.kind != gitcortex_core::schema::NodeKind::Folder)
-                .map(|node| root.join(node.file))
-                .filter(|path| should_watch(path)),
-        );
-    }
+    paths.extend(
+        indexed
+            .into_iter()
+            .filter(|node| node.kind != gitcortex_core::schema::NodeKind::Folder)
+            .map(|node| root.join(node.file))
+            .filter(|path| should_watch(path)),
+    );
     let mut paths: Vec<_> = paths.into_iter().collect();
     paths.sort();
     apply_disk_batch_inner(
@@ -1140,6 +1141,7 @@ fn apply_disk_batch_inner(
     let mut store = store
         .lock()
         .map_err(|_| anyhow::anyhow!("store mutex poisoned"))?;
+    store.check_graph_readable(branch)?;
     super::readiness::remove_overlay_checkpoint(root, branch)?;
     store.bump_mutation_epoch(branch)?;
     store.set_working_tree_dirty(branch, true)?;
@@ -1276,6 +1278,7 @@ pub(crate) fn sync_commit(
     let mut store = store
         .lock()
         .map_err(|_| anyhow::anyhow!("store mutex poisoned"))?;
+    store.check_graph_readable(branch)?;
     let last = store.last_indexed_sha(branch)?;
     let rules_mismatch = rules_before.as_ref().is_none_or(|rules| {
         !super::ignore_rules::indexed_rules_match(root, branch, rules).unwrap_or(false)
