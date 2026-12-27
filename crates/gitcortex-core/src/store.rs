@@ -166,6 +166,30 @@ pub struct SymbolContext {
     pub used_by: Vec<Node>,
 }
 
+/// How forgiving selector resolution is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SymbolView {
+    /// A page about one symbol: a type beats its own same-named members, and
+    /// modules, files, folders and doc sections resolve when no code symbol does.
+    Page,
+    /// Call-graph traversal: code symbols only, every homonym is ambiguous.
+    CallGraph,
+}
+
+/// A selector (name, qualified name or node ID) resolved for a single-symbol view.
+pub enum SymbolSelection {
+    Resolved {
+        /// Neighbors of exactly this definition, strongest edge first.
+        context: Box<SymbolContext>,
+        /// Name-only (inferred) neighbors left out of `context`.
+        inferred_omitted: usize,
+    },
+    /// Every symbol the selector could mean, best candidate first.
+    Ambiguous(Vec<Node>),
+    /// Near matches, best first; possibly empty.
+    NotFound(Vec<Node>),
+}
+
 /// Backend-agnostic interface for the knowledge graph store.
 ///
 /// The v0.1 implementation is `KuzuGraphStore` (local embedded DB).

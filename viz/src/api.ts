@@ -198,6 +198,7 @@ export interface DeepCallersResult {
   id: string;
   depth: number;
   risk_level: string;
+  inferred_omitted?: number | null;
   truncated: boolean;
   hops: DeepCallersHop[];
 }

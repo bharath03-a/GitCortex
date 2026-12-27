@@ -14,7 +14,7 @@ use axum::{
 use gitcortex_core::{
     graph::{in_degree_by_calls, Node},
     schema::{EdgeConfidence, NodeKind},
-    store::GraphStore,
+    store::{GraphStore, SymbolSelection, SymbolView},
 };
 use gitcortex_store::kuzu::KuzuGraphStore;
 use serde::{Deserialize, Serialize};
@@ -72,6 +72,7 @@ struct AppState {
     branch: String,
     repo_root: PathBuf,
     check_readiness: ReadinessCheck,
+    select_symbol: SymbolSelector,
 }
 
 /// Whether the served graph matches the repository, as judged by the caller.
@@ -89,6 +90,16 @@ pub struct GraphReadiness {
 /// which this crate does not depend on.
 pub type ReadinessCheck = fn(&std::path::Path, &dyn GraphStore, &str) -> GraphReadiness;
 
+/// Name, qualified-name and node-ID resolution, supplied by the caller for the
+/// same reason as [`ReadinessCheck`].
+pub type SymbolSelector = fn(
+    &dyn GraphStore,
+    &str,
+    &str,
+    bool,
+    SymbolView,
+) -> gitcortex_core::error::Result<SymbolSelection>;
+
 pub fn run(
     repo_root: PathBuf,
     store: KuzuGraphStore,
@@ -96,6 +107,7 @@ pub fn run(
     port: u16,
     format: VizFormat,
     check_readiness: ReadinessCheck,
+    select_symbol: SymbolSelector,
 ) -> Result<()> {
     match format {
         VizFormat::Dot => {
@@ -144,6 +156,7 @@ pub fn run(
                 branch,
                 repo_root,
                 check_readiness,
+                select_symbol,
             });
 
             // Multi-thread runtime so spawn_blocking has a real worker pool to fall back to.
@@ -615,36 +628,63 @@ struct DepthQuery {
     depth: Option<u8>,
     #[serde(default)]
     branch: Option<String>,
+    #[serde(default)]
+    include_inferred: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct ContextQuery {
+    #[serde(default)]
+    branch: Option<String>,
+    #[serde(default)]
+    include_inferred: bool,
+}
+
+/// Body for a selector that did not resolve to exactly one symbol.
+fn unresolved_json(status: &str, candidates: &[Node]) -> Value {
+    json!({
+        "status":     status,
+        "candidates": candidates.iter().take(MAX_CANDIDATES).map(node_json).collect::<Vec<_>>(),
+    })
 }
 
 #[tracing::instrument(skip(state), fields(name = %name))]
 async fn symbol_context_handler(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
-    Query(q): Query<DepthQuery>,
+    Query(q): Query<ContextQuery>,
 ) -> Json<Value> {
     let branch = q.branch.unwrap_or_else(|| state.branch.clone());
     let s = state.clone();
-    let name_for_closure = name.clone();
     let result = run_blocking("symbol_context_handler", move || {
         with_locked_store(&s, |store| {
-            let ctx = store.symbol_context(&branch, &name_for_closure)?;
-            Ok(ctx)
+            Ok((s.select_symbol)(
+                store,
+                &branch,
+                &name,
+                q.include_inferred,
+                SymbolView::Page,
+            )?)
         })
     })
     .await;
 
-    let ctx = match result {
-        Ok(v) => v,
-        Err(j) => return j,
-    };
-
-    Json(json!({
-        "definition": node_json(&ctx.definition),
-        "callers":    ctx.callers.iter().map(node_json).collect::<Vec<_>>(),
-        "callees":    ctx.callees.iter().map(node_json).collect::<Vec<_>>(),
-        "used_by":    ctx.used_by.iter().map(node_json).collect::<Vec<_>>(),
-    }))
+    Json(match result {
+        Ok(SymbolSelection::Resolved {
+            context,
+            inferred_omitted,
+        }) => json!({
+            "status":     "ok",
+            "definition": node_json(&context.definition),
+            "callers":    context.callers.iter().map(node_json).collect::<Vec<_>>(),
+            "callees":    context.callees.iter().map(node_json).collect::<Vec<_>>(),
+            "used_by":    context.used_by.iter().map(node_json).collect::<Vec<_>>(),
+            "inferred_omitted": inferred_omitted,
+        }),
+        Ok(SymbolSelection::Ambiguous(nodes)) => unresolved_json("ambiguous", &nodes),
+        Ok(SymbolSelection::NotFound(nodes)) => unresolved_json("not_found", &nodes),
+        Err(error) => return error,
+    })
 }
 
 #[tracing::instrument(skip(state), fields(name = %name, depth = q.depth.unwrap_or(2)))]
@@ -659,93 +699,135 @@ async fn callers_handler(
     let name_for_closure = name.clone();
     let result = run_blocking("callers_handler", move || {
         with_locked_store(&s, |store| {
-            let r = store.find_callers_deep(&branch, &name_for_closure, depth)?;
-            Ok(r)
+            let selection = (s.select_symbol)(
+                store,
+                &branch,
+                &name_for_closure,
+                false,
+                SymbolView::CallGraph,
+            )?;
+            Ok(match selection {
+                SymbolSelection::Resolved { context, .. } => {
+                    let id = context.definition.id.as_str();
+                    Ok((
+                        id.clone(),
+                        caller_evidence(store, &branch, id, depth, q.include_inferred)?,
+                    ))
+                }
+                SymbolSelection::Ambiguous(nodes) => Err(unresolved_json("ambiguous", &nodes)),
+                SymbolSelection::NotFound(nodes) => Err(unresolved_json("not_found", &nodes)),
+            })
         })
     })
     .await;
 
-    let result_val = match result {
-        Ok(v) => v,
-        Err(j) => return j,
-    };
-
-    Json(callers_json(&name, depth, &result_val))
-}
-
-fn callers_json(name: &str, depth: u8, result: &gitcortex_core::store::CallersDeep) -> Value {
-    let hops: Vec<Value> = result
-        .hops
-        .iter()
-        .enumerate()
-        .map(|(i, ns)| {
-            json!({
-                "hop":   i + 1,
-                "nodes": ns.iter().map(node_json).collect::<Vec<_>>(),
-            })
-        })
-        .collect();
-    json!({
-        "name":       name,
-        "depth":      depth,
-        "risk_level": result.risk_level,
-        "truncated":  result.truncated,
-        "hops":       hops,
+    Json(match result {
+        Ok(Ok((id, evidence))) => {
+            let mut body = callers_json(&id, depth, evidence);
+            body["status"] = "ok".into();
+            body["name"] = name.into();
+            body
+        }
+        Ok(Err(unresolved)) => unresolved,
+        Err(error) => return error,
     })
 }
 
 const MAX_AFFECTED: usize = 500;
+const MAX_CANDIDATES: usize = 5;
 
-type CallerEvidence = (Vec<Vec<Node>>, bool, (usize, usize, usize));
+#[derive(Debug, Default)]
+struct CallerEvidence {
+    hops: Vec<Vec<(Node, EdgeConfidence)>>,
+    truncated: bool,
+    /// Callers seen only through name-only edges and left out. After a
+    /// truncated search some of them may still have a verified path.
+    inferred_omitted: usize,
+}
 
 fn caller_evidence(
     store: &KuzuGraphStore,
     branch: &str,
     id: String,
     depth: u8,
+    include_inferred: bool,
 ) -> Result<CallerEvidence, anyhow::Error> {
     // Depth 0 never reaches a gated store read; an interrupted graph must not
     // look like an empty, low-risk one.
     store.check_graph_readable(branch)?;
-    let mut seen = std::collections::HashSet::from([id.clone()]);
+    collect_callers(id, depth, include_inferred, |target| {
+        Ok(store.find_callers_by_id_with_confidence(branch, target)?)
+    })
+}
+
+fn strength(confidence: EdgeConfidence) -> u8 {
+    match confidence {
+        EdgeConfidence::Extracted => 2,
+        EdgeConfidence::Resolved => 1,
+        EdgeConfidence::Inferred => 0,
+    }
+}
+
+fn collect_callers(
+    id: String,
+    depth: u8,
+    include_inferred: bool,
+    callers_of: impl Fn(&str) -> Result<Vec<(Node, EdgeConfidence)>, anyhow::Error>,
+) -> Result<CallerEvidence, anyhow::Error> {
+    use std::collections::{hash_map::Entry, HashMap, HashSet};
+    let mut seen = HashSet::from([id.clone()]);
+    let mut omitted = HashSet::new();
     let mut frontier = vec![id];
-    let mut hops = Vec::new();
-    let mut truncated = false;
-    let mut mix = (0usize, 0usize, 0usize);
+    let mut evidence = CallerEvidence::default();
 
     for _ in 0..depth {
-        let mut hop = Vec::new();
-        let mut next = Vec::new();
-        for target_id in &frontier {
-            for (caller, confidence) in
-                store.find_callers_by_id_with_confidence(branch, target_id)?
-            {
+        let room = MAX_AFFECTED + 1 - seen.len();
+        let mut hop: Vec<(Node, EdgeConfidence)> = Vec::new();
+        let mut index: HashMap<String, usize> = HashMap::new();
+        'targets: for target_id in &frontier {
+            for (caller, confidence) in callers_of(target_id)? {
                 let caller_id = caller.id.as_str();
-                if seen.insert(caller_id.clone()) {
-                    match confidence {
-                        EdgeConfidence::Extracted => mix.0 += 1,
-                        EdgeConfidence::Resolved => mix.1 += 1,
-                        EdgeConfidence::Inferred => mix.2 += 1,
+                if seen.contains(&caller_id) {
+                    continue;
+                }
+                if confidence == EdgeConfidence::Inferred && !include_inferred {
+                    omitted.insert(caller_id);
+                    continue;
+                }
+                match index.entry(caller_id) {
+                    // One caller can reach this hop by several edges; keep the
+                    // strongest.
+                    Entry::Occupied(at) => {
+                        let kept: &mut EdgeConfidence = &mut hop[*at.get()].1;
+                        if strength(confidence) > strength(*kept) {
+                            *kept = confidence;
+                        }
                     }
-                    next.push(caller_id);
-                    hop.push(caller);
-                    if seen.len().saturating_sub(1) >= MAX_AFFECTED {
-                        truncated = true;
-                        break;
+                    Entry::Vacant(_) if hop.len() == room => {
+                        evidence.truncated = true;
+                        break 'targets;
+                    }
+                    Entry::Vacant(slot) => {
+                        slot.insert(hop.len());
+                        hop.push((caller, confidence));
                     }
                 }
             }
-            if truncated {
-                break;
-            }
         }
-        hops.push(hop);
-        if truncated || next.is_empty() {
+        // A cut-short hop is kept even when empty: the last hop is the
+        // unsettled one, and the hop before it was read in full.
+        if hop.is_empty() && !evidence.truncated && !evidence.hops.is_empty() {
             break;
         }
-        frontier = next;
+        frontier = hop.iter().map(|(node, _)| node.id.as_str()).collect();
+        seen.extend(frontier.iter().cloned());
+        evidence.hops.push(hop);
+        if evidence.truncated || frontier.is_empty() {
+            break;
+        }
     }
-    Ok((hops, truncated, mix))
+    evidence.inferred_omitted = omitted.difference(&seen).count();
+    Ok(evidence)
 }
 
 #[tracing::instrument(skip(state))]
@@ -760,35 +842,61 @@ async fn callers_by_id_handler(
     let id_for_query = id.clone();
     let result = run_blocking("callers_by_id_handler", move || {
         with_locked_store(&s, |store| {
-            caller_evidence(store, &branch, id_for_query, depth)
+            caller_evidence(store, &branch, id_for_query, depth, q.include_inferred)
         })
     })
     .await;
 
-    let (hops, truncated, mix) = match result {
-        Ok(value) => value,
-        Err(error) => return error,
+    match result {
+        Ok(evidence) => Json(callers_json(&id, depth, evidence)),
+        Err(error) => error,
+    }
+}
+
+fn callers_json(id: &str, depth: u8, evidence: CallerEvidence) -> Value {
+    let count = |wanted: EdgeConfidence| {
+        let rows = evidence.hops.iter().flatten();
+        rows.filter(|(_, confidence)| *confidence == wanted).count()
     };
     // Matches gitcortex_mcp::mcp::agent::weighted_risk_band so a risk label
-    // means the same thing everywhere GitCortex reports one.
-    let (_, risk_level) = weighted_risk_band(mix.0, mix.1, mix.2);
-    let hop_json = hops
+    // means the same thing everywhere GitCortex reports one. Omitted callers
+    // still weigh in; a cut-short search only knows a lower bound.
+    let (_, band) = weighted_risk_band(
+        count(EdgeConfidence::Extracted),
+        count(EdgeConfidence::Resolved),
+        count(EdgeConfidence::Inferred) + evidence.inferred_omitted,
+    );
+    let risk_level = if evidence.truncated { "UNKNOWN" } else { band };
+    // A search cut short may not have read a caller's strongest edge yet, so
+    // neither its name-only label nor the hidden count is settled.
+    let last_hop = evidence.hops.len();
+    let hop_json = evidence
+        .hops
         .iter()
         .enumerate()
-        .map(|(index, nodes)| {
-            json!({
-                "hop": index + 1,
-                "nodes": nodes.iter().map(node_json).collect::<Vec<_>>(),
-            })
+        .map(|(index, callers)| {
+            let unsettled = evidence.truncated && index + 1 == last_hop;
+            let nodes = callers.iter().map(|(node, confidence)| {
+                let mut row = node_json(node);
+                row["confidence"] = if unsettled && *confidence != EdgeConfidence::Extracted {
+                    Value::Null
+                } else {
+                    confidence.to_string().into()
+                };
+                row
+            });
+            json!({ "hop": index + 1, "nodes": nodes.collect::<Vec<_>>() })
         })
         .collect::<Vec<_>>();
-    Json(json!({
+    let inferred_omitted = (!evidence.truncated).then_some(evidence.inferred_omitted);
+    json!({
         "id": id,
         "depth": depth,
         "risk_level": risk_level,
-        "truncated": truncated,
+        "truncated": evidence.truncated,
+        "inferred_omitted": inferred_omitted,
         "hops": hop_json,
-    }))
+    })
 }
 
 /// Confidence-weighted risk band. Kept in sync with
@@ -1201,7 +1309,7 @@ mod tests {
             b"",
         )
         .expect("mark interrupted");
-        let result = caller_evidence(&store, "main", "any-id".into(), 0);
+        let result = caller_evidence(&store, "main", "any-id".into(), 0, false);
         std::env::remove_var("GCX_STORE_PATH");
         let error = result.expect_err("interrupted graph must not yield evidence");
         assert!(error.to_string().contains("unavailable"), "{error}");
@@ -1330,18 +1438,118 @@ mod tests {
 
 #[cfg(test)]
 mod callers_json_tests {
-    use super::callers_json;
-    use gitcortex_core::store::CallersDeep;
+    use super::*;
+    use gitcortex_core::graph::{NodeId, NodeMetadata, Span};
+
+    fn callers(count: usize) -> Vec<(Node, EdgeConfidence)> {
+        (0..count)
+            .map(|i| {
+                let node = Node {
+                    id: NodeId::new(),
+                    kind: NodeKind::Function,
+                    name: format!("f{i}"),
+                    qualified_name: format!("f{i}"),
+                    file: "a.rs".into(),
+                    span: Span {
+                        start_line: 1,
+                        end_line: 1,
+                    },
+                    metadata: NodeMetadata::default(),
+                };
+                (node, EdgeConfidence::Extracted)
+            })
+            .collect()
+    }
 
     #[test]
-    fn truncated_flag_reaches_the_callers_response() {
-        let deep = CallersDeep {
-            hops: vec![Vec::new()],
-            risk_level: "UNKNOWN",
-            truncated: true,
-        };
-        let json = callers_json("go", 1, &deep);
+    fn a_verified_edge_beats_an_inferred_one_from_the_same_caller() {
+        let mut rows = callers(1);
+        rows.insert(0, (rows[0].0.clone(), EdgeConfidence::Inferred));
+        for include_inferred in [false, true] {
+            let evidence = collect_callers("target".to_owned(), 1, include_inferred, |_| {
+                Ok(rows.clone())
+            })
+            .unwrap();
+            assert_eq!(evidence.hops[0].len(), 1);
+            assert_eq!(evidence.hops[0][0].1, EdgeConfidence::Extracted);
+            assert_eq!(evidence.inferred_omitted, 0);
+        }
+    }
+
+    #[test]
+    fn the_search_stops_reading_once_the_limit_is_passed() {
+        let direct = callers(MAX_AFFECTED);
+        let reads = std::cell::Cell::new(0);
+        let evidence = collect_callers("target".to_owned(), 2, false, |id| {
+            reads.set(reads.get() + 1);
+            Ok(if id == "target" {
+                direct.clone()
+            } else {
+                callers(1)
+            })
+        })
+        .unwrap();
+        assert!(evidence.truncated);
+        assert_eq!(reads.get(), 2);
+        assert_eq!(evidence.hops.len(), 2);
+    }
+
+    #[test]
+    fn a_completed_hop_keeps_its_confidence_when_the_next_is_cut() {
+        let mut direct = callers(MAX_AFFECTED);
+        direct[0].1 = EdgeConfidence::Resolved;
+        let evidence = collect_callers("target".to_owned(), 2, false, |id| {
+            Ok(if id == "target" {
+                direct.clone()
+            } else {
+                callers(1)
+            })
+        })
+        .unwrap();
+        assert!(evidence.truncated);
+        let json = callers_json("id", 2, evidence);
+        assert_eq!(json["hops"][0]["nodes"][0]["confidence"], "resolved");
+    }
+
+    fn collect(count: usize) -> CallerEvidence {
+        collect_callers("target".to_owned(), 1, false, |_| Ok(callers(count))).unwrap()
+    }
+
+    #[test]
+    fn exactly_the_limit_is_complete() {
+        let evidence = collect(MAX_AFFECTED);
+        assert!(!evidence.truncated);
+        assert_eq!(evidence.hops[0].len(), MAX_AFFECTED);
+    }
+
+    #[test]
+    fn past_the_limit_is_truncated_with_unknown_risk() {
+        let evidence = collect(MAX_AFFECTED + 1);
+        assert_eq!(evidence.hops[0].len(), MAX_AFFECTED);
+        let json = callers_json("id", 1, evidence);
         assert_eq!(json["truncated"], true);
         assert_eq!(json["risk_level"], "UNKNOWN");
+        assert!(
+            json["inferred_omitted"].is_null(),
+            "{}",
+            json["inferred_omitted"]
+        );
+    }
+
+    #[test]
+    fn a_truncated_hop_leaves_weak_confidence_unsettled() {
+        let mut rows = callers(2);
+        rows[1].1 = EdgeConfidence::Inferred;
+        for truncated in [false, true] {
+            let evidence = CallerEvidence {
+                hops: vec![rows.clone()],
+                truncated,
+                inferred_omitted: 0,
+            };
+            let json = callers_json("id", 1, evidence);
+            let nodes = &json["hops"][0]["nodes"];
+            assert_eq!(nodes[0]["confidence"], "extracted");
+            assert_eq!(nodes[1]["confidence"].is_null(), truncated);
+        }
     }
 }

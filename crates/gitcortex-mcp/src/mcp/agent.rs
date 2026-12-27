@@ -9,8 +9,8 @@ use std::collections::{HashMap, HashSet};
 use gitcortex_core::{
     error::{GitCortexError, Result},
     graph::Node,
-    schema::{EdgeConfidence, EdgeKind, Visibility},
-    store::GraphStore,
+    schema::{EdgeConfidence, EdgeKind, NodeKind, Visibility},
+    store::{GraphStore, SymbolContext, SymbolSelection, SymbolView},
 };
 use gitcortex_indexer::parser::MAX_BODY_BYTES;
 use serde::Serialize;
@@ -888,6 +888,137 @@ pub fn symbol_context<S: GraphStore + ?Sized>(
     Ok(response)
 }
 
+/// The [`SymbolView::Page`] leniencies on top of `resolve_symbol`.
+fn page_resolution<S: GraphStore + ?Sized>(
+    store: &S,
+    branch: &str,
+    query: &str,
+    resolution: Resolution,
+) -> Result<Resolution> {
+    Ok(match resolution {
+        Resolution::Ambiguous(nodes) if !query.contains("::") && !query.contains('.') => {
+            match enclosing_type(&nodes) {
+                Some(node) => Resolution::Exact(Box::new(node.clone())),
+                None => Resolution::Ambiguous(nodes),
+            }
+        }
+        Resolution::NotFound(near) => {
+            let mut pages = store.list_all_nodes(branch)?;
+            pages.retain(|n| {
+                !is_code_node(n)
+                    && (n.name == query || n.qualified_name == query || n.id.as_str() == query)
+            });
+            match pages.len() {
+                0 => Resolution::NotFound(near),
+                1 => Resolution::Exact(Box::new(pages.remove(0))),
+                _ => Resolution::Ambiguous(pages),
+            }
+        }
+        other => other,
+    })
+}
+
+/// The one type declaration that every other homonym is a member of.
+fn enclosing_type(nodes: &[Node]) -> Option<&Node> {
+    let mut types = nodes.iter().filter(|n| {
+        matches!(
+            n.kind,
+            NodeKind::Struct
+                | NodeKind::Enum
+                | NodeKind::Trait
+                | NodeKind::Interface
+                | NodeKind::TypeAlias
+        )
+    });
+    let (Some(owner), None) = (types.next(), types.next()) else {
+        return None;
+    };
+    // One directory rather than one file: a Go type's methods may sit in any
+    // file of its package.
+    let is_member = |n: &Node| {
+        n.file.parent() == owner.file.parent()
+            && n.qualified_name
+                .strip_prefix(&owner.qualified_name)
+                .is_some_and(|rest| rest.starts_with("::") || rest.starts_with('.'))
+    };
+    nodes
+        .iter()
+        .all(|n| n.id == owner.id || is_member(n))
+        .then_some(owner)
+}
+
+/// Resolves `query` like `symbol_context` does and returns that definition's
+/// neighbors as nodes, for surfaces that render them (wiki, viz).
+pub fn select_symbol<S: GraphStore + ?Sized>(
+    store: &S,
+    branch: &str,
+    query: &str,
+    include_inferred: bool,
+    view: SymbolView,
+) -> Result<SymbolSelection> {
+    let mut resolution = resolve_symbol(store, branch, query)?;
+    if view == SymbolView::Page {
+        resolution = page_resolution(store, branch, query.trim(), resolution)?;
+    }
+    let target = match resolution {
+        Resolution::Exact(node) => *node,
+        Resolution::Ambiguous(mut nodes) => {
+            nodes.sort_by(rank_candidates);
+            return Ok(SymbolSelection::Ambiguous(nodes));
+        }
+        Resolution::NotFound(nodes) => return Ok(SymbolSelection::NotFound(nodes)),
+    };
+    let target_id = target.id.as_str();
+    let graph = store.get_subgraph_by_id(branch, &target_id, 1, "both")?;
+    let by_id: HashMap<String, &Node> = graph
+        .nodes
+        .iter()
+        .filter(|node| is_code_node(node))
+        .map(|node| (node.id.as_str(), node))
+        .collect();
+    let mut inferred_omitted = 0;
+    let mut neighbors = |kind: EdgeKind, incoming: bool| -> Vec<Node> {
+        let mut pairs: Vec<(Node, EdgeConfidence)> = graph
+            .edges
+            .iter()
+            .filter(|edge| edge.kind == kind)
+            .filter_map(|edge| {
+                let (this, other) = if incoming {
+                    (&edge.dst, &edge.src)
+                } else {
+                    (&edge.src, &edge.dst)
+                };
+                let node = by_id.get(&other.as_str())?;
+                (this.as_str() == target_id).then(|| ((*node).clone(), edge.confidence))
+            })
+            .collect();
+        let mut best = HashMap::new();
+        let mut omitted = HashSet::new();
+        collect_hop(
+            &target_id,
+            &mut pairs,
+            &mut best,
+            &mut HashSet::new(),
+            &mut omitted,
+            include_inferred,
+        );
+        inferred_omitted += omitted.iter().filter(|id| !best.contains_key(*id)).count();
+        pairs.into_iter().map(|(node, _)| node).collect()
+    };
+    let callers = neighbors(EdgeKind::Calls, true);
+    let callees = neighbors(EdgeKind::Calls, false);
+    let used_by = neighbors(EdgeKind::Uses, true);
+    Ok(SymbolSelection::Resolved {
+        context: Box::new(SymbolContext {
+            definition: target,
+            callers,
+            callees,
+            used_by,
+        }),
+        inferred_omitted,
+    })
+}
+
 /// The edge line is a call site in the caller's file, so it only pairs with
 /// an incoming row; an outgoing row names the callee's file and must use the
 /// callee's own definition line.
@@ -1084,13 +1215,13 @@ pub fn find_callees<S: GraphStore + ?Sized>(
     })
 }
 
-fn ambiguity_next_action(tool: &str) -> String {
+pub(super) fn ambiguity_next_action(tool: &str) -> String {
     format!(
         "Repeat {tool} with one candidate's qualified_name, or its node id when qualified names are identical."
     )
 }
 
-fn omitted_next_action(omitted: usize) -> Option<String> {
+pub(super) fn omitted_next_action(omitted: usize) -> Option<String> {
     (omitted > 0).then(|| {
         "Repeat with include_inferred=true to see unverified name-only edges; do not treat the visible set as complete."
             .to_owned()
@@ -1547,6 +1678,10 @@ fn resolve_symbol<S: GraphStore + ?Sized>(
             .filter(|node| is_code_node(node) && node.qualified_name.eq_ignore_ascii_case(query))
             .collect();
         dedup_nodes(&mut qualified);
+        // `Client.Run` and `Client.run` can coexist; exact spelling decides.
+        if qualified.iter().any(|node| node.qualified_name == query) {
+            qualified.retain(|node| node.qualified_name == query);
+        }
         if qualified.len() == 1 {
             return Ok(Resolution::Exact(Box::new(qualified[0].clone())));
         }
@@ -1581,7 +1716,7 @@ fn dedup_nodes(nodes: &mut Vec<Node>) {
     nodes.retain(|node| seen.insert(node.id.as_str()));
 }
 
-fn candidate_head(mut nodes: Vec<Node>, limit: usize) -> Vec<SymbolCandidate> {
+pub(super) fn candidate_head(mut nodes: Vec<Node>, limit: usize) -> Vec<SymbolCandidate> {
     nodes.sort_by(rank_candidates);
     nodes
         .into_iter()

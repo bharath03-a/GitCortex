@@ -3,9 +3,12 @@ mod support;
 
 use gitcortex_core::graph::{Edge, GraphDiff};
 use gitcortex_core::schema::{EdgeConfidence, EdgeKind, NodeKind};
-use gitcortex_core::{graph::Node, store::GraphStore};
+use gitcortex_core::{
+    graph::Node,
+    store::{GraphStore, SymbolView},
+};
 use gitcortex_mcp::mcp::agent::{self, AgentQueryOptions, AgentStatus};
-use gitcortex_mcp::mcp::readiness;
+use gitcortex_mcp::mcp::{readiness, wiki};
 use gitcortex_store::branch::mutation_marker_path;
 use gitcortex_store::kuzu::KuzuGraphStore;
 use std::path::Path;
@@ -599,6 +602,10 @@ fn interrupted_mutation_fails_closed_until_rebuilt() {
     assert!(store
         .lookup_symbol("main", "Client.request", false)
         .is_err());
+    assert!(wiki::render_symbol(&store, "main", "Client.request", false).is_err());
+    assert!(
+        agent::select_symbol(&store, "main", "Client.request", false, SymbolView::Page).is_err()
+    );
 
     let (full, _) = gitcortex_indexer::IncrementalIndexer::new(&root)
         .unwrap()
@@ -608,4 +615,218 @@ fn interrupted_mutation_fails_closed_until_rebuilt() {
     assert!(!marker.exists());
     let after = agent::find_callers(&store, "main", "Client.request", 1, opts(false)).unwrap();
     assert_eq!(after.evidence.len(), 1, "{:?}", after.evidence);
+}
+
+#[test]
+fn wiki_returns_candidates_for_an_ambiguous_name() {
+    let (_repo, store) = repo_with(CROSS);
+    let page = wiki::render_symbol(&store, "main", "dispatch", false).unwrap();
+    assert_eq!(page.status, AgentStatus::Ambiguous, "{}", page.markdown);
+    let mut files: Vec<&str> = page.candidates.iter().map(|c| c.file.as_str()).collect();
+    files.sort_unstable();
+    assert_eq!(files, ["pkg/alpha.py", "pkg/beta.py"]);
+    for candidate in &page.candidates {
+        assert!(page.markdown.contains(&candidate.id), "{}", page.markdown);
+    }
+    assert!(!page.markdown.contains("## "), "{}", page.markdown);
+}
+
+#[test]
+fn wiki_by_node_id_shows_only_that_definitions_neighbors() {
+    let (_repo, store) = repo_with(CROSS);
+    let candidates = wiki::render_symbol(&store, "main", "dispatch", false)
+        .unwrap()
+        .candidates;
+    for (file, own, other) in [
+        ("pkg/alpha.py", "alpha", "beta"),
+        ("pkg/beta.py", "beta", "alpha"),
+    ] {
+        let id = &candidates.iter().find(|c| c.file == file).unwrap().id;
+        let page = wiki::render_symbol(&store, "main", id, false).unwrap();
+        assert_eq!(page.status, AgentStatus::Ok, "{}", page.markdown);
+        for expected in [format!("`{own}_start`"), format!("`{own}_end`")] {
+            assert!(page.markdown.contains(&expected), "{}", page.markdown);
+        }
+        assert!(!page.markdown.contains(other), "{}", page.markdown);
+    }
+}
+
+#[test]
+fn wiki_hides_inferred_neighbors_until_opted_in_and_ranks_them_last() {
+    let (_repo, store) = loss6_store();
+    let strict = wiki::render_symbol(&store, "main", "orchestrate", false).unwrap();
+    assert!(
+        strict.markdown.contains("## Calls (3)"),
+        "{}",
+        strict.markdown
+    );
+    assert!(!strict.markdown.contains("smear` ("), "{}", strict.markdown);
+    assert_eq!(strict.inferred_omitted, 8);
+    let all = wiki::render_symbol(&store, "main", "orchestrate", true).unwrap();
+    assert!(all.markdown.contains("## Calls (11)"), "{}", all.markdown);
+    assert_eq!(all.inferred_omitted, 0);
+    let first_inferred = all.markdown.find("`smear`").unwrap();
+    for name in ["real_step_one", "real_step_two", "real_step_three"] {
+        assert!(all.markdown.find(name).unwrap() < first_inferred);
+    }
+}
+
+#[test]
+fn wiki_reports_an_unknown_name_as_not_found() {
+    let (_repo, store) = repo_with(CROSS);
+    let page = wiki::render_symbol(&store, "main", "no_such_symbol", false).unwrap();
+    assert_eq!(page.status, AgentStatus::NotFound, "{}", page.markdown);
+}
+
+const GSON: &str =
+    "public class Gson {\n    public Gson() {}\n    public String toJson() { return \"\"; }\n}\n";
+
+#[test]
+fn wiki_shows_a_type_over_its_own_same_named_member() {
+    let (_repo, store) = repo_with(&[("java/Gson.java", GSON)]);
+    assert_eq!(
+        store
+            .lookup_symbol("main", "Gson", false)
+            .unwrap()
+            .iter()
+            .filter(|n| matches!(n.kind, NodeKind::Struct | NodeKind::Function))
+            .count(),
+        2
+    );
+    let page = wiki::render_symbol(&store, "main", "Gson", false).unwrap();
+    assert_eq!(page.status, AgentStatus::Ok, "{}", page.markdown);
+    assert!(
+        page.markdown.starts_with("# Gson (struct)"),
+        "{}",
+        page.markdown
+    );
+    let strict = agent::find_callers(&store, "main", "Gson", 1, opts(false)).unwrap();
+    assert_eq!(strict.status, AgentStatus::Ambiguous, "{}", strict.answer);
+}
+
+#[test]
+fn wiki_stays_ambiguous_when_a_same_named_method_is_unrelated() {
+    for files in [
+        &[
+            ("go/echo.go", "package web\n\ntype Echo struct{}\n"),
+            ("go/context.go", "package web\n\ntype Context struct{}\n\nfunc (c *Context) Echo() int { return 1 }\n"),
+        ][..],
+        &[(
+            "rs/lib.rs",
+            "pub struct Echo;\npub struct Context;\nimpl Context { pub fn Echo(&self) {} }\n",
+        )][..],
+        &[
+            ("java/Gson.java", GSON),
+            ("java/Other.java", "public class Other {\n    public void Gson() {}\n}\n"),
+        ][..],
+    ] {
+        let (_repo, store) = repo_with(files);
+        let name = if files[0].0.starts_with("java") { "Gson" } else { "Echo" };
+        let page = wiki::render_symbol(&store, "main", name, false).unwrap();
+        assert_eq!(page.status, AgentStatus::Ambiguous, "{}", page.markdown);
+        assert!(page.candidates.len() >= 2, "{}", page.markdown);
+    }
+}
+
+const NON_CODE: &[(&str, &str)] = &[
+    (
+        "src/lib.rs",
+        "pub mod widgets {\n    pub fn helper() {}\n}\n",
+    ),
+    (
+        "docs/guide.md",
+        "# Guide\n\n## Install Steps\n\ntext\n\n## Shared Title\n\ntext\n\n## helper\n\ntext\n",
+    ),
+    ("docs/other.md", "# Other\n\n## Shared Title\n\ntext\n"),
+];
+
+#[test]
+fn wiki_renders_module_file_folder_and_section_pages() {
+    let (_repo, store) = repo_with(NON_CODE);
+    let nodes = store.list_all_nodes("main").unwrap();
+    for (kind, name) in [
+        (NodeKind::Module, "widgets"),
+        (NodeKind::File, "guide.md"),
+        (NodeKind::Folder, "docs"),
+        (NodeKind::Section, "Install Steps"),
+    ] {
+        let node = nodes
+            .iter()
+            .find(|n| n.kind == kind && n.name == name)
+            .unwrap_or_else(|| {
+                let all: Vec<_> = nodes
+                    .iter()
+                    .map(|n| (&n.kind, &n.name, &n.qualified_name))
+                    .collect();
+                panic!("no {kind} {name}: {all:?}")
+            });
+        for selector in [
+            name.to_owned(),
+            node.qualified_name.clone(),
+            node.id.as_str(),
+        ] {
+            let page = wiki::render_symbol(&store, "main", &selector, false).unwrap();
+            assert_eq!(
+                page.status,
+                AgentStatus::Ok,
+                "{selector}: {}",
+                page.markdown
+            );
+            let heading = format!("# {name} ({kind})");
+            assert!(
+                page.markdown.starts_with(&heading),
+                "{selector}: {}",
+                page.markdown
+            );
+        }
+    }
+}
+
+#[test]
+fn wiki_lists_same_named_pages_and_code_symbols_still_win() {
+    let (_repo, store) = repo_with(NON_CODE);
+    let shared = wiki::render_symbol(&store, "main", "Shared Title", false).unwrap();
+    assert_eq!(shared.status, AgentStatus::Ambiguous, "{}", shared.markdown);
+    let mut files: Vec<&str> = shared.candidates.iter().map(|c| c.file.as_str()).collect();
+    files.sort_unstable();
+    assert_eq!(files, ["docs/guide.md", "docs/other.md"]);
+    let code = wiki::render_symbol(&store, "main", "helper", false).unwrap();
+    assert!(
+        code.markdown.starts_with("# helper (function)"),
+        "{}",
+        code.markdown
+    );
+}
+
+#[test]
+fn qualified_names_differing_only_in_case_resolve_by_exact_spelling() {
+    let (_repo, store) = repo_with(&[(
+        "go/client.go",
+        "package web\n\ntype Client struct{}\n\nfunc (c *Client) Run() int { return 1 }\nfunc (c *Client) run() int { return 2 }\n",
+    )]);
+    for name in ["Run", "run"] {
+        let node = store.lookup_symbol("main", name, false).unwrap().remove(0);
+        assert_eq!(node.name, name);
+        let r = agent::symbol_context(&store, "main", &node.qualified_name, opts(false)).unwrap();
+        assert_eq!(r.status, AgentStatus::Ok, "{}", r.answer);
+        assert_eq!(r.symbol.unwrap().name, name);
+    }
+}
+
+#[test]
+fn wiki_shows_a_go_type_over_its_method_in_another_package_file() {
+    let (_repo, store) = repo_with(&[
+        ("go/echo.go", "package web\n\ntype Echo struct{}\n"),
+        (
+            "go/methods.go",
+            "package web\n\nfunc (e *Echo) Echo() int { return 1 }\n",
+        ),
+    ]);
+    let page = wiki::render_symbol(&store, "main", "Echo", false).unwrap();
+    assert_eq!(page.status, AgentStatus::Ok, "{}", page.markdown);
+    assert!(
+        page.markdown.starts_with("# Echo (struct)"),
+        "{}",
+        page.markdown
+    );
 }
