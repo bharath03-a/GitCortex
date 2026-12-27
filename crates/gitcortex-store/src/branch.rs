@@ -16,6 +16,8 @@ use directories::BaseDirs;
 use gitcortex_core::error::{GitCortexError, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::swap;
+
 /// Version of the repository storage identity scheme.
 ///
 /// External checkpoint and cache consumers include this value in their cache
@@ -825,22 +827,45 @@ pub fn wipe_repo_data(repo_id: &str) -> Result<()> {
     remove_entries_except_lock(&data_dir(repo_id))
 }
 
+/// Index claims go before the WAL, and the WAL before its database. Killed in
+/// between, the store is rebuilt instead of served without the WAL's rows.
 fn remove_entries_except_lock(dir: &Path) -> Result<()> {
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(GitCortexError::Io(error)),
-    };
-    for entry in entries {
+    if !dir.try_exists()? {
+        return Ok(());
+    }
+    withdraw_index_claims(dir)?;
+    let [db, wal] = payload_files_in_dir(dir);
+    swap::remove_file(&wal)?;
+    swap::remove_file(&db)?;
+    for entry in fs::read_dir(dir)? {
         let entry = entry?;
         if entry.file_name() == "serve.lock" {
             continue;
         }
-        let file_type = entry.file_type()?;
-        if file_type.is_dir() {
-            fs::remove_dir_all(entry.path())?;
+        if entry.file_type()?.is_dir() {
+            swap::remove_dir(&entry.path())?;
         } else {
-            fs::remove_file(entry.path())?;
+            swap::remove_file(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// Never equal to a rules hash, so the next index run replaces every file. A
+/// missing marker would match a repository without ignore rules, and files
+/// deleted since the graph was written would keep their symbols.
+const REBUILD_RULES_MARKER: &str = "rebuild-after-restore";
+
+/// Withdraw every branch's claim to hold its last indexed commit.
+pub(crate) fn withdraw_index_claims(dir: &Path) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|ext| ext == "sha") {
+            let rules = path.with_extension("ignore");
+            write_atomic(&rules, REBUILD_RULES_MARKER.as_bytes())?;
+            // An empty marker would mean that there are no ignore rules.
+            swap::sync_file(&rules)?;
+            swap::remove_file(&path)?;
         }
     }
     Ok(())

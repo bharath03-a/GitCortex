@@ -194,8 +194,10 @@ pub struct GetSubgraphParams {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct WikiSymbolParams {
-    /// Symbol to summarise (unqualified name).
+    /// Symbol to summarise: name, exact qualified name, or node id.
     pub name: String,
+    /// Also list name-only (inferred) neighbors. Default false.
+    pub include_inferred: Option<bool>,
     pub branch: Option<String>,
 }
 

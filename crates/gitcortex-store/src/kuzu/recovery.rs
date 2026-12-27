@@ -10,11 +10,6 @@ use crate::{
     swap::{self, SwapFiles, BACKUP_PREFIX, DISCARD_PREFIX, STAGING_PREFIX},
 };
 
-/// Never equal to a rules hash, so the next index run replaces every file. A
-/// missing marker would match a repository without ignore rules, and files
-/// deleted since the restored graph was written would keep their symbols.
-const REBUILD_RULES_MARKER: &str = "rebuild-after-restore";
-
 /// Whether the graph may be used after recovery.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Recovery {
@@ -34,21 +29,6 @@ impl Recovery {
             )),
         }
     }
-}
-
-/// Withdraw every branch's claim to hold its last indexed commit.
-fn withdraw_index_claims(dir: &Path) -> Result<()> {
-    for entry in fs::read_dir(dir)? {
-        let path = entry?.path();
-        if path.extension().is_some_and(|ext| ext == "sha") {
-            let rules = path.with_extension("ignore");
-            branch::write_atomic(&rules, REBUILD_RULES_MARKER.as_bytes())?;
-            // An empty marker would mean that there are no ignore rules.
-            swap::sync_file(&rules)?;
-            fs::remove_file(&path)?;
-        }
-    }
-    swap::sync_dir(dir)
 }
 
 /// Suffixes of the swaps with files left in `dir`, oldest first.
@@ -160,7 +140,7 @@ fn undo_partial_publish(dir: &Path, swap: &SwapFiles) -> Result<()> {
     {
         return Ok(());
     }
-    withdraw_index_claims(dir)?;
+    branch::withdraw_index_claims(dir)?;
     if !swap::exists(&swap.live_wal) {
         // Back to an unfinished swap, whose backup is restored next.
         swap::rename(&swap.live_db, &staged_db)?;
@@ -192,7 +172,7 @@ fn restore_live_graph(dir: &Path, swaps: &[SwapFiles]) -> Result<Recovery> {
     }
     let is_last_live_graph = unfinished.is_some() && !swaps.iter().any(is_discarded);
     if !is_last_live_graph {
-        withdraw_index_claims(dir)?;
+        branch::withdraw_index_claims(dir)?;
     }
     if let Some(swap) = chosen {
         if unfinished.is_none() && swap::exists(&swap.backup_wal) {
