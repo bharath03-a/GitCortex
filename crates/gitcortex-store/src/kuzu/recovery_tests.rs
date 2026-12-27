@@ -316,3 +316,25 @@ fn a_kill_at_any_step_of_a_prune_loses_nothing() {
     assert_all_recover(&points[1..], "prune");
     assert_recovered(&target, "prune");
 }
+
+#[test]
+fn a_kill_at_any_step_of_restoring_an_older_backup_is_resumed() {
+    let store = Store::new();
+    let [live_db, live_wal] = branch::payload_files_in_dir(&store.dir);
+    let backup = |suffix: &str| store.dir.join(format!("graph.kuzu.pre-compact-7{suffix}"));
+    fs::rename(&live_db, backup("")).unwrap();
+    fs::rename(&live_wal, backup(".wal")).unwrap();
+
+    let points = kill_points(&store.dir, || {
+        assert_eq!(recover_dir(&store.dir).unwrap(), Recovery::Usable);
+    });
+    assert!(points.len() >= 2, "{}", points.len());
+    for dir in points.iter().map(TempDir::path).chain([&*store.dir]) {
+        assert_eq!(recover_dir(dir).unwrap(), Recovery::Usable);
+        for file in branch::payload_files_in_dir(dir) {
+            assert!(fs::metadata(file).unwrap().len() > 0);
+        }
+        assert!(!dir.join("main.sha").exists());
+        assert!(!dir.join("compact-7").exists());
+    }
+}

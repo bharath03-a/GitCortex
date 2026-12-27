@@ -195,6 +195,11 @@ fn restore_live_graph(dir: &Path, swaps: &[SwapFiles]) -> Result<Recovery> {
         withdraw_index_claims(dir)?;
     }
     if let Some(swap) = chosen {
+        if unfinished.is_none() && swap::exists(&swap.backup_wal) {
+            // Killed between the two renames, this looks like an unfinished swap
+            // and is resumed. The claims are already withdrawn.
+            swap.mark_unfinished()?;
+        }
         swap.restore_backup()?;
         tracing::warn!(
             backup = %swap.backup_db.display(),
