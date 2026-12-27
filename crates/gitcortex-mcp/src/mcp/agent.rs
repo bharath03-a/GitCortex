@@ -426,6 +426,7 @@ pub fn find_callers<S: GraphStore + ?Sized>(
             pairs.extend(store.find_callers_by_id_with_confidence(branch, target_id)?);
         }
         frontier = collect_hop(
+            &target.id.as_str(),
             &mut pairs,
             &mut best,
             &mut visited,
@@ -976,6 +977,7 @@ pub fn find_callees<S: GraphStore + ?Sized>(
             pairs.extend(store.find_callees_by_id_with_confidence(branch, id)?);
         }
         frontier = collect_hop(
+            &target.id.as_str(),
             &mut pairs,
             &mut best,
             &mut visited,
@@ -1594,6 +1596,7 @@ fn candidate_rank(node: &Node) -> (u8, u8) {
 /// eligible for a later verified edge; only first-time nodes extend the
 /// frontier. Returns the next frontier.
 fn collect_hop(
+    target_id: &str,
     pairs: &mut Vec<(Node, EdgeConfidence)>,
     best: &mut HashMap<String, EdgeConfidence>,
     visited: &mut HashSet<String>,
@@ -1604,6 +1607,9 @@ fn collect_hop(
     let mut next = Vec::new();
     pairs.retain(|(node, confidence)| {
         let id = node.id.as_str();
+        if id == target_id {
+            return false;
+        }
         if *confidence == EdgeConfidence::Inferred && !include_inferred {
             omitted.insert(id);
             return false;

@@ -953,3 +953,80 @@ fn verified_callees_across_hops_claim_budget_before_inferred() {
     assert_eq!(got.len(), 4);
     assert_eq!(got.iter().filter(|(_, _, c)| c == "inferred").count(), 2);
 }
+
+fn cycle_store() -> (tempfile::TempDir, KuzuGraphStore) {
+    let (t, mut store) = build_store(&[(
+        "pkg/m.py",
+        plain_defs(&["rec_fn", "cyc_a", "cyc_b", "cyc_ghost"]),
+    )]);
+    add_edge(&mut store, "rec_fn", "rec_fn", EdgeConfidence::Extracted, 1);
+    add_edge(&mut store, "cyc_a", "cyc_b", EdgeConfidence::Extracted, 1);
+    add_edge(&mut store, "cyc_b", "cyc_a", EdgeConfidence::Extracted, 2);
+    add_edge(
+        &mut store,
+        "cyc_a",
+        "cyc_ghost",
+        EdgeConfidence::Inferred,
+        3,
+    );
+    add_edge(
+        &mut store,
+        "cyc_ghost",
+        "cyc_a",
+        EdgeConfidence::Inferred,
+        4,
+    );
+    (t, store)
+}
+
+#[test]
+fn callers_never_include_the_query_target() {
+    let _l = KUZU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_t, store) = cycle_store();
+    for include_inferred in [false, true] {
+        let rec = agent::find_callers(&store, "main", "rec_fn", 2, opts(include_inferred, 50))
+            .expect("rec");
+        assert!(rec.evidence.is_empty(), "{rec:?}");
+        assert_eq!(rec.coverage.total, 0);
+        assert_eq!(rec.risk_level, "LOW");
+        let cyc = agent::find_callers(&store, "main", "cyc_a", 3, opts(include_inferred, 50))
+            .expect("cyc");
+        let names: Vec<_> = cyc.evidence.iter().map(|e| e.symbol.as_str()).collect();
+        assert!(!names.contains(&"cyc_a"), "{names:?}");
+        assert!(names.contains(&"cyc_b"), "{names:?}");
+        assert_eq!(cyc.coverage.confidence_mix.extracted, 1, "{cyc:?}");
+        let omitted = if include_inferred { 0 } else { 1 };
+        assert_eq!(
+            cyc.coverage.confidence_mix.inferred_omitted, omitted,
+            "{cyc:?}"
+        );
+    }
+}
+
+#[test]
+fn callees_never_include_the_query_target() {
+    let _l = KUZU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_t, store) = cycle_store();
+    let all = |r: &agent::AgentCalleesResponse| -> Vec<String> {
+        r.hops
+            .iter()
+            .flat_map(|h| h.callees.iter().map(|c| c.name.clone()))
+            .collect()
+    };
+    for include_inferred in [false, true] {
+        let rec =
+            agent::find_callees(&store, "main", "rec_fn", 2, opts(include_inferred, 50)).unwrap();
+        assert!(all(&rec).is_empty(), "{rec:?}");
+        assert_eq!(rec.coverage.total, 0);
+        let cyc =
+            agent::find_callees(&store, "main", "cyc_a", 3, opts(include_inferred, 50)).unwrap();
+        let names = all(&cyc);
+        assert!(!names.iter().any(|n| n == "cyc_a"), "{names:?}");
+        assert!(names.iter().any(|n| n == "cyc_b"), "{names:?}");
+        let omitted = if include_inferred { 0 } else { 1 };
+        assert_eq!(
+            cyc.coverage.confidence_mix.inferred_omitted, omitted,
+            "{cyc:?}"
+        );
+    }
+}
