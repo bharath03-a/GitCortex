@@ -2313,9 +2313,7 @@ impl GitCortexServer {
                 None,
             ));
         }
-        let t0 = std::time::Instant::now();
         let branch = self.resolve_branch(params.get("branch").and_then(|v| v.as_str()));
-        let mut fresh = t0.elapsed();
         // Pin branch once per request so a checkout cannot change the scope
         // between readiness checking and the inner tool's branch resolution.
         params.insert("branch".to_owned(), json!(branch));
@@ -2337,9 +2335,7 @@ impl GitCortexServer {
                 .await
                 .map_err(|_| rmcp::ErrorData::internal_error("readiness task panicked", None))?
         };
-        let t0 = std::time::Instant::now();
         let before = inspect().await?;
-        fresh += t0.elapsed();
         let generation = self.graph_revision.load(Ordering::Acquire);
         let safety_sensitive = matches!(action.as_str(), "find_unused_symbols" | "detect_changes");
         // An outdated graph still answers, like `unverified`: its evidence is
@@ -2414,10 +2410,7 @@ impl GitCortexServer {
             self.index_memo.reset();
             return Ok(result);
         }
-        let t0 = std::time::Instant::now();
         let after = inspect().await?;
-        fresh += t0.elapsed();
-        tracing::info!("freshness_us={}", fresh.as_micros());
         if before != after || generation != self.graph_revision.load(Ordering::Acquire) {
             self.index_memo.reset();
             return Ok(CallToolResult::structured_error(json!({
