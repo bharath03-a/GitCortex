@@ -14,7 +14,7 @@ are tag dates.
 
 - **The graph store stays small by itself:** hooks, `gcx init`, `gcx index`, and the daemon at startup compact the graph once it reaches about three times its compacted size. The commit that triggers it takes a few seconds longer. Small writes now stay in the WAL until it reaches 1 MB, which slows file growth.
 - **`gcx storage compact --if-needed`** needs 16 MiB of savings instead of 32 MiB and no longer waits 24 hours after a successful compaction.
-- **Cheaper freshness checks:** an MCP call no longer starts `git` about seven times to check that the graph is current. On httpx the check fell from 52 ms to 5 ms per call. HEAD and the working tree are still read from disk before and after every query (GCX-10).
+- **Cheaper freshness checks:** an MCP call no longer starts `git` about seven times to check that the graph is current. On httpx the check fell from about 50 ms to 5 ms per call. HEAD and the working tree are still read from disk before and after every query (GCX-10).
 - **Groundwork for cleaning up stores of deleted checkouts (GCX-134):** opening a store now also takes a shared lock in `.lifecycle/` in the data root and records which folder held the checkout (`checkout_parent` in `repo.json`). Nothing is removed automatically.
 - **`gcx status` reports stores without a recorded checkout:** it prints their count, their size, and the command that previews their removal.
 
