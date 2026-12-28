@@ -1292,7 +1292,7 @@ Show which nodes were added or removed between two branches.
 
 #### `detect_changes`
 
-Map current staged (or HEAD) changes to affected symbols + their callers.
+Map current staged changes (or, if nothing is staged, all changes against HEAD) to affected symbols + their callers. Git diff settings such as `diff.noprefix`, `color.ui` and `diff.external` have no effect.
 
 **Parameters:**
 
@@ -1300,7 +1300,7 @@ Map current staged (or HEAD) changes to affected symbols + their callers.
 |-----------|------|----------|-------------|
 | `branch` | `string` | no | Branch to query indexed graph against |
 
-**Returns:** `{ risk_level, total_affected, changed_symbols[] }`. Each symbol includes its direct callers. Returns a text message if no changes are detected.
+**Returns:** `{ risk_level, total_affected, changed_symbols[] }`. Each symbol includes its direct callers. A deleted symbol or file has `deleted: true`; its lines refer to `HEAD`, and its callers are those that still name it. Returns a text message if no changes are detected, and an error if git changes cannot be read.
 
 Risk levels: `LOW` (≤5 affected), `MEDIUM` (6–20), `HIGH` (21–50), `CRITICAL` (51+).
 
@@ -1377,6 +1377,8 @@ Use this to map a stack trace, diff hunk, or grep result to the symbols responsi
 #### `find_unused_symbols`
 
 Find symbols with zero callers or type references — dead code candidates.
+
+A name with more than 8 same-language definitions gets no edges. Such definitions are left out if any stored call or type reference may target them, so some that are really unused can be missing.
 
 **Parameters:**
 

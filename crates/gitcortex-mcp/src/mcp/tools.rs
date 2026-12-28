@@ -12,7 +12,7 @@ use gitcortex_store::kuzu::KuzuGraphStore;
 
 use crate::embeddings::{Embedder, SemanticIndex};
 
-use super::git_helpers::{parse_diff_hunks, run_git_diff};
+use super::git_helpers::working_changes;
 use super::helpers::{detect_current_branch, parse_node_kind, parse_visibility};
 use super::params::*;
 
@@ -968,60 +968,44 @@ impl GitCortexServer {
     /// Detect which indexed symbols are affected by current staged (or HEAD) changes.
     #[tool(
         description = "Use before committing or reviewing local edits: changed symbols, their callers, and risk. Map the current git diff (staged changes, or HEAD diff if nothing is staged) \
-        to the indexed symbol graph. Returns which functions/structs were changed, their direct callers, \
-        and a risk level. Use this before committing to understand blast radius automatically."
+        to the indexed symbol graph. Returns which functions/structs were changed or deleted (`deleted: true`, \
+        with the callers that still name them), their direct callers, and a risk level. Use this before committing to understand blast radius automatically."
     )]
     fn detect_changes(&self, Parameters(p): Parameters<DetectChangesParams>) -> CallToolResult {
-        let branch = self.resolve_branch(p.branch.as_deref());
+        self.detect_changes_for(&self.resolve_branch(p.branch.as_deref()))
+    }
 
-        let diff_text = run_git_diff(&self.repo_root, &["diff", "--staged"])
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| run_git_diff(&self.repo_root, &["diff", "HEAD"]))
-            .unwrap_or_default();
-
-        if diff_text.trim().is_empty() {
-            return CallToolResult::success(vec![ContentBlock::text(
-                "No staged or unstaged changes detected.",
-            )]);
-        }
-
-        let hunks = parse_diff_hunks(&diff_text);
+    pub(crate) fn detect_changes_for(&self, branch: &str) -> CallToolResult {
+        let changes = match working_changes(&self.repo_root) {
+            Ok(Some(changes)) => changes,
+            Ok(None) => {
+                return CallToolResult::success(vec![ContentBlock::text(
+                    "No staged or unstaged changes detected.",
+                )])
+            }
+            Err(e) => {
+                return CallToolResult::error(vec![ContentBlock::text(format!(
+                    "could not read the git changes: {e:#}"
+                ))])
+            }
+        };
         let store = match self.store.lock() {
             Ok(g) => g,
             Err(_) => {
                 return CallToolResult::error(vec![ContentBlock::text("store mutex poisoned")])
             }
         };
-
-        let mut changed_symbols: Vec<serde_json::Value> = Vec::new();
-        let mut total_affected: usize = 0;
-
-        for (file_path, ranges) in &hunks {
-            let path = PathBuf::from(file_path);
-            let definitions = match store.list_definitions(&branch, &path) {
-                Ok(d) => d,
-                Err(_) => continue,
-            };
-            for node in &definitions {
-                let overlaps = ranges
-                    .iter()
-                    .any(|(s, e)| node.span.start_line <= *e && node.span.end_line >= *s);
-                if !overlaps {
-                    continue;
-                }
-                let callers = store.find_callers(&branch, &node.name).unwrap_or_default();
-                let caller_names: Vec<&str> = callers.iter().map(|c| c.name.as_str()).collect();
-                total_affected += 1 + caller_names.len();
-                changed_symbols.push(json!({
-                    "kind": node.kind.to_string(),
-                    "name": node.name,
-                    "file": file_path,
-                    "start_line": node.span.start_line,
-                    "end_line": node.span.end_line,
-                    "callers": caller_names,
-                }));
+        let symbols = match super::detect_changes::changed_symbols(&*store, branch, &changes) {
+            Ok(symbols) => symbols,
+            Err(e) => {
+                return CallToolResult::error(vec![ContentBlock::text(format!(
+                    "query failed: {e}"
+                ))])
             }
-        }
+        };
+
+        let total_affected: usize = symbols.iter().map(|s| 1 + s.callers.len()).sum();
+        let changed_symbols: Vec<_> = symbols.iter().map(|s| s.to_json()).collect();
 
         if changed_symbols.is_empty() {
             return CallToolResult::success(vec![ContentBlock::text(
@@ -1367,7 +1351,8 @@ impl GitCortexServer {
     /// Find symbols with no callers or type references — potential dead code.
     #[tool(
         description = "Use when looking for dead code to remove. Find symbols that are never called or used as a type anywhere in the indexed \
-        codebase. Investigation leads only: verify source, dynamic uses, and tests before removing or renaming. \
+        codebase. Names with too many same-name definitions to resolve are left out if anything references them. \
+        Investigation leads only: verify source, dynamic uses, and tests before removing or renaming. \
         Pass kind='function' to restrict to functions only."
     )]
     fn find_unused_symbols(
