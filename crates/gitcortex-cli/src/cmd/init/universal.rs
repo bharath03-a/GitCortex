@@ -254,6 +254,11 @@ pub fn initial_index(repo_root: &Path) -> Result<(usize, usize)> {
             "graph store looks inconsistent: {nodes} nodes but {edges} edges on {branch}; run `gcx clean && gcx init`"
         );
     }
+    let created_graph = store.created_graph();
+    drop(store);
+    if created_graph {
+        KuzuGraphStore::record_new_graph_size(repo_root);
+    }
     Ok((nodes, edges))
 }
 

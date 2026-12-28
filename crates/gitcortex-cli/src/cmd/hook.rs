@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use gitcortex_core::store::GraphStore;
@@ -6,7 +6,9 @@ use gitcortex_indexer::{IncrementalIndexer, INDEX_DERIVATION_VERSION};
 use gitcortex_mcp::mcp::branch_gc::{prune_stale_branches, GitKeepState};
 use gitcortex_store::{branch as store_branch, kuzu::KuzuGraphStore, meta};
 
-use crate::cmd::{export, init::helpers::repo_root, serve_lock};
+use crate::cmd::{auto_compact, export, init::helpers::repo_root, serve_lock};
+
+const DAEMON_ANSWER_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Git inventory for a due branch GC. Taken before the store is opened so a
 /// stalled Git never holds the repository lock.
@@ -67,13 +69,18 @@ fn maybe_run_daily_branch_gc(
 }
 
 pub fn run(branch_switch: bool) -> Result<()> {
-    let t0 = Instant::now();
     let repo_root = repo_root()?;
 
     // The long-lived MCP server owns the embedded Kuzu connection. Its watcher
     // synchronizes commits and branch changes, so a hook must not contend for
     // the same process-exclusive database lock.
     if serve_lock::is_active(&repo_root)? {
+        // Any other owner will not index this commit.
+        anyhow::ensure!(
+            daemon_answers(&repo_root)?,
+            "the graph store is in use ({}); the next hook indexes this commit",
+            store_branch::repository_lock_owner(&repo_root)
+        );
         tracing::debug!(
             branch_switch,
             "active MCP server will synchronize Git state"
@@ -81,25 +88,41 @@ pub fn run(branch_switch: bool) -> Result<()> {
         return Ok(());
     }
 
-    let branch = current_branch(&repo_root)?;
+    index_head(&repo_root, branch_switch)?;
+    auto_compact::run(&repo_root);
+    Ok(())
+}
+
+fn daemon_answers(repo_root: &std::path::Path) -> Result<bool> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("failed to build tokio runtime")?;
+    let answers = gitcortex_mcp::mcp::server::daemon_answers(repo_root, DAEMON_ANSWER_TIMEOUT);
+    Ok(runtime.block_on(answers))
+}
+
+fn index_head(repo_root: &std::path::Path, branch_switch: bool) -> Result<()> {
+    let t0 = Instant::now();
+    let branch = current_branch(repo_root)?;
     let gc_inventory = branch_switch
-        .then(|| due_branch_gc_inventory(&repo_root))
+        .then(|| due_branch_gc_inventory(repo_root))
         .flatten();
-    let mut store = KuzuGraphStore::open(&repo_root).context("failed to open graph store")?;
+    let mut store = KuzuGraphStore::open(repo_root).context("failed to open graph store")?;
     store.check_graph_readable(&branch)?;
 
     if branch_switch {
-        maybe_run_daily_branch_gc(&repo_root, &mut store, gc_inventory.as_ref());
+        maybe_run_daily_branch_gc(repo_root, &mut store, gc_inventory.as_ref());
     }
 
     let last_sha = store.last_indexed_sha(&branch)?;
     let dirty_overlay = store.working_tree_dirty(&branch)?;
-    let rules_before = gitcortex_mcp::mcp::ignore_rules::rules_hash(&repo_root).ok();
+    let rules_before = gitcortex_mcp::mcp::ignore_rules::rules_hash(repo_root).ok();
     let rules_mismatch = rules_before.as_ref().is_none_or(|rules| {
-        !gitcortex_mcp::mcp::ignore_rules::indexed_rules_match(&repo_root, &branch, rules)
+        !gitcortex_mcp::mcp::ignore_rules::indexed_rules_match(repo_root, &branch, rules)
             .unwrap_or(false)
     });
-    let indexer = IncrementalIndexer::new(&repo_root).context("failed to create indexer")?;
+    let indexer = IncrementalIndexer::new(repo_root).context("failed to create indexer")?;
     // The overlay may have replaced files outside the commit diff.
     let from_scratch = dirty_overlay || rules_mismatch || last_sha.is_none();
 
@@ -120,7 +143,7 @@ pub fn run(branch_switch: bool) -> Result<()> {
         );
     }
 
-    gitcortex_mcp::mcp::readiness::remove_overlay_checkpoint(&repo_root, &branch)?;
+    gitcortex_mcp::mcp::readiness::remove_overlay_checkpoint(repo_root, &branch)?;
     store.bump_mutation_epoch(&branch)?;
     if !diff.is_empty() {
         store.set_working_tree_dirty(&branch, true)?;
@@ -132,9 +155,9 @@ pub fn run(branch_switch: bool) -> Result<()> {
         store.set_index_derivation_version(&branch, INDEX_DERIVATION_VERSION)?;
     }
     if let Some(rules) = rules_before.as_ref() {
-        if gitcortex_mcp::mcp::ignore_rules::rules_hash(&repo_root).ok() == rules_before {
+        if gitcortex_mcp::mcp::ignore_rules::rules_hash(repo_root).ok() == rules_before {
             gitcortex_mcp::mcp::ignore_rules::persist_indexed_rules(
-                &repo_root,
+                repo_root,
                 &branch,
                 rules.as_deref(),
             )?;
@@ -175,7 +198,7 @@ pub fn run(branch_switch: bool) -> Result<()> {
     }
 
     // Regenerate context.md if it was previously exported (opt-in).
-    export::refresh_if_exists(&repo_root, &store, &branch);
+    export::refresh_if_exists(repo_root, &store, &branch);
 
     Ok(())
 }

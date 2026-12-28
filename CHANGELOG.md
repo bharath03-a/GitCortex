@@ -12,7 +12,11 @@ are tag dates.
 ### Changed
 - **`get_subgraph` hides inferred edges by default:** name-only (inferred) edges are no longer shown or traversed, so symbols reachable only through them are absent. Pass `include_inferred` (MCP) or `--include-inferred` (CLI) to restore them; the hidden count is reported in `coverage.confidence_mix.inferred_omitted` and `next_action`.
 
+- **The graph store stays small by itself:** hooks, `gcx init`, `gcx index`, and the daemon at startup compact the graph once it reaches about three times its compacted size. The commit that triggers it takes a few seconds longer. Small writes now stay in the WAL until it reaches 1 MB, which slows file growth.
+- **`gcx storage compact --if-needed`** needs 16 MiB of savings instead of 32 MiB and no longer waits 24 hours after a successful compaction.
+
 ### Fixed
+- **A hook no longer skips a commit silently:** when another gcx command holds the graph store, the hook prints a warning, and the next hook indexes the commit.
 - **Interrupted compaction no longer loses rows or blocks later compaction:** the next open finishes or undoes a compaction, restore, or prune killed at any step, and removes its leftovers. Manual compaction now verifies the new graph before publishing it. A graph that gcx 0.8.x may have left with missing rows is refused with the command to rebuild it (`gcx clean && gcx init`).
 - **`gcx storage prune --unknown-older-than` checks the WAL:** a store whose WAL changed recently is no longer treated as old, and its age is checked again before it is deleted. A process waiting for the store while it is deleted no longer ends up with a lock that excludes nobody.
 - `wiki` (CLI and MCP) and the viz symbol endpoints no longer merge or silently pick between same-name symbols; ambiguous names return candidates with node IDs (a type still wins over its own same-named members in wiki and viz symbol context), and wiki omits name-only edges unless opted in (GCX-132).

@@ -383,9 +383,11 @@ impl KuzuGraphStore {
         // If a prior compaction crashed mid-swap, finish or undo it first.
         recovery::recover(&repo_id)?.require_usable()?;
 
-        Self::compact_locked(&repo_id, on_phase, None)?.ok_or_else(|| {
+        let report = Self::compact_locked(&repo_id, on_phase, None)?.ok_or_else(|| {
             GitCortexError::Store("compaction finished without replacing the graph".to_owned())
-        })
+        })?;
+        super::reclaim::record_compacted_size(&branch::data_dir(&repo_id));
+        Ok(report)
     }
 
     /// Compact while the caller holds the repository lock.

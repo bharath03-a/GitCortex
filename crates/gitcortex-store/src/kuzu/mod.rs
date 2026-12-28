@@ -1864,6 +1864,8 @@ pub struct BranchGcReport {
 /// inside it. Reads open a fresh `Connection` per operation; incremental writes
 /// reuse one persistent `Writer` so its prepared statements survive between
 /// `apply_diff` calls.
+/// Replaying the WAL costs each open up to about 0.1 s at this size.
+const CHECKPOINT_WAL_BYTES: i64 = 1024 * 1024;
 const DEFAULT_TRACE_MAX_VISITED: usize = 20_000;
 const DEFAULT_TRACE_MAX_ENDPOINTS: usize = 25;
 
@@ -1890,6 +1892,7 @@ pub struct KuzuGraphStore {
     /// Held for the store's lifetime so every in-process Kuzu owner participates
     /// in the same cross-process exclusion protocol.
     _repository_lock: Option<branch::RepositoryLock>,
+    created_graph: bool,
 }
 
 fn busy_lock_message(owner: &str) -> String {
@@ -1945,6 +1948,11 @@ impl KuzuGraphStore {
     pub fn open_for_init(repo_root: &Path) -> Result<Self> {
         let lock = acquire_repository_lock(repo_root, "initialization")?;
         Self::open_with_schema_policy(repo_root, true, Some(lock))
+    }
+
+    /// Whether opening this store created its graph file.
+    pub fn created_graph(&self) -> bool {
+        self.created_graph
     }
 
     /// Storage directory identifier for this open store.
@@ -2148,7 +2156,9 @@ impl KuzuGraphStore {
             std::fs::create_dir_all(parent)?;
         }
 
-        let db = Database::new(&db_path, SystemConfig::default()).map_err(|error| {
+        let created_graph = !db_path.exists();
+        let config = SystemConfig::default().checkpoint_threshold(CHECKPOINT_WAL_BYTES);
+        let db = Database::new(&db_path, config).map_err(|error| {
             let detail = error.to_string();
             if detail.to_ascii_lowercase().contains("lock") {
                 GitCortexError::Store(
@@ -2159,6 +2169,15 @@ impl KuzuGraphStore {
                 GitCortexError::Store(format!("open db: {detail}"))
             }
         })?;
+
+        // Kuzu never reuses the pages a checkpoint replaces, so checkpointing on
+        // every close would grow the file with each commit.
+        Connection::new(&db)
+            .and_then(|conn| {
+                conn.query("CALL force_checkpoint_on_close=false")
+                    .map(|_| ())
+            })
+            .map_err(|e| GitCortexError::Store(format!("configure db: {e}")))?;
 
         crate::meta::record_repo_open(&repo_id, repo_root)?;
         let registered = crate::meta::read_branch_registry(&repo_id)
@@ -2178,6 +2197,7 @@ impl KuzuGraphStore {
             trace_max_endpoints: DEFAULT_TRACE_MAX_ENDPOINTS,
             deep_max_seeds: 1_000,
             deep_max_nodes: 50_000,
+            created_graph,
             _repository_lock: repository_lock,
         })
     }

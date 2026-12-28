@@ -92,6 +92,19 @@ pub async fn daemon_readiness(repo_root: &Path) -> Result<serde_json::Value> {
         .context("daemon did not return index readiness; restart it with the current binary")
 }
 
+/// Whether a daemon completes an MCP handshake in time. A socket that merely
+/// accepts connections may belong to a process that is stuck or suspended.
+pub async fn daemon_answers(repo_root: &Path, timeout: Duration) -> bool {
+    use tokio::io::AsyncWriteExt;
+    let handshake = async {
+        let mut stream = tokio::net::UnixStream::connect(daemon_socket_path(repo_root)).await?;
+        stream.write_all(&[COMPACT_MODE]).await?;
+        ().serve(stream).await?.cancel().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    matches!(tokio::time::timeout(timeout, handshake).await, Ok(Ok(())))
+}
+
 /// Run one compact `gcx` action on the live daemon without starting one.
 pub async fn daemon_call(
     repo_root: &Path,
