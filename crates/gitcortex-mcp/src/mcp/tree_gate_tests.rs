@@ -7,6 +7,7 @@ use gitcortex_store::branch::{last_sha_path, storage_repo_id};
 use rmcp::{model::CallToolRequestParams, service::RunningService, RoleClient, ServiceExt};
 use serde_json::{json, Value};
 
+use super::checkout::Checkout;
 use super::readiness::IndexReadiness;
 use super::test_support::{commit_file, git, run_async, TempRepo};
 use super::tools::GitCortexServer;
@@ -311,7 +312,7 @@ fn failed_job_reports_stable_actionable_next_step() {
 
 fn scope_readiness(
     server: &GitCortexServer,
-    checkout: Option<&str>,
+    checkout: Option<&Checkout>,
     scope: &str,
 ) -> IndexReadiness {
     let store = server.store_context().store;

@@ -14,7 +14,7 @@ use gitcortex_store::branch::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::helpers::detect_current_branch;
+use super::checkout::Checkout;
 
 /// Maximum number of dirty in-scope source files that can be certified via an
 /// overlay checkpoint. Larger dirty sets stay `unverified` so `inspect` remains
@@ -299,16 +299,26 @@ pub fn inspect_with_pending(
     branch: &str,
     events_pending: bool,
 ) -> IndexReadiness {
+    let checkout = Checkout::read(root);
+    let scan = || changed_sources(root);
+    inspect_checkout(root, store, branch, events_pending, checkout.as_ref(), scan)
+}
+
+/// `checkout` must have been read for this check, and `scan` must read the disk.
+pub(crate) fn inspect_checkout(
+    root: &Path,
+    store: &dyn GraphStore,
+    branch: &str,
+    events_pending: bool,
+    checkout: Option<&Checkout>,
+    scan: impl FnOnce() -> anyhow::Result<Vec<PathBuf>>,
+) -> IndexReadiness {
     if let Some(state) = mutation_readiness(store, branch) {
         return state;
     }
-    let checkout_branch = detect_current_branch(root);
-    let checkout_revision = git(root, &["rev-parse", "--verify", "HEAD"]);
-    // Git shortens the checked-out `main` to `heads/main` when a tag shares
-    // its name, so compare the full ref as well.
-    let checkout_scope = checkout_branch.as_deref() == Some(branch)
-        || git(root, &["symbolic-ref", "--quiet", "HEAD"])
-            .is_some_and(|head| head.strip_prefix("refs/heads/") == Some(branch));
+    let checkout_branch = checkout.map(|checkout| checkout.branch.clone());
+    let checkout_revision = checkout.and_then(|checkout| checkout.head.clone());
+    let checkout_scope = checkout.is_some_and(|checkout| checkout.is(branch));
     let target_revision = if checkout_scope {
         checkout_revision.clone()
     } else {
@@ -317,7 +327,7 @@ pub fn inspect_with_pending(
     let indexed = store.last_indexed_sha(branch);
     let outdated = super::derivation::outdated(store, branch);
     let persisted_dirty = store.working_tree_dirty(branch);
-    let changed = changed_sources(root).ok();
+    let changed = scan().ok();
     let clean = changed.as_ref().map(|paths| paths.is_empty());
     let rules_mismatch = checkout_scope
         && (checkout_revision
@@ -336,7 +346,10 @@ pub fn inspect_with_pending(
             }
             _ => false,
         };
+    // Last, so that everything above describes one commit.
+    let moved = checkout.is_some_and(|checkout| !checkout.is_current(root));
     let state = match (&indexed, &target_revision, &checkout_revision, clean) {
+        _ if moved => "unavailable",
         (Err(_), _, _, _) | (_, None, _, _) | (_, _, None, _) | (_, _, _, None) => "unavailable",
         (Ok(None), _, _, _) => "missing",
         (Ok(Some(indexed)), Some(target), _, _) if indexed != target => "stale",
@@ -377,6 +390,7 @@ pub fn inspect_with_pending(
         working_tree_verified,
         reason: (state == "degraded").then_some(super::derivation::OUTDATED),
         next_action: match state {
+            _ if moved => "The checkout changed during this check; retry.",
             "ready" => "Verify source and tests; ignored, oversized, unsupported, and dynamic code can be absent from the static graph.",
             "degraded" => super::derivation::CHECKOUT_ACTION,
             "unverified" => "Working tree has edits; verify source and tests. Graph evidence cannot establish safety.",

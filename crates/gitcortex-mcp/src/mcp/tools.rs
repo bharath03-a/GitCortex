@@ -12,6 +12,7 @@ use gitcortex_store::kuzu::KuzuGraphStore;
 
 use crate::embeddings::{Embedder, SemanticIndex};
 
+use super::checkout::{Checkout, CheckoutCache};
 use super::git_helpers::working_changes;
 use super::helpers::{detect_current_branch, parse_node_kind, parse_visibility};
 use super::params::*;
@@ -66,7 +67,14 @@ pub struct GitCortexServer {
     pub semantic: Arc<Mutex<SemanticState>>,
     /// Per-session: fresh for each MCP connection (see `clone_with_mode`).
     index_memo: Arc<super::index_memo::ReadyIndexMemo>,
+    checkout: Arc<CheckoutCache>,
+    /// Runs once, between the first readiness check of a call and its query.
+    #[cfg(test)]
+    pub(crate) mid_call: MidCall,
 }
+
+#[cfg(test)]
+type MidCall = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
 
 /// Default per-tool response token budget when `GCX_RESPONSE_BUDGET` is unset.
 const DEFAULT_RESPONSE_BUDGET: usize = 2000;
@@ -136,6 +144,9 @@ impl GitCortexServer {
             response_budget,
             semantic: Arc::new(Mutex::new(SemanticState::Pending)),
             index_memo: Arc::default(),
+            checkout: Arc::default(),
+            #[cfg(test)]
+            mid_call: Arc::default(),
         })
     }
 
@@ -150,9 +161,12 @@ impl GitCortexServer {
     }
 
     fn resolve_branch(&self, requested: Option<&str>) -> String {
-        requested
-            .map(str::to_owned)
-            .unwrap_or_else(|| detect_current_branch(&self.repo_root).unwrap_or_default())
+        requested.map(str::to_owned).unwrap_or_else(|| {
+            self.checkout
+                .read(&self.repo_root)
+                .map(|checkout| checkout.branch)
+                .unwrap_or_default()
+        })
     }
 
     pub(crate) fn repo_root(&self) -> &Path {
@@ -174,7 +188,7 @@ impl GitCortexServer {
     pub(crate) fn scope_readiness(
         &self,
         store: &dyn GraphStore,
-        checkout: Option<&str>,
+        checkout: Option<&Checkout>,
         scope: &str,
     ) -> super::readiness::IndexReadiness {
         // Unknown checkout: this scope may be the watcher's key, so start no job.
@@ -188,14 +202,20 @@ impl GitCortexServer {
                 "Could not determine the current checkout. Verify the repository and fall back to source inspection.".to_owned(),
             );
         };
-        if checkout != scope {
+        if checkout.branch != scope {
             return self.tree_scope_readiness(store, scope);
         }
         let pending = self
             .watcher_pending
             .load(std::sync::atomic::Ordering::Acquire);
-        let mut state =
-            super::readiness::inspect_with_pending(&self.repo_root, store, scope, pending);
+        let mut state = super::readiness::inspect_checkout(
+            &self.repo_root,
+            store,
+            scope,
+            pending,
+            Some(checkout),
+            || super::readiness::changed_sources(&self.repo_root),
+        );
         if !state.mutation_unavailable()
             && self
                 .watcher_unhealthy
@@ -240,10 +260,10 @@ impl GitCortexServer {
                 self.store.lock().map_err(|_| poisoned())?
             }
         };
-        let checkout = detect_current_branch(&self.repo_root);
+        let checkout = self.checkout.read_for(&self.repo_root, scopes);
         Ok(scopes
             .iter()
-            .map(|scope| self.scope_readiness(&*store, checkout.as_deref(), scope))
+            .map(|scope| self.scope_readiness(&*store, checkout.as_ref(), scope))
             .collect())
     }
 
@@ -2371,6 +2391,10 @@ impl GitCortexServer {
             } else {
                 CallToolResult::structured(payload)
             });
+        }
+        #[cfg(test)]
+        if let Some(run) = self.mid_call.lock().expect("mid call").take() {
+            run();
         }
         let cancelled = context.ct.clone();
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);

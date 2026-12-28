@@ -247,7 +247,8 @@ pub struct WorktreeIdentityV2 {
     pub worktree_admin_id: String,
 }
 
-const AMBIENT_GIT_DIR_ENV_VARS: &[&str] = &[
+/// Variables that point git at another repository than its working directory.
+pub const AMBIENT_GIT_DIR_ENV_VARS: &[&str] = &[
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_COMMON_DIR",
