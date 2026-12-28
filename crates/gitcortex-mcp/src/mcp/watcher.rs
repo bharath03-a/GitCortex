@@ -834,7 +834,7 @@ fn stamps(files: &[PathBuf]) -> Vec<FileStamp> {
 pub(super) struct HeadKey {
     pub(super) symbolic: Option<Vec<u8>>,
     pub(super) head: Option<git2::Oid>,
-    namespace: Option<Vec<FileStamp>>,
+    pub(super) namespace: Option<Vec<FileStamp>>,
 }
 
 pub(super) fn head_key(root: &Path) -> Option<HeadKey> {

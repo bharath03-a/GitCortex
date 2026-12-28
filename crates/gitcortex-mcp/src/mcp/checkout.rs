@@ -53,7 +53,7 @@ impl Checkout {
 }
 
 /// Remembers only the short branch name. HEAD is read again on every use. A
-/// detached name is never remembered: no file stamp covers its abbreviation.
+/// name that no file stamp covers, such as a detached one, is not remembered.
 #[derive(Default)]
 pub(crate) struct CheckoutCache(Mutex<BranchCache>);
 
@@ -67,7 +67,7 @@ impl CheckoutCache {
         let checkout = Checkout::read(root);
         self.lock().entry = checkout
             .as_ref()
-            .filter(|found| found.key.symbolic.is_some())
+            .filter(|found| found.key.namespace.is_some())
             .map(|found| (found.key.clone(), found.branch.clone(), now));
         checkout
     }
