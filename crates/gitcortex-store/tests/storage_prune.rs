@@ -396,24 +396,29 @@ fn changes_held_only_in_the_backup_wal_are_compared() {
     let guard = StoreRootGuard::new();
     let repo = tempfile::tempdir().unwrap();
     let (live, backup) = graph_with_recovery_copy(repo.path());
-    let older = fs::read(&live).unwrap();
+    let live_wal = live.with_file_name("graph.kuzu.wal");
+    let read_live = || [&live, &live_wal].map(|path| fs::read(path).unwrap_or_default());
+    let write_live = |[db, wal]: [Vec<u8>; 2]| {
+        fs::write(&live, db).unwrap();
+        fs::write(&live_wal, wal).unwrap();
+    };
+    let older = read_live();
     fs::remove_file(&backup).unwrap();
 
-    // Copy while the store is open, before its close checkpoint empties the WAL.
     let open = add_symbol(repo.path(), "newer");
     let wal = backup.with_file_name("graph.kuzu.pre-compact-1700000000.wal");
     fs::copy(&live, &backup).unwrap();
-    fs::copy(live.with_file_name("graph.kuzu.wal"), &wal).unwrap();
+    fs::copy(&live_wal, &wal).unwrap();
     assert!(fs::metadata(&wal).unwrap().len() > 0);
     drop(open);
-    let newer = fs::read(&live).unwrap();
+    let newer = read_live();
 
-    fs::write(&live, older).unwrap();
+    write_live(older);
     let plan = plan_prune(guard.root(), &BACKUPS_ONLY).unwrap();
     assert_backup_kept(&plan, &backup);
     assert!(wal.exists());
 
-    fs::write(&live, newer).unwrap();
+    write_live(newer);
     let report = apply_prune(&plan).unwrap();
     assert!(!backup.exists(), "{report:?}");
     assert!(!wal.exists());

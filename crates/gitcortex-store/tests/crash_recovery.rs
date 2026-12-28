@@ -318,8 +318,9 @@ fn manual_compaction_publishes_a_sealed_graph() {
 #[test]
 fn prune_counts_the_wal_deleted_with_its_backup() {
     let fx = Fixture::with_symbols(&["a"]);
+    fx.add_in_wal("b");
     fs::copy(fx.live(), fx.backup()).unwrap();
-    fs::write(fx.backup_wal(), b"").unwrap();
+    fs::copy(fx.live_wal(), fx.backup_wal()).unwrap();
     let plan = plan_prune(fx.root.path(), &PrunePolicy::default()).unwrap();
     let report = apply_prune(&plan).unwrap();
     assert_eq!(report.removed, plan.bytes);

@@ -50,7 +50,7 @@ pub enum StorageCmd {
     },
     /// Reclaim unused space inside `graph.kuzu` via atomic payload swap (dry-run by default).
     Compact {
-        /// Replace the graph only if that frees enough disk space, at most once a day.
+        /// Replace the graph only if that frees enough disk space.
         /// Otherwise print why it was skipped and exit successfully.
         #[arg(long, requires = "apply")]
         if_needed: bool,
@@ -395,6 +395,10 @@ fn print_compact_report(report: CompactReport) {
 fn skip_reason(reason: ReclaimSkip) -> &'static str {
     match reason {
         ReclaimSkip::NoGraph => "this repository has no local graph yet",
+        ReclaimSkip::NotGrown => "the graph has not grown enough since it was last compacted",
+        ReclaimSkip::InterruptedWrite => {
+            "an interrupted write left the graph incomplete; run `gcx init` first"
+        }
         ReclaimSkip::Busy => "the graph store is in use by another process",
         ReclaimSkip::RecoveryArtifacts => {
             "files from an interrupted operation are next to the graph and were left in place"

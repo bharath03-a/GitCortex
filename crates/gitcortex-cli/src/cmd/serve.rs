@@ -25,6 +25,7 @@ pub fn run_daemon(repo_root: PathBuf) -> Result<()> {
     if let Ownership::AlreadyServed = serve_start::wait_for_repository(&repo_root)? {
         return Ok(());
     }
+    super::auto_compact::run(&repo_root);
     let rt = tokio::runtime::Runtime::new().context("failed to build tokio runtime")?;
     let result = rt.block_on(gitcortex_mcp::mcp::server::serve_daemon(repo_root));
     // A semantic embedding batch runs on Tokio's blocking pool and cannot be
