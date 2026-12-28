@@ -179,15 +179,27 @@ pub async fn serve_daemon(repo_root: PathBuf) -> Result<()> {
     // The base handler owns Kuzu and all branch/semantic state. Per-client
     // clones differ only in whether they expose compact or full tool schemas.
     let gate = cleanup_gate();
-    spawn_background_services(&repo_root, &handler, gate.clone());
+    let watcher = spawn_background_services(&repo_root, &handler, gate.clone());
 
     tracing::info!(
         "GitCortex repository daemon listening at {}",
         socket_path.display()
     );
-    accept_until_idle(listener, handler, TREE_JOB_DRAIN_CAP, gate).await?;
+    let served = accept_until_idle(listener, handler, TREE_JOB_DRAIN_CAP, gate);
+    serve_while_indexing(served, watcher).await?;
     tracing::info!("GitCortex repository daemon stopped after its last client disconnected");
     Ok(())
+}
+
+/// A daemon that cannot index must release the store, or hooks keep deferring to it.
+async fn serve_while_indexing(
+    served: impl std::future::Future<Output = Result<()>>,
+    watcher: tokio::task::JoinHandle<()>,
+) -> Result<()> {
+    tokio::select! {
+        served = served => served,
+        _ = watcher => anyhow::bail!("the daemon can no longer index this repository"),
+    }
 }
 
 async fn accept_until_idle(
@@ -563,14 +575,19 @@ fn semantic_prewarm_enabled(enable: Option<&std::ffi::OsStr>, disabled: bool) ->
     !disabled && enable.is_some_and(|value| value == "1")
 }
 
-fn spawn_background_services(repo_root: &Path, handler: &GitCortexServer, gate: CleanupGate) {
+/// Returns the watcher task, which ends only when it can never index again.
+fn spawn_background_services(
+    repo_root: &Path,
+    handler: &GitCortexServer,
+    gate: CleanupGate,
+) -> tokio::task::JoinHandle<()> {
     spawn_branch_maintenance(repo_root, handler, gate);
     // The watcher and semantic indexer run once per repository daemon, not once
     // per editor connection.
     let watch = handler.store_context();
     let watch_branch = watch.branch.clone();
     let graph_revision = watch.graph_revision.clone();
-    watch.spawn(repo_root.to_owned());
+    let watcher = watch.spawn(repo_root.to_owned());
 
     let (sem_arc, store_arc, default_branch) = handler.semantic_context();
     if !semantic_prewarm_enabled(
@@ -583,7 +600,7 @@ fn spawn_background_services(repo_root: &Path, handler: &GitCortexServer, gate: 
         tracing::info!(
             "semantic vector prewarming off (set GCX_ENABLE_SEMANTIC=1; GCX_DISABLE_SEMANTIC overrides)"
         );
-        return;
+        return watcher;
     }
     let repo_id = branch::storage_repo_id(repo_root);
     tokio::task::spawn(async move {
@@ -627,6 +644,7 @@ fn spawn_background_services(repo_root: &Path, handler: &GitCortexServer, gate: 
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
     });
+    watcher
 }
 
 fn run_background_indexer(
@@ -1191,6 +1209,14 @@ mod tests {
             .expect("connect");
         stream.write_all(&[COMPACT_MODE]).await.expect("mode");
         ().serve(stream).await.expect("client")
+    }
+
+    #[tokio::test]
+    async fn a_daemon_that_can_no_longer_index_stops_serving() {
+        let watcher = tokio::spawn(async {});
+        let served = serve_while_indexing(std::future::pending(), watcher);
+        let stopped = tokio::time::timeout(Duration::from_secs(5), served).await;
+        assert!(stopped.expect("daemon stops").is_err());
     }
 
     struct Listening {
