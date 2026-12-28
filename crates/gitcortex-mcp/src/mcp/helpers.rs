@@ -91,29 +91,24 @@ pub(crate) fn is_test_file(path: &Path) -> bool {
     false
 }
 
+/// `git` for `repo_root` itself, whatever repository the environment names.
+pub(crate) fn git_in(repo_root: &Path) -> std::process::Command {
+    let mut command = std::process::Command::new("git");
+    for name in gitcortex_store::branch::AMBIENT_GIT_DIR_ENV_VARS {
+        command.env_remove(name);
+    }
+    command.current_dir(repo_root);
+    command
+}
+
 pub(crate) fn detect_current_branch(repo_root: &Path) -> Option<String> {
-    let out = std::process::Command::new("git")
-        .args(["symbolic-ref", "--short", "HEAD"])
-        .current_dir(repo_root)
-        .output()
-        .ok()?;
-    if out.status.success() {
-        let s = String::from_utf8(out.stdout).ok()?;
-        let b = s.trim().to_owned();
-        if b.is_empty() {
-            None
-        } else {
-            Some(b)
-        }
-    } else {
+    let git = |args: &[&str]| git_in(repo_root).args(args).output().ok();
+    let mut out = git(&["symbolic-ref", "--short", "HEAD"])?;
+    if !out.status.success() {
         // Match the CLI's detached-HEAD storage identity, rather than silently
         // querying an unrelated branch called main.
-        let out = std::process::Command::new("git")
-            .args(["rev-parse", "--short", "HEAD"])
-            .current_dir(repo_root)
-            .output()
-            .ok()?;
-        let value = String::from_utf8(out.stdout).ok()?;
-        (out.status.success() && !value.trim().is_empty()).then(|| value.trim().to_owned())
+        out = git(&["rev-parse", "--short", "HEAD"]).filter(|out| out.status.success())?;
     }
+    let name = String::from_utf8(out.stdout).ok()?.trim().to_owned();
+    (!name.is_empty()).then_some(name)
 }
