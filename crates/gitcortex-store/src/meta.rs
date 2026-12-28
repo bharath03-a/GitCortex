@@ -26,6 +26,91 @@ pub struct RepoMeta {
     pub git_common_dir: PathBuf,
     pub created_at: u64,
     pub last_opened_at: u64,
+    /// Present only if it can later prove that the checkout was deleted and not
+    /// unmounted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout_parent: Option<CheckoutParent>,
+}
+
+/// Identity of the folder that held the checkout. Unlike a device number, it is
+/// the same after a reboot. The empty mount point of an ejected drive, or a
+/// folder created again at the same path, does not match it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckoutParent {
+    pub inode: u64,
+    pub created_ns: u64,
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+struct DirFacts {
+    device: u64,
+    inode: u64,
+    /// `None` if the filesystem does not record creation times.
+    created_ns: Option<u64>,
+}
+
+/// None for a checkout that is a mount point: its parent stays when the drive is
+/// ejected.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn parent_evidence(checkout: &DirFacts, parent: &DirFacts) -> Option<CheckoutParent> {
+    if checkout.device != parent.device {
+        return None;
+    }
+    Some(CheckoutParent {
+        inode: parent.inode,
+        created_ns: parent.created_ns?,
+    })
+}
+
+#[cfg(unix)]
+fn dir_facts(path: &Path) -> Option<DirFacts> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = fs::symlink_metadata(path)
+        .ok()
+        .filter(fs::Metadata::is_dir)?;
+    let created_ns = metadata
+        .created()
+        .ok()
+        .and_then(|created| created.duration_since(UNIX_EPOCH).ok())
+        .and_then(|age| u64::try_from(age.as_nanos()).ok())
+        .filter(|ns| *ns > 0);
+    Some(DirFacts {
+        device: metadata.dev(),
+        inode: metadata.ino(),
+        created_ns,
+    })
+}
+
+/// Containers of one image can share a data volume while the same path is a
+/// different checkout in each. A missing checkout proves nothing there.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn has_overlay_root(mounts: &str) -> bool {
+    mounts
+        .lines()
+        .rev()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace().skip(1);
+            Some((fields.next()?, fields.next()?))
+        })
+        .find(|(mount_point, _)| *mount_point == "/")
+        .is_none_or(|(_, kind)| kind.contains("overlay") || kind == "aufs")
+}
+
+#[cfg(unix)]
+fn checkout_parent(worktree_root: &Path) -> Option<CheckoutParent> {
+    #[cfg(target_os = "linux")]
+    if has_overlay_root(&fs::read_to_string("/proc/mounts").ok()?) {
+        return None;
+    }
+    parent_evidence(
+        &dir_facts(worktree_root)?,
+        &dir_facts(worktree_root.parent()?)?,
+    )
+}
+
+#[cfg(not(unix))]
+fn checkout_parent(_worktree_root: &Path) -> Option<CheckoutParent> {
+    None
 }
 
 /// Registered branch/snapshot entry persisted in `{data_dir}/branches.json`.
@@ -116,7 +201,8 @@ pub fn write_repo_meta(repo_id: &str, meta: &RepoMeta) -> Result<()> {
 
 /// Record a store open, creating `repo.json` on first open and throttling
 /// subsequent `last_opened_at` rewrites to at most once per
-/// [`LAST_OPENED_THROTTLE_SECS`] (3600 s).
+/// [`LAST_OPENED_THROTTLE_SECS`] (3600 s). A changed fact is written at once: an
+/// open by gcx before 0.8.3 drops `checkout_parent`.
 pub fn record_repo_open(repo_id: &str, repo_root: &Path) -> Result<RepoMeta> {
     record_repo_open_at(repo_id, repo_root, now_unix_secs())
 }
@@ -126,35 +212,29 @@ pub fn record_repo_open_at(repo_id: &str, repo_root: &Path, now: u64) -> Result<
     let worktree_root = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
     let git_common_dir = branch::resolve_git_common_dir(&worktree_root);
 
-    if let Some(existing) = read_repo_meta(repo_id)? {
-        if existing.format == META_FORMAT_VERSION
-            && existing.identity_version == branch::IDENTITY_VERSION
-            && now.saturating_sub(existing.last_opened_at) < LAST_OPENED_THROTTLE_SECS
-        {
-            return Ok(existing);
-        }
-        let updated = RepoMeta {
-            format: META_FORMAT_VERSION,
-            identity_version: branch::IDENTITY_VERSION,
-            worktree_root,
-            git_common_dir,
-            created_at: existing.created_at,
-            last_opened_at: now,
-        };
-        write_repo_meta(repo_id, &updated)?;
-        return Ok(updated);
-    }
+    let checkout_parent = checkout_parent(&worktree_root);
 
-    let meta = RepoMeta {
+    let existing = read_repo_meta(repo_id)?;
+    let current = RepoMeta {
         format: META_FORMAT_VERSION,
         identity_version: branch::IDENTITY_VERSION,
         worktree_root,
         git_common_dir,
-        created_at: now,
+        created_at: existing.as_ref().map_or(now, |meta| meta.created_at),
         last_opened_at: now,
+        checkout_parent,
     };
-    write_repo_meta(repo_id, &meta)?;
-    Ok(meta)
+    if let Some(existing) = existing {
+        let unchanged = RepoMeta {
+            last_opened_at: existing.last_opened_at,
+            ..current.clone()
+        } == existing;
+        if unchanged && now.saturating_sub(existing.last_opened_at) < LAST_OPENED_THROTTLE_SECS {
+            return Ok(existing);
+        }
+    }
+    write_repo_meta(repo_id, &current)?;
+    Ok(current)
 }
 
 // ── Branch registry (`branches.json`) ────────────────────────────────────────
@@ -274,4 +354,48 @@ pub fn branch_gc_due_now(repo_id: &str) -> bool {
 /// Record the current time as the last automatic branch GC run.
 pub fn mark_branch_gc_now(repo_id: &str) -> Result<()> {
     write_last_branch_gc(repo_id, now_unix_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn facts(device: u64, inode: u64, created_ns: Option<u64>) -> DirFacts {
+        DirFacts {
+            device,
+            inode,
+            created_ns,
+        }
+    }
+
+    #[test]
+    fn only_a_parent_on_the_same_device_with_a_creation_time_is_evidence() {
+        let checkout = facts(1, 10, Some(5));
+        assert_eq!(
+            parent_evidence(&checkout, &facts(1, 20, Some(7))),
+            Some(CheckoutParent {
+                inode: 20,
+                created_ns: 7
+            })
+        );
+        let mounted = facts(2, 10, Some(5));
+        assert_eq!(parent_evidence(&mounted, &facts(1, 20, Some(7))), None);
+        assert_eq!(parent_evidence(&checkout, &facts(1, 20, None)), None);
+    }
+
+    #[test]
+    fn containers_and_unreadable_mount_lists_give_no_evidence() {
+        assert!(!has_overlay_root(
+            "/dev/sda1 / ext4 rw 0 0\noverlay /var/lib/docker/x overlay rw 0 0\n"
+        ));
+        assert!(has_overlay_root("overlay / overlay rw 0 0\n"));
+        assert!(has_overlay_root(
+            "rootfs / rootfs rw 0 0\noverlay / overlay rw 0 0\n"
+        ));
+        assert!(has_overlay_root(
+            "fuse-overlayfs / fuse.fuse-overlayfs rw 0 0\n"
+        ));
+        assert!(has_overlay_root("none / aufs rw 0 0\n"));
+        assert!(has_overlay_root(""));
+    }
 }

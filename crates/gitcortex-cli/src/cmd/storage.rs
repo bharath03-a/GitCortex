@@ -6,6 +6,7 @@ use gitcortex_mcp::mcp::branch_gc::{prune_stale_branches, GitKeepState};
 use gitcortex_store::{
     branch,
     kuzu::{CompactReport, KuzuGraphStore, ReclaimOutcome, ReclaimSkip},
+    lifecycle::{empty_trash, trash_bytes},
     usage::{
         apply_prune, inspect_repo_dir, plan_prune, scan_store_root, PrunePolicy, RepoStatus,
         RepoUsage,
@@ -194,6 +195,23 @@ fn run_prune(
     };
 
     let root = branch::data_root();
+    let trash = trash_bytes(&root);
+    if apply {
+        match empty_trash(&root) {
+            Ok(0) => {}
+            Ok(freed) => println!(
+                "Deleted {} left by an interrupted prune.",
+                format_bytes(freed)
+            ),
+            Err(error) => eprintln!("warning: cannot finish an interrupted prune: {error}"),
+        }
+    } else if trash > 0 {
+        println!(
+            "{} left by an interrupted prune; `--apply` deletes it.",
+            format_bytes(trash)
+        );
+    }
+
     let plan = plan_prune(&root, &policy)?;
     if plan.items.is_empty() {
         println!(
