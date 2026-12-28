@@ -77,6 +77,7 @@ fn create_store_with_meta(
             git_common_dir: worktree_root.join(".git"),
             created_at: 100,
             last_opened_at: 100,
+            checkout_parent: None,
         },
     )
     .unwrap();

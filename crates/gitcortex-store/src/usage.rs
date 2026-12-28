@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     branch,
+    lifecycle::{self, LIFECYCLE_DIR},
     meta::{self, BranchEntry, RepoMeta},
     swap::{self, SwapFiles, BACKUP_PREFIX, DISCARD_PREFIX},
 };
@@ -315,7 +316,8 @@ pub fn inspect_repo_dir(dir: &Path) -> Result<RepoUsage> {
 
 /// Scan every repository store directory under `root`.
 ///
-/// Ignores non-directory entries and the legacy `models` cache directory.
+/// Ignores non-directory entries, the legacy `models` cache directory and
+/// `.lifecycle`.
 pub fn scan_store_root(root: &Path) -> Result<Vec<RepoUsage>> {
     let read_dir = match fs::read_dir(root) {
         Ok(entries) => entries,
@@ -331,7 +333,7 @@ pub fn scan_store_root(root: &Path) -> Result<Vec<RepoUsage>> {
             continue;
         }
         let name = entry.file_name();
-        if name == "models" {
+        if name == "models" || name == LIFECYCLE_DIR {
             continue;
         }
         repos.push(inspect_repo_dir(&entry.path())?);
@@ -339,6 +341,39 @@ pub fn scan_store_root(root: &Path) -> Result<Vec<RepoUsage>> {
 
     repos.sort_by(|a, b| a.repo_id.cmp(&b.repo_id));
     Ok(repos)
+}
+
+/// Stores that hold a graph but no `repo.json`, so nothing tells which checkout
+/// they belong to.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UnrecordedStores {
+    pub count: usize,
+    pub bytes: u64,
+}
+
+/// Count stores without a recorded checkout. Looks only below `root`, never at
+/// checkout paths, which can hang on a dead mount.
+pub fn unrecorded_stores(root: &Path) -> Result<UnrecordedStores> {
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
+        Err(err) => return Err(err.into()),
+    };
+    let mut found = UnrecordedStores::default();
+    for entry in entries {
+        let entry = entry?;
+        let dir = entry.path();
+        if !entry.file_type()?.is_dir()
+            || is_backup_dir_name(&entry.file_name().to_string_lossy())
+            || swap::exists(&dir.join("repo.json"))
+            || !regular_file(&dir.join("graph.kuzu"))
+        {
+            continue;
+        }
+        found.count += 1;
+        found.bytes = found.bytes.saturating_add(dir_size_bytes(&dir));
+    }
+    Ok(found)
 }
 
 /// Path-free storage totals suitable for sharing in a support report.
@@ -726,7 +761,7 @@ pub fn plan_prune(root: &Path, policy: &PrunePolicy) -> Result<PrunePlan> {
     })
 }
 
-fn try_lock_store_dir(store_dir: &Path) -> Result<Option<branch::RepositoryLock>> {
+pub(crate) fn try_lock_store_dir(store_dir: &Path) -> Result<Option<branch::RepositoryLock>> {
     let lock_path = store_dir.join("serve.lock");
     if fs::symlink_metadata(&lock_path).is_ok_and(|m| !m.is_file()) {
         return Ok(None);
@@ -734,10 +769,18 @@ fn try_lock_store_dir(store_dir: &Path) -> Result<Option<branch::RepositoryLock>
     Ok(branch::RepositoryLock::try_acquire_in(store_dir)?.flatten())
 }
 
-/// Execute a [`PrunePlan`], skipping any target whose repository `serve.lock`
-/// is currently held by another process. Compaction backups and `*.bak-*`
-/// directories are removed only after the live graph is compared with them
-/// under that lock.
+/// Moved aside first, so that an opener never finds a half-deleted store.
+fn remove_whole_store(dir: &Path, lock: &mut branch::RepositoryLock) -> Result<()> {
+    let Some(aside) = lifecycle::move_to_trash(dir)? else {
+        return branch::remove_store_dir(dir);
+    };
+    lock.release_lifecycle();
+    branch::remove_store_dir(&aside)
+}
+
+/// Execute a [`PrunePlan`], skipping any target that another process holds or is
+/// about to open. Compaction backups and `*.bak-*` directories are removed only
+/// after the live graph is compared with them under the store's lock.
 pub fn apply_prune(plan: &PrunePlan) -> Result<PruneReport> {
     let mut report = PruneReport::default();
     // Deleted together with their backup database, which sorts before them.
@@ -759,7 +802,13 @@ pub fn apply_prune(plan: &PrunePlan) -> Result<PruneReport> {
             report.skipped_changed.push(target.clone());
             continue;
         }
-        let Some(_lock_guard) = try_lock_store_dir(store_dir)? else {
+        // Nothing opens a backup directory.
+        let lock = if payload || usage.status == RepoStatus::Backup {
+            try_lock_store_dir(store_dir)?
+        } else {
+            branch::RepositoryLock::try_acquire_for_removal(store_dir)?
+        };
+        let Some(mut lock) = lock else {
             report.skipped_locked.push(target.clone());
             continue;
         };
@@ -811,7 +860,7 @@ pub fn apply_prune(plan: &PrunePlan) -> Result<PruneReport> {
                     continue;
                 }
             }
-            branch::remove_store_dir(target)?;
+            remove_whole_store(target, &mut lock)?;
         }
         report.removed = report.removed.saturating_add(usage.bytes);
     }

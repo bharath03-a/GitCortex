@@ -2,15 +2,55 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use gitcortex_core::store::GraphStore;
-use gitcortex_store::{branch as store_branch, kuzu::KuzuGraphStore};
+use gitcortex_store::{
+    branch as store_branch,
+    kuzu::KuzuGraphStore,
+    usage::{unrecorded_stores, UnrecordedStores},
+};
 
 use crate::{
-    cmd::init::helpers::{current_branch, repo_root},
+    cmd::{
+        init::helpers::{current_branch, repo_root},
+        storage::format_bytes,
+    },
     exit::CliExit,
     style::{header_style, hint_style, kind_style_from_str, name_style, paint},
 };
 
 pub fn run(branch: Option<String>) -> Result<()> {
+    let result = report(branch);
+    let reported = match &result {
+        Ok(()) => true,
+        Err(error) => error.downcast_ref() == Some(&CliExit::NotReady),
+    };
+    if reported {
+        print_unrecorded_stores();
+    }
+    result
+}
+
+fn print_unrecorded_stores() {
+    match unrecorded_stores(&store_branch::data_root()) {
+        Ok(stores) if stores.count > 0 => println!("{}", unrecorded_stores_line(stores)),
+        Ok(_) => {}
+        Err(error) => tracing::debug!("cannot count stores without a checkout: {error}"),
+    }
+}
+
+fn unrecorded_stores_line(stores: UnrecordedStores) -> String {
+    let (noun, have, are) = if stores.count == 1 {
+        ("store", "has", "is")
+    } else {
+        ("stores", "have", "are")
+    };
+    format!(
+        "{} {noun} ({}) {have} no recorded checkout and {are} never removed automatically; some may be in use. Preview: gcx storage prune --unknown-older-than 30",
+        stores.count,
+        format_bytes(stores.bytes),
+    )
+}
+
+fn report(branch: Option<String>) -> Result<()> {
     let repo_root = repo_root()?;
     let checkout_rev = git_rev_parse_head(&repo_root)?;
 

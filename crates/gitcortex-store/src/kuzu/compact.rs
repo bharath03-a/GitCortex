@@ -376,17 +376,16 @@ impl KuzuGraphStore {
     {
         // Acquire ONE exclusive repository lock and keep it alive (on its
         // original `serve.lock` inode) for the entire compaction.
-        let _lock = acquire_repository_lock(repo_root, "storage compact")?;
-
-        let repo_id = branch::storage_repo_id(repo_root);
+        let lock = acquire_repository_lock(repo_root, "storage compact")?;
+        let repo_id = lock.repo_id();
 
         // If a prior compaction crashed mid-swap, finish or undo it first.
-        recovery::recover(&repo_id)?.require_usable()?;
+        recovery::recover(repo_id)?.require_usable()?;
 
-        let report = Self::compact_locked(&repo_id, on_phase, None)?.ok_or_else(|| {
+        let report = Self::compact_locked(repo_id, on_phase, None)?.ok_or_else(|| {
             GitCortexError::Store("compaction finished without replacing the graph".to_owned())
         })?;
-        super::reclaim::record_compacted_size(&branch::data_dir(&repo_id));
+        super::reclaim::record_compacted_size(&branch::data_dir(repo_id));
         Ok(report)
     }
 

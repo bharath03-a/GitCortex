@@ -144,3 +144,39 @@ fn status_probe_failure_exits_1() {
     std::fs::write(f.repo.path().join(".git/index"), b"broken index").unwrap();
     exit(&f.run(&["status"]), 1, "probe");
 }
+
+#[test]
+fn status_counts_stores_without_a_recorded_checkout() {
+    let f = Fixture::new();
+    let missing = f.run(&["status"]);
+    assert!(!message(&missing).contains("recorded checkout"));
+    f.init();
+    let clean = f.run(&["status"]);
+    exit(&clean, 0, "ready");
+    assert!(!message(&clean).contains("recorded checkout"));
+
+    let add = |name: &str, file: &str| {
+        let dir = f.data.path().join(name);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join(file), vec![0u8; 2048]).unwrap();
+    };
+    // Neither of these is a store that only a manual prune can remove.
+    add("00000000000000aa", "serve.lock");
+    add("00000000000000bb.bak-1", "graph.kuzu");
+    assert!(!message(&f.run(&["status"])).contains("recorded checkout"));
+
+    add("00000000000000cc", "graph.kuzu");
+    exit(
+        &f.run(&["status"]),
+        0,
+        "1 store (2.0 KiB) has no recorded checkout and is never removed automatically; some may be in use. Preview: gcx storage prune --unknown-older-than 30",
+    );
+    add("00000000000000dd", "graph.kuzu");
+    f.git(&["branch", "other"]);
+    let not_ready = f.run(&["status", "--branch", "other"]);
+    exit(
+        &not_ready,
+        3,
+        "2 stores (4.0 KiB) have no recorded checkout",
+    );
+}

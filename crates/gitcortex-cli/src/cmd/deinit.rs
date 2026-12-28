@@ -24,7 +24,7 @@ pub fn run(
     ensure_hooks_scope(&repo_root, shared_git_hooks || dry_run)?;
     // Dry-run never needs ownership. A real purge holds the lock throughout
     // cleanup so daemon startup cannot race the data deletion.
-    let _repository_lock = if purge && !dry_run {
+    let repository_lock = if purge && !dry_run {
         Some(serve_lock::acquire_mutation(&repo_root)?)
     } else {
         None
@@ -91,7 +91,10 @@ pub fn run(
 
     if purge {
         changes += remove_dir(&repo_root.join(".gitcortex"), dry_run)?;
-        let repo_id = branch::storage_repo_id(&repo_root);
+        let repo_id = repository_lock.as_ref().map_or_else(
+            || branch::storage_repo_id(&repo_root),
+            |lock| lock.repo_id().to_owned(),
+        );
         let data_dir = branch::data_dir(&repo_id);
         if branch::has_repo_data(&repo_id)? {
             show("remove graph data", &data_dir);
