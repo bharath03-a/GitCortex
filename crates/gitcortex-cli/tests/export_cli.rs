@@ -261,13 +261,11 @@ fn unrelated_error_exits_1() {
     f.init();
 
     // Corrupt the repo's graph.kuzu file so opening the store fails.
-    let entries: Vec<_> = fs::read_dir(f.data.path())
+    let db = fs::read_dir(f.data.path())
         .expect("read data dir")
-        .filter_map(|e| e.ok())
-        .collect();
-    assert!(!entries.is_empty(), "expected initialized store dir");
-    let db = entries[0].path().join("graph.kuzu");
-    assert!(db.exists(), "expected graph.kuzu at {}", db.display());
+        .map(|entry| entry.expect("entry").path().join("graph.kuzu"))
+        .find(|db| db.exists())
+        .expect("expected initialized store dir");
     fs::write(&db, b"corrupted-not-a-kuzu-db").expect("corrupt graph.kuzu");
 
     let out = f.run(&["export", "--format", "graph-json"]);

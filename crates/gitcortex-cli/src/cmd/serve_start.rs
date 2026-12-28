@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use gitcortex_store::branch::RepositoryLock;
+use gitcortex_store::branch::{ensure_data_dir, RepositoryLock};
 use tokio::net::UnixStream;
 
 /// Covers `LOCK_WAIT` plus Kuzu open; editors allow ~30s for MCP startup.
@@ -46,10 +46,8 @@ pub async fn connect_or_start(repo_root: &Path) -> Result<UnixStream> {
         return Ok(stream);
     }
 
+    ensure_data_dir(repo_root)?;
     let log_path = gitcortex_mcp::mcp::server::daemon_log_path(repo_root);
-    if let Some(parent) = log_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let log = File::create(&log_path)
         .with_context(|| format!("create daemon log {}", log_path.display()))?;
     let stderr = log.try_clone()?;

@@ -8,7 +8,7 @@ fn single_store_dir(data_root: &Path) -> PathBuf {
     let mut dirs: Vec<PathBuf> = std::fs::read_dir(data_root)
         .expect("read isolated store root")
         .filter_map(|entry| entry.ok().map(|e| e.path()))
-        .filter(|path| path.is_dir())
+        .filter(|path| path.is_dir() && !path.ends_with(".lifecycle"))
         .collect();
     assert_eq!(
         dirs.len(),

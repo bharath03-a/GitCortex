@@ -293,7 +293,7 @@ impl Fixture {
         std::fs::read_dir(self.data.path())
             .expect("data dir")
             .map(|entry| entry.expect("entry").path())
-            .find(|path| path.is_dir())
+            .find(|path| path.join("serve.lock").is_file())
             .expect("repository data dir")
     }
 

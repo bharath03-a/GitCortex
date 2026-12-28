@@ -26,6 +26,8 @@ mod clears;
 mod compact;
 mod conv;
 mod escape;
+#[cfg(test)]
+mod lifecycle_tests;
 mod queries;
 mod raw_references;
 mod reclaim;
@@ -1891,7 +1893,7 @@ pub struct KuzuGraphStore {
     deep_max_nodes: usize,
     /// Held for the store's lifetime so every in-process Kuzu owner participates
     /// in the same cross-process exclusion protocol.
-    _repository_lock: Option<branch::RepositoryLock>,
+    _repository_lock: branch::RepositoryLock,
     created_graph: bool,
 }
 
@@ -1927,27 +1929,27 @@ impl KuzuGraphStore {
     /// rebuild through [`Self::open_for_init`].
     pub fn open(repo_root: &Path) -> Result<Self> {
         let lock = acquire_repository_lock(repo_root, "graph operation")?;
-        Self::open_with_schema_policy(repo_root, false, Some(lock))
+        Self::open_with_schema_policy(repo_root, false, lock)
     }
 
     /// Open the graph as the shared local MCP owner.
     pub fn open_for_daemon(repo_root: &Path) -> Result<Self> {
         let lock = acquire_repository_lock(repo_root, "repository daemon")?;
-        Self::open_with_schema_policy(repo_root, false, Some(lock))
+        Self::open_with_schema_policy(repo_root, false, lock)
     }
 
     /// Open the graph for `gcx viz`, recording the `viz` owner so contending
     /// CLI readers report actionable Ctrl-C recovery guidance.
     pub fn open_for_viz(repo_root: &Path) -> Result<Self> {
         let lock = acquire_repository_lock(repo_root, "viz")?;
-        Self::open_with_schema_policy(repo_root, false, Some(lock))
+        Self::open_with_schema_policy(repo_root, false, lock)
     }
 
     /// Open the graph for an explicit initialization operation, rebuilding an
     /// incompatible store only while exclusive repository ownership is held.
     pub fn open_for_init(repo_root: &Path) -> Result<Self> {
         let lock = acquire_repository_lock(repo_root, "initialization")?;
-        Self::open_with_schema_policy(repo_root, true, Some(lock))
+        Self::open_with_schema_policy(repo_root, true, lock)
     }
 
     /// Whether opening this store created its graph file.
@@ -1967,7 +1969,7 @@ impl KuzuGraphStore {
             return Ok(None);
         };
         lock.set_owner(&format!("pid {} ({operation})", std::process::id()))?;
-        Self::open_with_schema_policy(repo_root, false, Some(lock)).map(Some)
+        Self::open_with_schema_policy(repo_root, false, lock).map(Some)
     }
 
     /// List sanitized branch keys currently present as tables in the Kuzu DB.
@@ -2128,9 +2130,9 @@ impl KuzuGraphStore {
     fn open_with_schema_policy(
         repo_root: &Path,
         allow_rebuild: bool,
-        repository_lock: Option<branch::RepositoryLock>,
+        repository_lock: branch::RepositoryLock,
     ) -> Result<Self> {
-        let repo_id = branch::storage_repo_id(repo_root);
+        let repo_id = repository_lock.repo_id().to_owned();
         recovery::recover(&repo_id)?.require_usable()?;
         let db_path = branch::db_path(&repo_id);
         let existing_store = db_path.exists();

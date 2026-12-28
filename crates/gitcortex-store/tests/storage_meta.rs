@@ -105,6 +105,67 @@ fn meta_last_opened_throttled() {
     assert_eq!(refreshed.last_opened_at, t2);
 }
 
+#[cfg(unix)]
+#[test]
+fn evidence_about_the_checkout_is_recorded_and_restored() {
+    use std::os::unix::fs::MetadataExt;
+    let _guard = StoreRootGuard::new();
+    let parent = tempfile::tempdir().expect("parent dir");
+    let checkout = parent.path().join("repo");
+    fs::create_dir(&checkout).unwrap();
+    let repo_id = branch::storage_repo_id(&checkout);
+
+    let t0 = 1_700_000_000u64;
+    let first = record_repo_open_at(&repo_id, &checkout, t0).expect("first open");
+    let Some(evidence) = first.checkout_parent else {
+        // Containers and filesystems without creation times give none.
+        assert_ne!(std::env::consts::OS, "macos", "no evidence");
+        return;
+    };
+    assert_eq!(evidence.inode, fs::metadata(parent.path()).unwrap().ino());
+    let second = record_repo_open_at(&repo_id, &checkout, t0 + 1).expect("second open");
+    assert_eq!(second, first);
+
+    // As gcx 0.8.1 rewrites it.
+    let path = meta::repo_meta_path(&repo_id);
+    let mut json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    json.as_object_mut().unwrap().remove("checkout_parent");
+    fs::write(&path, json.to_string()).unwrap();
+    assert_eq!(
+        read_repo_meta(&repo_id).unwrap().unwrap().checkout_parent,
+        None
+    );
+    record_repo_open_at(&repo_id, &checkout, t0 + 2).expect("open within the hour");
+    let restored = read_repo_meta(&repo_id).unwrap().unwrap();
+    assert_eq!(restored.checkout_parent, Some(evidence));
+    assert_eq!(restored.created_at, t0);
+}
+
+#[test]
+fn a_checkout_replaced_by_a_linked_worktree_updates_the_common_dir_at_once() {
+    let _guard = StoreRootGuard::new();
+    let parent = tempfile::tempdir().expect("parent dir");
+    let main = parent.path().join("main");
+    let checkout = parent.path().join("checkout");
+    for dir in [&main, &checkout] {
+        fs::create_dir(dir).unwrap();
+        init_git_repo(dir);
+    }
+    let repo_id = branch::storage_repo_id(&checkout);
+    let t0 = 1_700_000_000u64;
+    record_repo_open_at(&repo_id, &checkout, t0).expect("first open");
+
+    fs::remove_dir_all(&checkout).unwrap();
+    let path = checkout.to_str().unwrap();
+    run_git(&main, &["worktree", "add", "-b", "linked", path]);
+    record_repo_open_at(&repo_id, &checkout, t0 + 1).expect("second open");
+    assert_eq!(
+        read_repo_meta(&repo_id).unwrap().unwrap().git_common_dir,
+        fs::canonicalize(main.join(".git")).unwrap()
+    );
+}
+
 #[test]
 fn registry_records_branch_and_detached() {
     let _guard = StoreRootGuard::new();
@@ -357,6 +418,7 @@ fn scan_classifies_orphaned() {
             git_common_dir: deleted_repo.join(".git"),
             created_at: 100,
             last_opened_at: 100,
+            checkout_parent: None,
         },
     )
     .expect("write meta");
@@ -385,6 +447,7 @@ fn missing_parent_is_unreachable() {
             git_common_dir: unmounted_repo.join(".git"),
             created_at: 100,
             last_opened_at: 100,
+            checkout_parent: None,
         },
     )
     .expect("write meta");

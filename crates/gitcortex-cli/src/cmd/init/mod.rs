@@ -69,7 +69,7 @@ pub fn run(
     // makes indexing wipe this repo's whole data directory, which would
     // silently erase an earlier mark and defeat the "only ask once" guarantee.
     if should_mark_prompted {
-        branch::mark_editor_prompted(&repo_id)?;
+        branch::mark_editor_prompted(&branch::storage_repo_id(&repo_root))?;
     }
     write_agent_guide(&repo_root)?;
 

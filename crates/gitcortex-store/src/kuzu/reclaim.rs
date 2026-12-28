@@ -368,20 +368,15 @@ impl KuzuGraphStore {
         mut on_start: impl FnMut(),
         on_phase: impl FnMut(CompactPhase) -> Result<()>,
     ) -> Result<ReclaimOutcome> {
-        let repo_id = branch::storage_repo_id(repo_root);
-        let dir = branch::data_dir(&repo_id);
         // Acquiring the lock would create the directory.
-        if !dir.try_exists()? {
+        if !branch::data_dir(&branch::storage_repo_id(repo_root)).try_exists()? {
             return Ok(ReclaimOutcome::Skipped(ReclaimSkip::NoGraph));
         }
         let Some(mut lock) = branch::RepositoryLock::try_acquire(repo_root)? else {
             return Ok(ReclaimOutcome::Skipped(ReclaimSkip::Busy));
         };
-        // The lock may cover another directory if the store moved to its stable
-        // ID in between.
-        if branch::storage_repo_id(repo_root) != repo_id {
-            return Ok(ReclaimOutcome::Skipped(ReclaimSkip::Busy));
-        }
+        let repo_id = lock.repo_id().to_owned();
+        let dir = branch::data_dir(&repo_id);
         lock.set_owner(&format!("pid {} (storage reclaim)", std::process::id()))?;
         if recovery::recover(&repo_id)? == Recovery::MayBeIncomplete
             || has_recovery_artifacts(&dir)?

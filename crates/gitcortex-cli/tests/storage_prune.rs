@@ -139,3 +139,35 @@ fn prune_keeps_the_only_usable_graph_copy() {
     assert!(output.status.success(), "{}", message(&output));
     assert!(!backup.exists(), "{}", message(&output));
 }
+
+#[test]
+fn stores_open_and_clean_without_a_lifecycle_lock() {
+    let f = Fixture::new();
+    fs::write(f.data.path().join(".lifecycle"), "").unwrap();
+    f.init();
+    let store = store_dir(&f);
+    for args in [&["status"][..], &["clean"]] {
+        let output = f.run(args);
+        assert!(output.status.success(), "{}", message(&output));
+    }
+    assert!(!store.join("graph.kuzu").exists());
+}
+
+#[test]
+fn prune_finishes_an_interrupted_prune() {
+    let f = Fixture::new();
+    let left = f.data.path().join(".lifecycle/trash/00000000000000aa-1");
+    fs::create_dir_all(&left).unwrap();
+    fs::write(left.join("graph.kuzu"), vec![0u8; 2048]).unwrap();
+
+    let preview = f.run(&["storage", "prune"]);
+    assert!(message(&preview).contains("2.0 KiB left by an interrupted prune"));
+    assert!(left.exists());
+    let applied = f.run(&["storage", "prune", "--apply"]);
+    assert!(
+        message(&applied).contains("Deleted 2.0 KiB"),
+        "{}",
+        message(&applied)
+    );
+    assert!(!left.exists());
+}

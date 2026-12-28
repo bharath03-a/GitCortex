@@ -16,7 +16,7 @@ use directories::BaseDirs;
 use gitcortex_core::error::{GitCortexError, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::swap;
+use crate::{lifecycle::LifecycleLock, swap};
 
 /// Version of the repository storage identity scheme.
 ///
@@ -157,7 +157,7 @@ pub fn worktree_id(repo_root: &Path) -> String {
     digest.to_hex()[..8].to_owned()
 }
 
-fn legacy_repo_id(repo_root: &Path) -> String {
+pub(crate) fn legacy_repo_id(repo_root: &Path) -> String {
     let mut hasher = DefaultHasher::new();
     repo_root.to_string_lossy().hash(&mut hasher);
     format!("{:016x}", hasher.finish())
@@ -575,12 +575,33 @@ pub fn data_dir(repo_id: &str) -> PathBuf {
     data_root().join(repo_id)
 }
 
+/// Create the folder of a new store. A missing store under the old ID was pruned
+/// and may have been replaced: creating it again would give the repository two.
+fn create_data_dir(repo_root: &Path, id: &str) -> Result<()> {
+    if id == repo_id(repo_root) {
+        fs::create_dir_all(data_dir(id))?;
+    }
+    Ok(())
+}
+
+/// Make sure that the folder of this repository's store exists, for files that
+/// are written before the store is locked.
+pub fn ensure_data_dir(repo_root: &Path) -> Result<()> {
+    create_data_dir(repo_root, &storage_repo_id(repo_root))
+}
+
 /// How often to reopen a lock file that is deleted while it is being locked.
 const LOCK_ATTEMPTS: usize = 5;
 
 #[cfg(test)]
 thread_local! {
     static AFTER_LOCK_OPEN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    /// Runs after an opener chose a store and before it locks anything.
+    pub(crate) static AFTER_RESOLVE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    /// Runs once the lifecycle lock is held, before the store is locked.
+    pub(crate) static BEFORE_LOCK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -625,40 +646,105 @@ pub(crate) fn remove_store_dir(dir: &Path) -> Result<()> {
 /// Cross-process ownership guard for operations that may open or mutate one
 /// repository's embedded graph. The operating system releases it on crashes.
 pub struct RepositoryLock {
+    // Dropped in this order, the reverse of locking.
     file: File,
+    lifecycle: Option<LifecycleLock>,
+    repo_id: String,
 }
 
 impl RepositoryLock {
-    /// Try to claim repository ownership without waiting.
+    /// Try to claim repository ownership without waiting. Use [`Self::repo_id`]
+    /// for the store that was claimed.
     pub fn try_acquire(repo_root: &Path) -> Result<Option<Self>> {
-        let repo_id = storage_repo_id(repo_root);
-        let dir = data_dir(&repo_id);
         for _ in 0..LOCK_ATTEMPTS {
-            fs::create_dir_all(&dir)?;
-            if let Some(attempt) = Self::try_acquire_in(&dir)? {
-                return Ok(attempt);
+            let repo_id = storage_repo_id(repo_root);
+            #[cfg(test)]
+            if let Some(hook) = AFTER_RESOLVE.with(std::cell::RefCell::take) {
+                hook();
             }
+            let Some(lifecycle) = LifecycleLock::try_shared(&data_root(), &repo_id)? else {
+                return Ok(None);
+            };
+            // Another store takes over when this one is removed.
+            if storage_repo_id(repo_root) != repo_id {
+                continue;
+            }
+            #[cfg(test)]
+            if let Some(hook) = BEFORE_LOCK.with(std::cell::RefCell::take) {
+                hook();
+            }
+            let dir = data_dir(&repo_id);
+            create_data_dir(repo_root, &repo_id)?;
+            let Some(attempt) = Self::try_acquire_in(&dir)? else {
+                continue;
+            };
+            // gcx before 0.8.3 removes stores without the lifecycle lock.
+            if attempt.is_some() && storage_repo_id(repo_root) != repo_id {
+                continue;
+            }
+            return Ok(attempt.map(|lock| Self {
+                lifecycle: Some(lifecycle),
+                ..lock
+            }));
         }
         Ok(None)
+    }
+
+    /// Claim a store in order to remove it. Fails while anyone is opening it.
+    pub(crate) fn try_acquire_for_removal(dir: &Path) -> Result<Option<Self>> {
+        let (Some(root), Some(name)) = (dir.parent(), dir.file_name()) else {
+            return Ok(None);
+        };
+        let Some(lifecycle) = LifecycleLock::try_exclusive(root, &name.to_string_lossy())? else {
+            return Ok(None);
+        };
+        let lock = crate::usage::try_lock_store_dir(dir)?;
+        Ok(lock.map(|lock| Self {
+            lifecycle: Some(lifecycle),
+            ..lock
+        }))
+    }
+
+    /// Let new openers in once the store is out of their way.
+    pub(crate) fn release_lifecycle(&mut self) {
+        self.lifecycle = None;
+    }
+
+    /// The store that this lock covers. Resolving the name again can give another
+    /// store, which this lock does not protect.
+    pub fn repo_id(&self) -> &str {
+        &self.repo_id
     }
 
     /// `None` if the lock file was deleted before it could be locked. Holding it
     /// would not exclude the owner of its replacement.
     pub(crate) fn try_acquire_in(dir: &Path) -> Result<Option<Option<Self>>> {
         let path = dir.join("serve.lock");
-        let file = OpenOptions::new()
+        let opened = OpenOptions::new()
             .create(true)
             .truncate(false)
             .read(true)
             .write(true)
-            .open(&path)?;
+            .open(&path);
+        let file = match opened {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
         #[cfg(test)]
         if let Some(hook) = AFTER_LOCK_OPEN.with(std::cell::RefCell::take) {
             hook();
         }
         match fs2::FileExt::try_lock_exclusive(&file) {
             Ok(()) if !is_file_at(&file, &path)? => Ok(None),
-            Ok(()) => Ok(Some(Some(Self { file }))),
+            Ok(()) => Ok(Some(Some(Self {
+                file,
+                lifecycle: None,
+                repo_id: dir
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            }))),
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(Some(None)),
             Err(error) => Err(GitCortexError::Io(error)),
         }

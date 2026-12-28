@@ -1,4 +1,5 @@
 pub mod branch;
+pub mod lifecycle;
 pub mod meta;
 mod swap;
 pub mod usage;

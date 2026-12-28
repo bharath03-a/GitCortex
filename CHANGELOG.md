@@ -14,8 +14,12 @@ are tag dates.
 
 - **The graph store stays small by itself:** hooks, `gcx init`, `gcx index`, and the daemon at startup compact the graph once it reaches about three times its compacted size. The commit that triggers it takes a few seconds longer. Small writes now stay in the WAL until it reaches 1 MB, which slows file growth.
 - **`gcx storage compact --if-needed`** needs 16 MiB of savings instead of 32 MiB and no longer waits 24 hours after a successful compaction.
+- **Groundwork for cleaning up stores of deleted checkouts (GCX-134):** opening a store now also takes a shared lock in `.lifecycle/` in the data root and records which folder held the checkout (`checkout_parent` in `repo.json`). Nothing is removed automatically.
+- **`gcx status` reports stores without a recorded checkout:** it prints their count, their size, and the command that previews their removal.
 
 ### Fixed
+- **Opening a repository no longer touches a store it has not locked:** if its store was pruned at the same moment, `gcx init`, `gcx clean`, or compaction could wipe or change the new store of another process. They now work only on the store they locked (GCX-134).
+- **An interrupted `gcx storage prune` no longer leaves a half-deleted store:** the store is moved aside before it is deleted, and the next `gcx storage prune --apply` deletes what is left.
 - **Commits are indexed when file notifications fail:** if the OS refused file notifications (one dangling symlink is enough on macOS), a running MCP daemon stayed `degraded` and indexed nothing, while hooks still left commits to it. It now polls for changes instead, restarts its watcher after a crash, and exits if it can no longer write to the graph (GCX-135).
 - **A hook no longer skips a commit silently:** when another gcx command holds the graph store, the hook prints a warning, and the next hook indexes the commit.
 - **Interrupted compaction no longer loses rows or blocks later compaction:** the next open finishes or undoes a compaction, restore, or prune killed at any step, and removes its leftovers. Manual compaction now verifies the new graph before publishing it. A graph that gcx 0.8.x may have left with missing rows is refused with the command to rebuild it (`gcx clean && gcx init`).
