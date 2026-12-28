@@ -30,6 +30,9 @@ mod queries;
 mod reclaim;
 #[cfg(test)]
 mod reconcile_fault_tests;
+mod recovery;
+#[cfg(test)]
+mod recovery_tests;
 #[cfg(test)]
 mod schema_cache_tests;
 mod values;
@@ -2119,7 +2122,7 @@ impl KuzuGraphStore {
         repository_lock: Option<branch::RepositoryLock>,
     ) -> Result<Self> {
         let repo_id = branch::storage_repo_id(repo_root);
-        compact::recover_pre_compact_if_needed(&repo_id)?;
+        recovery::recover(&repo_id)?.require_usable()?;
         let db_path = branch::db_path(&repo_id);
         let existing_store = db_path.exists();
         let persisted_schema = branch::read_schema_version(&repo_id);

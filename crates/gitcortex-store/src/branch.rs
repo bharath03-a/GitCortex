@@ -16,6 +16,8 @@ use directories::BaseDirs;
 use gitcortex_core::error::{GitCortexError, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::swap;
+
 /// Version of the repository storage identity scheme.
 ///
 /// External checkpoint and cache consumers include this value in their cache
@@ -573,6 +575,53 @@ pub fn data_dir(repo_id: &str) -> PathBuf {
     data_root().join(repo_id)
 }
 
+/// How often to reopen a lock file that is deleted while it is being locked.
+const LOCK_ATTEMPTS: usize = 5;
+
+#[cfg(test)]
+thread_local! {
+    static AFTER_LOCK_OPEN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(unix)]
+fn is_file_at(file: &File, path: &Path) -> Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let held = file.metadata()?;
+    match fs::symlink_metadata(path) {
+        Ok(found) => Ok((held.dev(), held.ino()) == (found.dev(), found.ino())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// An open file cannot be deleted here.
+#[cfg(not(unix))]
+fn is_file_at(_file: &File, _path: &Path) -> Result<bool> {
+    Ok(true)
+}
+
+/// Delete a store while holding its lock. The lock file goes last, so that a
+/// process waiting to recreate the store never has its own files deleted.
+pub(crate) fn remove_store_dir(dir: &Path) -> Result<()> {
+    remove_entries_except_lock(dir)?;
+    match fs::remove_file(dir.join("serve.lock")) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
+        _ => {}
+    }
+    match fs::remove_dir(dir) {
+        Err(error)
+            if !matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+            ) =>
+        {
+            Err(error.into())
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Cross-process ownership guard for operations that may open or mutate one
 /// repository's embedded graph. The operating system releases it on crashes.
 pub struct RepositoryLock {
@@ -584,16 +633,33 @@ impl RepositoryLock {
     pub fn try_acquire(repo_root: &Path) -> Result<Option<Self>> {
         let repo_id = storage_repo_id(repo_root);
         let dir = data_dir(&repo_id);
-        fs::create_dir_all(&dir)?;
+        for _ in 0..LOCK_ATTEMPTS {
+            fs::create_dir_all(&dir)?;
+            if let Some(attempt) = Self::try_acquire_in(&dir)? {
+                return Ok(attempt);
+            }
+        }
+        Ok(None)
+    }
+
+    /// `None` if the lock file was deleted before it could be locked. Holding it
+    /// would not exclude the owner of its replacement.
+    pub(crate) fn try_acquire_in(dir: &Path) -> Result<Option<Option<Self>>> {
+        let path = dir.join("serve.lock");
         let file = OpenOptions::new()
             .create(true)
             .truncate(false)
             .read(true)
             .write(true)
-            .open(dir.join("serve.lock"))?;
+            .open(&path)?;
+        #[cfg(test)]
+        if let Some(hook) = AFTER_LOCK_OPEN.with(std::cell::RefCell::take) {
+            hook();
+        }
         match fs2::FileExt::try_lock_exclusive(&file) {
-            Ok(()) => Ok(Some(Self { file })),
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+            Ok(()) if !is_file_at(&file, &path)? => Ok(None),
+            Ok(()) => Ok(Some(Some(Self { file }))),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(Some(None)),
             Err(error) => Err(GitCortexError::Io(error)),
         }
     }
@@ -758,22 +824,45 @@ pub fn has_repo_data(repo_id: &str) -> Result<bool> {
 /// lock inode. Keeping the lock file in place prevents a new daemon from
 /// slipping through while an explicit clean or schema rebuild is in progress.
 pub fn wipe_repo_data(repo_id: &str) -> Result<()> {
-    let dir = data_dir(repo_id);
-    let entries = match fs::read_dir(&dir) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(GitCortexError::Io(error)),
-    };
-    for entry in entries {
+    remove_entries_except_lock(&data_dir(repo_id))
+}
+
+/// Index claims go before the WAL, and the WAL before its database. Killed in
+/// between, the store is rebuilt instead of served without the WAL's rows.
+fn remove_entries_except_lock(dir: &Path) -> Result<()> {
+    if !dir.try_exists()? {
+        return Ok(());
+    }
+    withdraw_index_claims(dir)?;
+    let [db, wal] = payload_files_in_dir(dir);
+    swap::remove_file(&wal)?;
+    swap::remove_file(&db)?;
+    for entry in fs::read_dir(dir)? {
         let entry = entry?;
         if entry.file_name() == "serve.lock" {
             continue;
         }
-        let file_type = entry.file_type()?;
-        if file_type.is_dir() {
-            fs::remove_dir_all(entry.path())?;
+        if entry.file_type()?.is_dir() {
+            swap::remove_dir(&entry.path())?;
         } else {
-            fs::remove_file(entry.path())?;
+            swap::remove_file(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// Withdraw every branch's claim to hold its last indexed commit, by moving the
+/// claim over the branch's rules marker. A commit SHA never equals a rules hash,
+/// so the next index run replaces every file, and files deleted since the graph
+/// was written do not keep their symbols. A move also works on a full disk.
+pub(crate) fn withdraw_index_claims(dir: &Path) -> Result<()> {
+    // Listed first: a move during the listing could hide another claim.
+    let entries = fs::read_dir(dir)?.collect::<io::Result<Vec<_>>>()?;
+    for claim in entries.iter().map(fs::DirEntry::path) {
+        if claim.extension().is_some_and(|ext| ext == "sha") {
+            // gcx 0.8.1 reads an empty marker as "no ignore rules".
+            swap::sync_file(&claim)?;
+            swap::rename(&claim, &claim.with_extension("ignore"))?;
         }
     }
     Ok(())
@@ -825,13 +914,14 @@ pub fn indexed_ignore_path(repo_id: &str, branch: &str) -> PathBuf {
 /// last indexed:
 /// - `Ok(None)`: no `.ignore` marker file exists (legacy store or direct SHA write).
 /// - `Ok(Some(None))`: indexed with no `.gitcortex/ignore` file present.
-/// - `Ok(Some(Some(oid)))`: indexed with `.gitcortex/ignore` matching `oid`.
+/// - `Ok(Some(Some(oid)))`: indexed with `.gitcortex/ignore` matching `oid`. An
+///   empty or withdrawn marker is returned as is and matches no rules.
 pub fn read_indexed_ignore_hash(repo_id: &str, branch: &str) -> Result<Option<Option<String>>> {
     let path = indexed_ignore_path(repo_id, branch);
     match fs::read_to_string(&path) {
         Ok(raw) => {
             let trimmed = raw.trim();
-            if trimmed.is_empty() || trimmed == "none" {
+            if trimmed == "none" {
                 Ok(Some(None))
             } else {
                 Ok(Some(Some(trimmed.to_owned())))
@@ -945,6 +1035,50 @@ pub fn bump_mutation_epoch(repo_id: &str, branch: &str) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lock_on_a_deleted_store_excludes_nobody_and_is_not_granted() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("store");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("graph.kuzu"), b"db").unwrap();
+        let pruned = dir.clone();
+        AFTER_LOCK_OPEN.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                let _prune = RepositoryLock::try_acquire_in(&pruned).unwrap().flatten();
+                remove_store_dir(&pruned).unwrap();
+                assert!(!pruned.exists());
+            }));
+        });
+        // Usually `None`. It is `Some(None)` if another test forks while the hook
+        // holds the lock, because the child keeps it until it runs its program.
+        assert!(!matches!(
+            RepositoryLock::try_acquire_in(&dir).unwrap(),
+            Some(Some(_))
+        ));
+
+        fs::create_dir(&dir).unwrap();
+        let held = RepositoryLock::try_acquire_in(&dir).unwrap().flatten();
+        assert!(held.is_some());
+        assert!(matches!(
+            RepositoryLock::try_acquire_in(&dir).unwrap(),
+            Some(None)
+        ));
+    }
+
+    #[test]
+    fn deleting_a_store_removes_its_lock_last_and_can_repeat() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("store");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("serve.lock"), b"").unwrap();
+        fs::create_dir(dir.join("worktrees")).unwrap();
+        remove_entries_except_lock(&dir).unwrap();
+        assert!(dir.join("serve.lock").exists() && !dir.join("worktrees").exists());
+        remove_store_dir(&dir).unwrap();
+        remove_store_dir(&dir).unwrap();
+        assert!(!dir.exists());
+    }
 
     #[test]
     fn sanitize_plain() {

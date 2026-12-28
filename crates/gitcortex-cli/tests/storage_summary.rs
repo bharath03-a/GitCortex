@@ -14,7 +14,8 @@ fn summary_attributes_files_without_disclosing_paths_or_following_symlinks() {
     fs::write(store.join("graph.kuzu"), [0; 64]).unwrap();
     fs::write(store.join("graph.kuzu.wal"), [0; 20]).unwrap();
     fs::write(store.join("embeddings_main.bin"), [0; 80]).unwrap();
-    fs::write(store.join("graph.kuzu.pre-compact-old"), [0; 200]).unwrap();
+    fs::write(store.join("graph.kuzu.pre-compact-old"), [0; 150]).unwrap();
+    fs::write(store.join("graph.kuzu.discard-5"), [0; 50]).unwrap();
     fs::write(backup.join("graph.kuzu"), [0; 100]).unwrap();
     fs::write(store.join("repo.json"), b"sensitive-path").unwrap();
     #[cfg(unix)]
