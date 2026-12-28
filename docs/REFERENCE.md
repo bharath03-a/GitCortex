@@ -1733,6 +1733,8 @@ The file is read by the [`ignore` crate](https://docs.rs/ignore) and supports th
 
 Rule changes apply to files already in the graph: a commit that changes this file re-evaluates every path, and a running `gcx serve` reconciles when the working-tree copy changes. While a committed copy has uncommitted edits, checkout readiness stays `unverified`.
 
+The file can be a symlink, for example to rules shared by several repositories: the checkout is indexed under the rules it leads to, and a change to them re-indexes the checkout once. Other branches and commits are indexed from Git objects, where the link's target is not available, so no exclusions apply there. If the rules cannot be read (a directory, no permission, or over 16 MiB), each commit re-indexes all files and the hook prints a warning.
+
 ---
 
 ## Graph schema

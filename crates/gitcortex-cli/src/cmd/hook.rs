@@ -117,7 +117,13 @@ fn index_head(repo_root: &std::path::Path, branch_switch: bool) -> Result<()> {
 
     let last_sha = store.last_indexed_sha(&branch)?;
     let dirty_overlay = store.working_tree_dirty(&branch)?;
-    let rules_before = gitcortex_mcp::mcp::ignore_rules::rules_hash(repo_root).ok();
+    let rules_before = gitcortex_mcp::mcp::ignore_rules::rules_hash(repo_root)
+        .inspect_err(|error| {
+            eprintln!(
+                "gcx  cannot read the ignore rules, so every commit re-indexes all files: {error}"
+            );
+        })
+        .ok();
     let rules_mismatch = rules_before.as_ref().is_none_or(|rules| {
         !gitcortex_mcp::mcp::ignore_rules::indexed_rules_match(repo_root, &branch, rules)
             .unwrap_or(false)

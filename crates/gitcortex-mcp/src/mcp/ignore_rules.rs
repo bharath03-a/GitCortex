@@ -1,14 +1,16 @@
 //! The `.gitcortex/ignore` rules a working-tree graph was indexed under.
-use std::{io::Read, path::Path};
+use std::{io::Read, os::unix::ffi::OsStrExt, path::Path};
 
 const IGNORE_FILE: &str = ".gitcortex/ignore";
-const MAX_IGNORE_BYTES: u64 = 256 * 1024;
+const MAX_IGNORE_BYTES: u64 = 16 * 1024 * 1024;
 
-/// Blob hash of the working-tree rules file, `None` when it is absent. Errors
-/// when the file cannot be hashed safely (a symlink, directory, or oversized).
+/// Blob hash of the working-tree rules, `None` when there are none. A symlink
+/// is followed, as the indexer follows it, so the hash names the rules that
+/// apply. Errors when they cannot be read (a directory, denied, or oversized).
 pub fn rules_hash(root: &Path) -> anyhow::Result<Option<String>> {
     let path = root.join(IGNORE_FILE);
-    let metadata = match std::fs::symlink_metadata(&path) {
+    // Checked before opening: opening a FIFO would block.
+    let metadata = match std::fs::metadata(&path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
@@ -42,12 +44,22 @@ pub fn committed_rules_hash(root: &Path, rev: &str) -> anyhow::Result<Option<Str
     }
 }
 
-/// Whether committed rules at `head` were edited or deleted in the working tree.
+/// Whether committed rules at `head` were edited or deleted in the working
+/// tree. For a committed symlink this compares the link itself: the rules it
+/// points to are not in the commit, and `indexed_rules_match` checks them.
 pub fn rules_modified(root: &Path, head: &str) -> anyhow::Result<bool> {
     let Some(committed) = committed_rules_hash(root, head)? else {
         return Ok(false);
     };
-    Ok(rules_hash(root)?.as_deref() != Some(committed.as_str()))
+    let path = root.join(IGNORE_FILE);
+    let current = if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_symlink()) {
+        let link = std::fs::read_link(&path)?;
+        let link = git2::Oid::hash_object(git2::ObjectType::Blob, link.as_os_str().as_bytes())?;
+        Some(link.to_string())
+    } else {
+        rules_hash(root)?
+    };
+    Ok(current.as_deref() != Some(committed.as_str()))
 }
 
 /// Persist the `.gitcortex/ignore` rules hash under which `branch` was indexed.
@@ -97,12 +109,35 @@ mod tests {
     }
 
     #[test]
-    fn symlinked_rules_cannot_be_hashed() {
+    fn symlinked_rules_are_hashed_by_content_and_modified_by_link() {
         let repo = TempRepo::init();
-        std::fs::create_dir_all(repo.path().join(".gitcortex")).expect("mkdir");
-        std::fs::write(repo.path().join("rules"), "x.rs\n").expect("target");
-        std::os::unix::fs::symlink(repo.path().join("rules"), repo.path().join(IGNORE_FILE))
-            .expect("symlink");
+        let root = repo.path();
+        std::fs::create_dir_all(root.join(".gitcortex")).expect("mkdir");
+        std::fs::write(root.join("rules"), "x.rs\n").expect("target");
+        std::os::unix::fs::symlink("../rules", root.join(IGNORE_FILE)).expect("symlink");
+        let head = commit_file(root, "a.rs", "pub fn a() {}\n", "link");
+        let first = rules_hash(root).expect("hash");
+        assert!(first.is_some());
+        assert!(!rules_modified(root, &head).expect("unchanged link"));
+
+        std::fs::write(root.join("rules"), "y.rs\n").expect("edit target");
+        assert_ne!(rules_hash(root).expect("hash"), first);
+
+        std::fs::remove_file(root.join(IGNORE_FILE)).expect("unlink");
+        std::os::unix::fs::symlink("../gone", root.join(IGNORE_FILE)).expect("dangling");
+        assert_eq!(rules_hash(root).expect("dangling"), None);
+        assert!(rules_modified(root, &head).expect("relinked"));
+    }
+
+    #[test]
+    fn large_rules_are_hashed_and_a_directory_is_an_error() {
+        let repo = TempRepo::init();
+        let path = repo.path().join(IGNORE_FILE);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&path, "nothing/here\n".repeat(40_000)).expect("rules");
+        assert!(rules_hash(repo.path()).expect("large").is_some());
+        std::fs::remove_file(&path).expect("remove");
+        std::fs::create_dir(&path).expect("directory");
         assert!(rules_hash(repo.path()).is_err());
     }
 }
