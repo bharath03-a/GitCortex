@@ -14,6 +14,8 @@ are tag dates.
 
 ### Fixed
 - `wiki` (CLI and MCP) and the viz symbol endpoints no longer merge or silently pick between same-name symbols; ambiguous names return candidates with node IDs (a type still wins over its own same-named members in wiki and viz symbol context), and wiki omits name-only edges unless opted in (GCX-132).
+- `detect_changes` reports deleted functions and files (`deleted: true`) with the callers that still name them. It no longer lists unchanged neighbours of an edit, gives the same answer under any git diff configuration, handles paths with spaces or non-ASCII characters, and returns an error instead of "no changes" when git cannot be read (GCX-9).
+- `find_unused_symbols` (MCP, CLI, viz, health report) no longer lists called functions and used types whose name has too many definitions to resolve, such as `get` or `new` (GCX-9).
 
 ## [0.8.2] - 2026-12-25
 

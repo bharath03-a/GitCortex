@@ -219,6 +219,13 @@ pub trait GraphStore: Send + Sync {
     /// named `function_name` on `branch` (single hop).
     fn find_callers(&self, branch: &str, function_name: &str) -> Result<Vec<Node>>;
 
+    /// Callers that still name `removed`, a definition no longer in the graph
+    /// (its edges are gone). Backends without stored references fall back to
+    /// callers by name.
+    fn find_callers_of_removed(&self, branch: &str, removed: &Node) -> Result<Vec<Node>> {
+        self.find_callers(branch, &removed.name)
+    }
+
     /// Like `find_callers` but also returns each caller's edge confidence.
     /// The default conservatively marks all callers as `Inferred`; backends
     /// should override with a query that reads `e.confidence` from the edge.
@@ -808,6 +815,8 @@ pub trait GraphStore: Send + Sync {
     ) -> Result<Vec<Node>>;
 
     /// Find symbols with no incoming Calls or Uses edges (potential dead code).
+    /// Symbols that a reference may target, but whose name has too many
+    /// definitions to resolve, are left out.
     /// If `kind` is provided, filters to only that NodeKind.
     fn find_unused_symbols(&self, branch: &str, kind: Option<NodeKind>) -> Result<Vec<Node>>;
 

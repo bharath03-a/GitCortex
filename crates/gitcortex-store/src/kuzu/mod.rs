@@ -27,6 +27,7 @@ mod compact;
 mod conv;
 mod escape;
 mod queries;
+mod raw_references;
 mod reclaim;
 #[cfg(test)]
 mod reconcile_fault_tests;
@@ -2784,6 +2785,16 @@ impl GraphStore for KuzuGraphStore {
         rows_to_nodes(&mut result)
     }
 
+    fn find_callers_of_removed(&self, branch: &str, removed: &Node) -> Result<Vec<Node>> {
+        self.ensure_branch(branch)?;
+        let ids = self.callers_naming(branch, removed)?;
+        let mut callers = self.get_nodes_by_ids(branch, &ids)?;
+        callers.sort_by(|a, b| {
+            (&a.file, a.span.start_line, &a.name).cmp(&(&b.file, b.span.start_line, &b.name))
+        });
+        Ok(callers)
+    }
+
     fn find_callers_with_confidence(
         &self,
         branch: &str,
@@ -3733,7 +3744,12 @@ impl GraphStore for KuzuGraphStore {
             ))
             .map_err(|e| GitCortexError::Store(e.to_string()))?;
 
-        rows_to_nodes(&mut result)
+        let nodes = rows_to_nodes(&mut result)?;
+        let referenced = self.referenced_above_cap(branch, &nodes)?;
+        Ok(nodes
+            .into_iter()
+            .filter(|node| !referenced.contains(&node.id.as_str()))
+            .collect())
     }
 
     fn get_subgraph(
