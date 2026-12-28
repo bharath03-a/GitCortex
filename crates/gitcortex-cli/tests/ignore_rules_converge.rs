@@ -76,3 +76,72 @@ fn a_hook_says_that_it_cannot_read_the_rules() {
     let second = commit(&f, "second");
     assert!(second.contains("cannot read the ignore rules"), "{second}");
 }
+
+#[test]
+fn rules_restored_after_a_run_that_could_not_read_them_are_applied_again() {
+    let f = with_rules(|path| std::fs::write(path, "hidden.rs\n").unwrap());
+    let rules = f.repo.path().join(".gitcortex/ignore");
+    std::fs::remove_file(&rules).unwrap();
+    std::fs::create_dir(&rules).unwrap();
+    commit(&f, "second");
+    std::fs::remove_dir(&rules).unwrap();
+    std::fs::write(&rules, "hidden.rs\n").unwrap();
+
+    let found = message(&f.run(&["query", "lookup-symbol", "hidden"]));
+    assert!(found.contains("unverified"), "{found}");
+    commit(&f, "third");
+    let found = message(&f.run(&["query", "lookup-symbol", "hidden"]));
+    assert!(!found.contains("hidden.rs"), "{found}");
+    assert!(!found.contains("unverified"), "{found}");
+}
+
+#[test]
+fn a_branch_left_with_unreadable_rules_stays_unverified_from_another_branch() {
+    for run in [&["hook"][..], &["init", "--editor", "none"]] {
+        let f = with_rules(|path| std::fs::write(path, "hidden.rs\n").unwrap());
+        let rules = f.repo.path().join(".gitcortex/ignore");
+        std::fs::remove_file(&rules).unwrap();
+        std::fs::create_dir(&rules).unwrap();
+        let indexed = f.run(run);
+        assert!(indexed.status.success(), "{}", message(&indexed));
+        std::fs::remove_dir(&rules).unwrap();
+        std::fs::write(&rules, "hidden.rs\n").unwrap();
+        f.git(&["switch", "-c", "other"]);
+
+        let found = message(&f.run(&["query", "lookup-symbol", "greet", "--branch", "main"]));
+        assert!(found.contains("sample.rs"), "{found}");
+        assert!(found.contains("unverified"), "{run:?}: {found}");
+    }
+}
+
+#[test]
+fn a_branch_indexed_under_checkout_rules_is_rebuilt_from_git() {
+    let f = with_rules(|path| std::fs::write(path, "hidden.rs\n").unwrap());
+    f.git(&["switch", "-c", "other"]);
+    f.git(&["switch", "-c", "topic", "main"]);
+    std::fs::write(f.repo.path().join("changed.rs"), "pub fn topic() {}\n").unwrap();
+    f.git(&["add", "."]);
+    f.git(&[
+        "-c",
+        "user.name=T",
+        "-c",
+        "user.email=t@t",
+        "commit",
+        "-m",
+        "topic",
+    ]);
+    f.git(&["branch", "-f", "main", "topic"]);
+
+    // The rules are untracked, so `main` has none when it is read from Git.
+    let index = f.run(&["index", "--branch", "main"]);
+    assert!(index.status.success(), "{}", message(&index));
+    let hidden = message(&f.run(&["query", "lookup-symbol", "hidden", "--branch", "main"]));
+    assert!(hidden.contains("hidden.rs"), "{hidden}");
+}
+
+#[test]
+fn init_does_not_write_through_a_dangling_link() {
+    let f = with_rules(|path| std::os::unix::fs::symlink("missing", path).unwrap());
+    f.init();
+    assert!(!f.repo.path().join(".gitcortex/missing").exists());
+}
