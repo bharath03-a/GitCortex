@@ -4,7 +4,6 @@ use std::{
     collections::{BTreeMap, HashMap},
     io::Read,
     path::{Path, PathBuf},
-    process::Command,
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -265,11 +264,7 @@ pub fn changed_sources(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
 }
 
 fn git(root: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(root)
-        .output()
-        .ok()?;
+    let out = super::helpers::git_in(root).args(args).output().ok()?;
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
@@ -528,6 +523,7 @@ mod tests {
     use crate::mcp::test_support::{commit_file, TempRepo, STORE_LOCK};
     use crate::mcp::tree_jobs::apply_tree_index;
     use gitcortex_store::kuzu::KuzuGraphStore;
+    use std::process::Command;
     use std::sync::{Arc, Mutex};
 
     fn init_repo() -> TempRepo {

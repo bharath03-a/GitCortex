@@ -91,14 +91,18 @@ pub(crate) fn is_test_file(path: &Path) -> bool {
     false
 }
 
+/// `git` for `repo_root` itself, whatever repository the environment names.
+pub(crate) fn git_in(repo_root: &Path) -> std::process::Command {
+    let mut command = std::process::Command::new("git");
+    for name in gitcortex_store::branch::AMBIENT_GIT_DIR_ENV_VARS {
+        command.env_remove(name);
+    }
+    command.current_dir(repo_root);
+    command
+}
+
 pub(crate) fn detect_current_branch(repo_root: &Path) -> Option<String> {
-    let git = |args: &[&str]| {
-        let mut command = std::process::Command::new("git");
-        for name in gitcortex_store::branch::AMBIENT_GIT_DIR_ENV_VARS {
-            command.env_remove(name);
-        }
-        command.args(args).current_dir(repo_root).output().ok()
-    };
+    let git = |args: &[&str]| git_in(repo_root).args(args).output().ok();
     let mut out = git(&["symbolic-ref", "--short", "HEAD"])?;
     if !out.status.success() {
         // Match the CLI's detached-HEAD storage identity, rather than silently

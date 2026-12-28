@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 
 use super::checkout::{Checkout, CheckoutCache};
 use super::helpers::detect_current_branch;
-use super::readiness::{changed_sources, inspect_checkout};
+use super::readiness::{changed_sources, inspect_checkout, store_busy};
 use super::test_support::{commit_file, git, lock_stores, run_async, TempRepo};
 use super::tools::GitCortexServer;
 use super::tree_jobs::apply_tree_index;
@@ -333,6 +333,8 @@ fn the_cached_checkout_always_matches_git() {
     assert_matches_git(&cache, root);
     git(root, &["checkout", "--detach"]);
     assert_matches_git(&cache, root);
+    git(root, &["config", "core.abbrev", "12"]);
+    assert_matches_git(&cache, root);
     git(root, &["checkout", "main"]);
     assert_matches_git(&cache, root);
 
@@ -340,7 +342,12 @@ fn the_cached_checkout_always_matches_git() {
     let tree = linked.path().join("tree");
     let path = tree.to_str().expect("utf8");
     git(root, &["worktree", "add", path, "feat/x"]);
-    assert_matches_git(&CheckoutCache::default(), &tree);
+    let linked_cache = CheckoutCache::default();
+    assert_matches_git(&linked_cache, &tree);
+    git(root, &["tag", "feat/x"]);
+    assert_matches_git(&linked_cache, &tree);
+    commit_file(&tree, "a.rs", "pub fn linked() {}\n", "three");
+    assert_matches_git(&linked_cache, &tree);
 }
 
 #[test]
@@ -369,14 +376,17 @@ fn head_is_read_even_when_its_file_looks_unchanged() {
 fn an_ambient_git_dir_does_not_name_the_checkout() {
     const ROOT: &str = "GCX_TEST_CHECKOUT_ROOT";
     if let Some(root) = std::env::var_os(ROOT) {
-        let seen = Checkout::read(Path::new(&root)).expect("checkout");
+        let root = Path::new(&root);
+        let seen = Checkout::read(root).expect("checkout");
         assert_eq!(seen.branch, "main");
+        assert_eq!(store_busy(root, "main").target_revision, seen.head);
         return;
     }
     let (repo, other) = (TempRepo::init(), TempRepo::init());
     for repo in [&repo, &other] {
         commit_file(repo.path(), "a.rs", "pub fn base() {}\n", "one");
     }
+    commit_file(other.path(), "a.rs", EDIT, "two");
     git(other.path(), &["switch", "-c", "elsewhere"]);
     let child = std::process::Command::new(std::env::current_exe().expect("exe"))
         .args(["--exact", "--nocapture"])
