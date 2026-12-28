@@ -2,6 +2,7 @@ pub mod agent;
 pub(crate) mod audit;
 pub mod branch_gc;
 pub mod centrality;
+pub(crate) mod checkout;
 pub mod clustering;
 pub mod coverage;
 pub mod cross_branch;
@@ -33,6 +34,8 @@ pub mod tree_jobs;
 mod derivation_tests;
 #[cfg(test)]
 mod detect_changes_tests;
+#[cfg(test)]
+mod readiness_race_tests;
 #[cfg(test)]
 pub(crate) mod test_support;
 #[cfg(test)]

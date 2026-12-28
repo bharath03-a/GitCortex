@@ -766,8 +766,8 @@ async fn run_watcher(
 /// ref/tag ambiguity (`heads/foo`) and `core.abbrev` match every other reader.
 /// `head` is the full commit id: `None` while HEAD is unborn or dangling.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct CheckoutState {
-    branch: String,
+pub(super) struct CheckoutState {
+    pub(super) branch: String,
     head: Option<String>,
 }
 
@@ -831,13 +831,13 @@ fn stamps(files: &[PathBuf]) -> Vec<FileStamp> {
 /// Cheap in-process HEAD fingerprint: symbolic target, resolved full id and,
 /// for branches, the ref namespace stamp that decides the short branch key.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct HeadKey {
-    symbolic: Option<Vec<u8>>,
-    head: Option<git2::Oid>,
-    namespace: Option<Vec<FileStamp>>,
+pub(super) struct HeadKey {
+    pub(super) symbolic: Option<Vec<u8>>,
+    pub(super) head: Option<git2::Oid>,
+    pub(super) namespace: Option<Vec<FileStamp>>,
 }
 
-fn head_key(root: &Path) -> Option<HeadKey> {
+pub(super) fn head_key(root: &Path) -> Option<HeadKey> {
     probe_head(root).map(|(key, _)| key)
 }
 
@@ -916,7 +916,7 @@ impl HeadProbe {
 
 /// Uncached CLI resolution. Fails closed unless HEAD is identical before and
 /// after the subprocess, so the branch key provably belongs to `key.head`.
-fn resolve_checkout(root: &Path) -> Option<(HeadKey, CheckoutState)> {
+pub(super) fn resolve_checkout(root: &Path) -> Option<(HeadKey, CheckoutState)> {
     let before = head_key(root)?;
     let branch = super::helpers::detect_current_branch(root)?;
     if head_key(root)? != before {
@@ -933,8 +933,8 @@ fn checkout_state(root: &Path) -> Option<CheckoutState> {
 /// Watcher tick cache of the CLI branch key. Ref-namespace changes that do
 /// not move HEAD (e.g. a colliding tag) change the key's namespace stamp.
 #[derive(Debug, Default)]
-struct BranchCache {
-    entry: Option<(HeadKey, String, Instant)>,
+pub(super) struct BranchCache {
+    pub(super) entry: Option<(HeadKey, String, Instant)>,
     probe: HeadProbe,
 }
 
@@ -959,7 +959,7 @@ impl BranchCache {
         true
     }
 
-    fn get(&self, key: &HeadKey, now: Instant) -> Option<&str> {
+    pub(super) fn get(&self, key: &HeadKey, now: Instant) -> Option<&str> {
         let (cached, branch, at) = self.entry.as_ref()?;
         let ttl = if key.namespace.is_some() {
             BRANCH_CACHE_BACKSTOP

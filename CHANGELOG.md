@@ -14,6 +14,7 @@ are tag dates.
 
 - **The graph store stays small by itself:** hooks, `gcx init`, `gcx index`, and the daemon at startup compact the graph once it reaches about three times its compacted size. The commit that triggers it takes a few seconds longer. Small writes now stay in the WAL until it reaches 1 MB, which slows file growth.
 - **`gcx storage compact --if-needed`** needs 16 MiB of savings instead of 32 MiB and no longer waits 24 hours after a successful compaction.
+- **Cheaper freshness checks:** an MCP call no longer starts `git` about seven times to check that the graph is current. On httpx the check fell from about 50 ms to 5 ms per call. HEAD and the working tree are still read from disk before and after every query (GCX-10).
 - **Groundwork for cleaning up stores of deleted checkouts (GCX-134):** opening a store now also takes a shared lock in `.lifecycle/` in the data root and records which folder held the checkout (`checkout_parent` in `repo.json`). Nothing is removed automatically.
 - **`gcx status` reports stores without a recorded checkout:** it prints their count, their size, and the command that previews their removal.
 
@@ -27,6 +28,7 @@ are tag dates.
 - `wiki` (CLI and MCP) and the viz symbol endpoints no longer merge or silently pick between same-name symbols; ambiguous names return candidates with node IDs (a type still wins over its own same-named members in wiki and viz symbol context), and wiki omits name-only edges unless opted in (GCX-132).
 - `detect_changes` reports deleted functions and files (`deleted: true`) with the callers that still name them. It no longer lists unchanged neighbours of an edit, gives the same answer under any git diff configuration, handles paths with spaces or non-ASCII characters, and returns an error instead of "no changes" when git cannot be read (GCX-9).
 - `find_unused_symbols` (MCP, CLI, viz, health report) no longer lists called functions and used types whose name has too many definitions to resolve, such as `get` or `new` (GCX-9).
+- **A commit or checkout during a freshness check is no longer missed:** the check could report `ready` for the commit that was just replaced; it now reports `unavailable` and asks for a retry. A `GIT_DIR` in the environment no longer decides which branch the graph is checked against (GCX-10).
 
 ## [0.8.2] - 2026-12-25
 
