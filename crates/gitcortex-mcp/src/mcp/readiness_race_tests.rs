@@ -1,6 +1,6 @@
 //! The checkout or graph changes between a readiness check and the answer. Most
 //! cases run without a watcher, so each is also one of a missed file event.
-use std::{path::Path, sync::atomic::Ordering, sync::Arc};
+use std::{path::Path, sync::atomic::Ordering, sync::Arc, time::Duration};
 
 use rmcp::{model::CallToolRequestParams, service::RunningService, RoleClient, ServiceExt};
 use serde_json::{json, Value};
@@ -11,6 +11,7 @@ use super::readiness::{changed_sources, inspect_checkout};
 use super::test_support::{commit_file, git, lock_stores, run_async, TempRepo};
 use super::tools::GitCortexServer;
 use super::tree_jobs::apply_tree_index;
+use super::watcher::spawn_watcher_with;
 use gitcortex_store::kuzu::KuzuGraphStore;
 
 struct Session {
@@ -66,6 +67,24 @@ impl Session {
         let data = self.lookup(json!({})).await;
         assert_eq!(data["index"]["state"], "ready", "{data}");
         assert_eq!(data["items"].as_array().map(Vec::len), Some(1), "{data}");
+    }
+
+    /// Polls without pause until a ready answer has `count` items for `base`.
+    /// Once the source no longer has `base`, a ready answer must not list it.
+    async fn wait_for_items(&self, count: usize) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let data = self.lookup(json!({})).await;
+            if data["index"]["state"] == "ready" && data["status"] != "index_changed" {
+                assert_eq!(
+                    data["items"].as_array().map(Vec::len),
+                    Some(count),
+                    "{data}"
+                );
+                return;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "not ready: {data}");
+        }
     }
 
     async fn stop(self) {
@@ -181,6 +200,39 @@ fn a_failed_watcher_degrades_a_session_that_was_ready() {
         assert_eq!(data["status"], "index_not_ready", "{data}");
         live.stop().await;
     });
+}
+
+/// Polling notices a change seconds late. Until it does, no answer may come
+/// from the old graph, and afterwards the new graph must answer.
+#[test]
+fn a_polling_watcher_never_leaves_an_old_answer_ready() {
+    let changes: [fn(&Path); 2] = [
+        |root| std::fs::write(root.join("a.rs"), EDIT).expect("edit"),
+        |root| {
+            commit_file(root, "a.rs", EDIT, "two");
+        },
+    ];
+    for change in changes {
+        run_async(|repo| async move {
+            let live = Session::start(repo).await;
+            let watch = live.server.store_context();
+            let watcher = spawn_watcher_with(
+                live.repo.path().to_owned(),
+                watch.store,
+                watch.branch,
+                watch.graph_revision,
+                watch.unhealthy,
+                watch.pending,
+                |_, _| Err(notify::Error::generic("no watches left")),
+            );
+            live.wait_for_items(1).await;
+            change(live.repo.path());
+            live.wait_for_items(0).await;
+            watcher.abort();
+            let _ = watcher.await;
+            live.stop().await;
+        });
+    }
 }
 
 /// The committed-graph check ignores the disk, so a wrong remembered name must
