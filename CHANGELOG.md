@@ -16,6 +16,7 @@ are tag dates.
 - **`gcx storage compact --if-needed`** needs 16 MiB of savings instead of 32 MiB and no longer waits 24 hours after a successful compaction.
 
 ### Fixed
+- **Commits are indexed when file notifications fail:** if the OS refused file notifications (one dangling symlink is enough on macOS), a running MCP daemon stayed `degraded` and indexed nothing, while hooks still left commits to it. It now polls for changes instead, restarts its watcher after a crash, and exits if it can no longer write to the graph (GCX-135).
 - **A hook no longer skips a commit silently:** when another gcx command holds the graph store, the hook prints a warning, and the next hook indexes the commit.
 - **Interrupted compaction no longer loses rows or blocks later compaction:** the next open finishes or undoes a compaction, restore, or prune killed at any step, and removes its leftovers. Manual compaction now verifies the new graph before publishing it. A graph that gcx 0.8.x may have left with missing rows is refused with the command to rebuild it (`gcx clean && gcx init`).
 - **`gcx storage prune --unknown-older-than` checks the WAL:** a store whose WAL changed recently is no longer treated as old, and its age is checked again before it is deleted. A process waiting for the store while it is deleted no longer ends up with a lock that excludes nobody.

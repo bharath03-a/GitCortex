@@ -751,3 +751,54 @@ fn exact_blast_radius_matches_cli_in_both_mcp_modes() {
         client.close();
     }
 }
+
+/// A dangling symlink makes the macOS watcher backend refuse the whole tree.
+#[test]
+fn a_commit_is_indexed_when_file_notifications_cannot_start() {
+    let repo = tempfile::tempdir().expect("repo tempdir");
+    let data = tempfile::tempdir().expect("data tempdir");
+    let cache = tempfile::tempdir().expect("cache tempdir");
+    git(repo.path(), &["init", "-q"]);
+    git(repo.path(), &["config", "user.email", "test@example.com"]);
+    git(repo.path(), &["config", "user.name", "Test"]);
+    std::fs::write(repo.path().join("main.rs"), "fn main() {}\n").expect("fixture");
+    std::os::unix::fs::symlink("missing", repo.path().join("dangling")).expect("symlink");
+    git(repo.path(), &["add", "."]);
+    git(repo.path(), &["commit", "-qm", "initial"]);
+    let init = gcx(repo.path(), data.path(), cache.path())
+        .args(["init", "--editor", "none"])
+        .output()
+        .expect("gcx init");
+    assert!(init.status.success(), "{init:?}");
+
+    let mut client = McpClient::start(repo.path(), data.path(), cache.path(), false);
+    client.initialize_and_list_tools();
+    std::fs::write(repo.path().join("later.rs"), "pub fn later() {}\n").expect("source");
+    git(repo.path(), &["add", "."]);
+    git(repo.path(), &["commit", "-qm", "later"]);
+    let hook = gcx(repo.path(), data.path(), cache.path())
+        .arg("hook")
+        .output()
+        .expect("gcx hook");
+    assert!(hook.status.success(), "{hook:?}");
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    for id in 3.. {
+        client.send(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {
+                "name": "gcx",
+                "arguments": {"action": "lookup_symbol", "params": {"name": "later"}}
+            }
+        }));
+        let answer = client.receive()["result"]["structuredContent"].to_string();
+        if answer.contains("later.rs") && !answer.contains("degraded") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "not indexed: {answer}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    client.close();
+}
