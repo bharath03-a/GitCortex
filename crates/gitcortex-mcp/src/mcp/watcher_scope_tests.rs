@@ -13,7 +13,9 @@ use gitcortex_store::kuzu::KuzuGraphStore;
 use super::readiness::{inspect, inspect_with_pending, IndexReadiness};
 use super::test_support::{commit_file, git, lock_stores, TempRepo};
 use super::tree_jobs::apply_tree_index;
-use super::watcher::{apply_disk_batch, reconcile_disk, sync_commit};
+use super::watcher::{
+    apply_disk_batch, reconcile_disk, spawn_watcher_with, sync_commit, StartNotifications,
+};
 
 type Store = Arc<Mutex<KuzuGraphStore>>;
 
@@ -695,4 +697,115 @@ fn reconcile_disk_when_recover_and_head_changed_updates_sha_and_drops_deleted_fi
     .expect("reconcile dirty c2");
     assert!(has(&store, "beta_dirty"));
     assert_certified(&state(&repo, &store));
+}
+
+struct Watched {
+    task: tokio::task::JoinHandle<()>,
+    unhealthy: Arc<AtomicBool>,
+    pending: Arc<AtomicBool>,
+}
+
+impl Watched {
+    fn start(repo: &TempRepo, store: &Store, start: StartNotifications) -> Self {
+        let unhealthy = Arc::new(AtomicBool::new(false));
+        let pending = Arc::new(AtomicBool::new(false));
+        let task = spawn_watcher_with(
+            repo.path().to_owned(),
+            store.clone(),
+            Arc::new(Mutex::new("main".to_owned())),
+            Arc::new(AtomicU64::new(0)),
+            unhealthy.clone(),
+            pending.clone(),
+            start,
+        );
+        Self {
+            task,
+            unhealthy,
+            pending,
+        }
+    }
+
+    async fn settles_with(&self, store: &Store, name: &str, present: bool) {
+        wait_until(Duration::from_secs(20), || {
+            !self.unhealthy.load(Ordering::Acquire)
+                && !self.pending.load(Ordering::Acquire)
+                && has(store, name) == present
+        })
+        .await;
+    }
+}
+
+fn follows_checkout_without_events(start: StartNotifications) {
+    super::test_support::run_async(|repo| async move {
+        let head = commit_file(repo.path(), "a.rs", "pub fn alpha() {}\n", "a");
+        let store = indexed(&repo, &head);
+        let watched = Watched::start(&repo, &store, start);
+        watched.settles_with(&store, "alpha", true).await;
+
+        commit_file(repo.path(), "b.rs", "pub fn beta() {}\n", "b");
+        watched.settles_with(&store, "beta", true).await;
+        assert_certified(&state(&repo, &store));
+
+        std::fs::write(repo.path().join("b.rs"), "pub fn edited() {}\n").expect("edit");
+        watched.settles_with(&store, "edited", true).await;
+        assert_certified(&state(&repo, &store));
+
+        git(repo.path(), &["checkout", "--", "b.rs"]);
+        watched.settles_with(&store, "edited", false).await;
+        assert!(has(&store, "beta"));
+        watched.task.abort();
+        let _ = watched.task.await;
+    });
+}
+
+#[test]
+fn a_watcher_without_notifications_still_follows_the_checkout() {
+    follows_checkout_without_events(|_, _| Err(notify::Error::generic("no watches left")));
+}
+
+#[test]
+fn an_event_sent_before_notifications_fail_does_not_stay_pending() {
+    follows_checkout_without_events(|root, mut handler| {
+        let created = notify::EventKind::Create(notify::event::CreateKind::File);
+        handler(Ok(notify::Event::new(created).add_path(root.join("a.rs"))));
+        Err(notify::Error::generic("no watches left"))
+    });
+}
+
+#[test]
+fn a_watcher_whose_notifications_stop_still_follows_the_checkout() {
+    follows_checkout_without_events(|_, _| Ok(Box::new(())));
+}
+
+#[test]
+fn a_crashed_watcher_restarts() {
+    static STARTS: AtomicU64 = AtomicU64::new(0);
+    follows_checkout_without_events(|_, _| {
+        assert!(STARTS.fetch_add(1, Ordering::SeqCst) > 0, "first start");
+        Err(notify::Error::generic("no watches left"))
+    });
+    assert_eq!(STARTS.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn a_watcher_ends_when_a_crash_makes_the_store_unusable() {
+    super::test_support::run_async(|repo| async move {
+        let head = commit_file(repo.path(), "a.rs", "pub fn alpha() {}\n", "a");
+        let store = indexed(&repo, &head);
+        let watched = Watched::start(&repo, &store, |_, handler| Ok(Box::new(handler)));
+        watched.settles_with(&store, "alpha", true).await;
+        let poisoner = store.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoner.lock().expect("lock");
+            panic!("crash while writing");
+        })
+        .join();
+
+        commit_file(repo.path(), "b.rs", "pub fn beta() {}\n", "b");
+        tokio::time::timeout(Duration::from_secs(20), watched.task)
+            .await
+            .expect("watcher ends")
+            .expect("watcher does not panic");
+        assert!(watched.unhealthy.load(Ordering::Acquire));
+    });
 }

@@ -12,6 +12,7 @@ use gitcortex_store::kuzu::KuzuGraphStore;
 use notify::event::{EventKind, ModifyKind};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 use tokio::time::{interval, sleep_until, Instant, Interval, MissedTickBehavior};
 use tracing::{info, warn};
 
@@ -20,6 +21,17 @@ const MAX_BATCH_MS: u64 = 2_000;
 const MAX_PENDING: usize = 4096;
 const MIN_IDLE_PROBE: Duration = Duration::from_secs(2);
 const MAX_IDLE_PROBE: Duration = Duration::from_secs(8);
+const RESTART_DELAY: Duration = Duration::from_secs(5);
+
+type EventHandler = Box<dyn FnMut(notify::Result<Event>) + Send>;
+/// Starts notifications for a root; dropping the returned guard stops them.
+pub(crate) type StartNotifications = fn(&Path, EventHandler) -> notify::Result<Box<dyn Send>>;
+
+fn start_notifications(root: &Path, handler: EventHandler) -> notify::Result<Box<dyn Send>> {
+    let mut watcher: RecommendedWatcher = notify::recommended_watcher(handler)?;
+    watcher.watch(root, RecursiveMode::Recursive)?;
+    Ok(Box::new(watcher))
+}
 
 fn next_probe_period(period: Duration, active: bool) -> Duration {
     if active {
@@ -149,21 +161,50 @@ pub fn spawn_file_watcher_with_pending(
     unhealthy: Arc<AtomicBool>,
     events_pending: Arc<AtomicBool>,
 ) -> tokio::task::JoinHandle<()> {
+    spawn_watcher_with(
+        repo_root,
+        store_arc,
+        branch,
+        graph_revision,
+        unhealthy,
+        events_pending,
+        start_notifications,
+    )
+}
+
+/// Runs until aborted, or until the store can never be written again. The
+/// owner must then exit, so that hooks can index instead of deferring to it.
+pub(crate) fn spawn_watcher_with(
+    repo_root: PathBuf,
+    store_arc: Arc<Mutex<KuzuGraphStore>>,
+    branch: Arc<Mutex<String>>,
+    graph_revision: Arc<AtomicU64>,
+    unhealthy: Arc<AtomicBool>,
+    events_pending: Arc<AtomicBool>,
+    start: StartNotifications,
+) -> tokio::task::JoinHandle<()> {
     unhealthy.store(true, Ordering::Release);
     tokio::spawn(async move {
-        if let Err(error) = run_watcher(
-            repo_root,
-            store_arc,
-            branch,
-            graph_revision,
-            unhealthy.clone(),
-            events_pending.clone(),
-        )
-        .await
-        {
+        loop {
+            let mut watcher = JoinSet::new();
+            watcher.spawn(run_watcher(
+                repo_root.clone(),
+                store_arc.clone(),
+                branch.clone(),
+                graph_revision.clone(),
+                unhealthy.clone(),
+                events_pending.clone(),
+                start,
+            ));
+            let ended = watcher.join_next().await;
             unhealthy.store(true, Ordering::Release);
             events_pending.store(true, Ordering::Release);
-            warn!("file watcher stopped: {error}");
+            if store_arc.is_poisoned() {
+                warn!("file watcher stopped: a crash made the graph store unusable");
+                return;
+            }
+            warn!("file watcher crashed; restarting it: {ended:?}");
+            tokio::time::sleep(RESTART_DELAY).await;
         }
     })
 }
@@ -395,7 +436,8 @@ async fn run_watcher(
     graph_revision: Arc<AtomicU64>,
     unhealthy: Arc<AtomicBool>,
     events_pending: Arc<AtomicBool>,
-) -> anyhow::Result<()> {
+    start: StartNotifications,
+) {
     let (tx, mut rx) = mpsc::channel::<PathBuf>(MAX_PENDING);
     let rescan = Arc::new(AtomicBool::new(true));
     let callback_rescan = rescan.clone();
@@ -407,8 +449,9 @@ async fn run_watcher(
     // the startup retry never treats a dropped batch as verified.
     let dropped_events = Arc::new(AtomicBool::new(false));
     let callback_dropped = dropped_events.clone();
-    let mut watcher: RecommendedWatcher =
-        notify::recommended_watcher(move |res: notify::Result<Event>| {
+    let notifications = start(
+        &repo_root,
+        Box::new(move |res: notify::Result<Event>| {
             let event = match res {
                 Ok(event) => event,
                 Err(error) => {
@@ -464,9 +507,15 @@ async fn run_watcher(
                     callback_health.store(true, Ordering::Release);
                 }
             }
-        })?;
-    watcher.watch(&repo_root, RecursiveMode::Recursive)?;
-    info!("file watcher active on {}", repo_root.display());
+        }),
+    );
+    // Stays set after a failed start: a watcher that is shutting down can still
+    // send events, and they must be drained until its channel closes.
+    let mut receiving = true;
+    match &notifications {
+        Ok(_) => info!("file watcher active on {}", repo_root.display()),
+        Err(error) => warn!("no file notifications, polling for changes instead: {error}"),
+    }
 
     let mut pending = HashSet::new();
     let mut snapshots = HashMap::new();
@@ -556,8 +605,17 @@ async fn run_watcher(
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         tokio::select! {
-            path = rx.recv() => {
-                let Some(path) = path else { break; };
+            path = rx.recv(), if receiving => {
+                let Some(path) = path else {
+                    receiving = false;
+                    if notifications.is_ok() {
+                        warn!("file notifications stopped, polling for changes instead");
+                        rescan.store(true, Ordering::Release);
+                        events_pending.store(true, Ordering::Release);
+                        unhealthy.store(true, Ordering::Release);
+                    }
+                    continue;
+                };
                 probe_period = MIN_IDLE_PROBE;
                 last_event = Instant::now();
                 first_event.get_or_insert(last_event);
@@ -570,6 +628,7 @@ async fn run_watcher(
                 }
             }
             _ = tick_or_wakeup(&mut tick, wakeup) => {
+                if store_arc.is_poisoned() { return; }
                 // One shot, so an elapsed deadline cannot spin the loop.
                 if wakeup.is_some_and(|at| at <= Instant::now()) { wakeup = None; }
                 let healthy_idle = previous_scope.is_some() && pending.is_empty()
@@ -701,7 +760,6 @@ async fn run_watcher(
             }
         }
     }
-    Ok(())
 }
 
 /// `branch` is the storage key from `helpers::detect_current_branch` (CLI), so
