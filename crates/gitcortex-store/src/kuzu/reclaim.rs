@@ -1,5 +1,5 @@
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::Read,
     path::Path,
 };
@@ -7,7 +7,10 @@ use std::{
 use gitcortex_core::error::{GitCortexError, Result};
 use serde::{Deserialize, Serialize};
 
-use super::{CompactPhase, CompactReport, KuzuGraphStore};
+use super::{
+    recovery::{self, Recovery},
+    CompactPhase, CompactReport, KuzuGraphStore,
+};
 use crate::{branch, meta};
 
 const ATTEMPT_FILE: &str = "last_storage_reclaim";
@@ -221,15 +224,10 @@ impl SwapGate {
         allocated_bytes(&self.live)
     }
 
-    /// Whether the staged graph saves enough. Fails if the live payload is no
+    /// Whether the staged graph saves enough. It must already be synced, because
+    /// block counts can lag behind buffered writes. Fails if the live payload is no
     /// longer the one that was staged.
     pub(super) fn allows(&self, dir: &Path, staging: &Path) -> Result<bool> {
-        // Block counts can lag behind buffered writes.
-        for path in branch::payload_files_in_dir(staging) {
-            if path.try_exists()? {
-                OpenOptions::new().write(true).open(&path)?.sync_all()?;
-            }
-        }
         let staged = payload(staging)?;
         if staged[0].is_none() {
             return Err(GitCortexError::Store(
@@ -282,7 +280,9 @@ impl KuzuGraphStore {
             return Ok(ReclaimOutcome::Skipped(ReclaimSkip::Busy));
         }
         lock.set_owner(&format!("pid {} (storage reclaim)", std::process::id()))?;
-        if has_recovery_artifacts(&dir)? {
+        if recovery::recover(&repo_id)? == Recovery::MayBeIncomplete
+            || has_recovery_artifacts(&dir)?
+        {
             return Ok(ReclaimOutcome::Skipped(ReclaimSkip::RecoveryArtifacts));
         }
 
@@ -324,6 +324,8 @@ impl KuzuGraphStore {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::OpenOptions;
+
     use super::*;
 
     const MIB: u64 = 1024 * 1024;
@@ -411,6 +413,7 @@ mod tests {
             (ATTEMPT_FILE, false),
             ("graph.kuzu.shadow", true),
             ("graph.kuzu.pre-compact-1", true),
+            ("graph.kuzu.discard-1", true),
             ("compact-1", true),
         ] {
             let dir = tempfile::tempdir().unwrap();

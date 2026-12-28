@@ -601,13 +601,14 @@ fn reclaim_preflight_skips_leave_the_store_alone() {
         attempt(u64::MAX),
         ReclaimOutcome::Skipped(ReclaimSkip::PayloadTooSmall)
     );
-    let staging = branch::staging_dir(&repo_id, 1_700_000_000);
-    fs::create_dir(&staging).expect("create leftover staging dir");
+    // A backup that no longer matches the graph is kept for the user to review.
+    let [backup, _] = branch::pre_compact_payload_files(&repo_id, 1_700_000_000);
+    fs::write(&backup, b"older graph").expect("create leftover backup");
     assert_eq!(
         attempt(1),
         ReclaimOutcome::Skipped(ReclaimSkip::RecoveryArtifacts)
     );
-    assert!(staging.exists());
+    assert!(backup.exists());
     assert!(live_payload_state(&repo_id) == before);
 }
 
@@ -787,7 +788,7 @@ fn reclaim_killed_after_old_moved_aside_recovers_backup_on_open() {
 }
 
 #[test]
-fn reclaim_killed_after_new_in_place_keeps_verified_graph_and_backup() {
+fn reclaim_killed_after_new_in_place_is_finished_on_open() {
     let repo = TestRepo::new();
     let (repo_id, before) = reclaimable_repo(&repo);
     let dir = branch::data_dir(&repo_id);
@@ -799,24 +800,18 @@ fn reclaim_killed_after_new_in_place_keeps_verified_graph_and_backup() {
         !live_wal.exists(),
         "a sealed graph is published without a WAL"
     );
-    let backups = pre_compact_backups(&dir);
-    assert!(!backups.is_empty());
+    assert!(!pre_compact_backups(&dir).is_empty());
 
     {
         let store = KuzuGraphStore::open(repo.root()).expect("open compacted graph");
         assert_eq!(fingerprint(&store, "main").diff(&before), None);
         assert!(store.last_indexed_sha("main").expect("sha").is_some());
     }
-    for backup in &backups {
-        assert!(
-            backup.exists(),
-            "backup must survive open: {}",
-            backup.display()
-        );
-    }
+    let inv = data_dir_inventory(&repo_id).expect("inventory");
+    assert!(!inv.has_unknown(), "{:?}", inv.unknown_entries());
     assert_eq!(
         KuzuGraphStore::reclaim_with_hook(repo.root(), 1, |_| Ok(())).expect("reclaim"),
-        ReclaimOutcome::Skipped(ReclaimSkip::RecoveryArtifacts)
+        ReclaimOutcome::Skipped(ReclaimSkip::Cooldown)
     );
 }
 

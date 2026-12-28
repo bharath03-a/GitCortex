@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     branch,
     meta::{self, BranchEntry, RepoMeta},
+    swap::{self, SwapFiles, BACKUP_PREFIX, DISCARD_PREFIX},
 };
 
 /// Classification of an on-disk entry inside a repository data directory.
@@ -30,7 +31,7 @@ pub enum EntryClass {
     /// moved.
     Runtime,
     /// Any unrecognized file or directory (including interrupted compaction
-    /// artifacts `compact-*/` or `graph.kuzu.pre-compact-*`).
+    /// artifacts `compact-*/`, `graph.kuzu.pre-compact-*` or `graph.kuzu.discard-*`).
     Unknown,
 }
 
@@ -426,7 +427,8 @@ pub fn summarize_storage_roots(data_root: &Path, cache_root: &Path) -> Result<St
                     (1, "other", "graph.kuzu") => "graph",
                     (1, "other", "graph.kuzu.wal") => "wal",
                     (1, "other", name)
-                        if name.starts_with("graph.kuzu.pre-compact-")
+                        if name.starts_with(BACKUP_PREFIX)
+                            || name.starts_with(DISCARD_PREFIX)
                             || name.starts_with("compact-") =>
                     {
                         "backups"
@@ -454,8 +456,8 @@ pub struct PrunePolicy {
     pub orphaned: bool,
     /// Remove historical `*.bak-*` dirs and leftover `graph.kuzu.pre-compact-*` payloads.
     pub backups: bool,
-    /// Remove `Unknown` (metadata-less) stores whose `graph.kuzu` mtime is at
-    /// least this many days old. `None` never selects `Unknown` stores.
+    /// Remove `Unknown` (metadata-less) stores whose graph and WAL were last
+    /// modified at least this many days old. `None` never selects `Unknown` stores.
     pub unknown_older_than_days: Option<u32>,
 }
 
@@ -472,6 +474,7 @@ impl Default for PrunePolicy {
 /// Dry-run plan produced by [`plan_prune`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrunePlan {
+    unknown_older_than_days: Option<u32>,
     identities: std::collections::HashMap<PathBuf, TargetIdentity>,
     pub items: Vec<(RepoUsage, &'static str)>,
     pub bytes: u64,
@@ -493,41 +496,69 @@ struct TargetIdentity {
     inode: (u64, u64),
     created: Option<std::time::SystemTime>,
     graph_modified: Option<std::time::SystemTime>,
+    wal_modified: Option<std::time::SystemTime>,
 }
 
 fn target_identity(path: &Path, metadata: &fs::Metadata) -> TargetIdentity {
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
+    let modified = |path: &Path| {
+        fs::symlink_metadata(path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+    };
+    let (graph_modified, wal_modified) = if metadata.is_dir() {
+        let [db, wal] = branch::payload_files_in_dir(path);
+        (modified(&db), modified(&wal))
+    } else {
+        (metadata.modified().ok(), modified(&wal_of(path)))
+    };
     TargetIdentity {
         #[cfg(unix)]
         inode: (metadata.dev(), metadata.ino()),
         created: metadata.created().ok(),
-        graph_modified: if metadata.is_dir() {
-            fs::symlink_metadata(path.join("graph.kuzu"))
-                .ok()
-                .and_then(|m| m.modified().ok())
-        } else {
-            metadata.modified().ok()
-        },
+        graph_modified,
+        wal_modified,
     }
+}
+
+fn wal_of(db: &Path) -> PathBuf {
+    let mut name = db.as_os_str().to_owned();
+    name.push(".wal");
+    PathBuf::from(name)
 }
 
 fn regular_file(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
 }
 
-/// Why a compaction backup must be kept, or `None` once the live graph is
-/// read and returns the same rows. `removed` lists backups already found
-/// redundant in this run: a WAL means nothing without its database.
-fn backup_keep_reason(store_dir: &Path, backup: &Path, removed: &[PathBuf]) -> Option<String> {
+/// Delete one leftover of a swap, or say why it must be kept. A backup goes only
+/// once the live graph is read and returns the same rows; its WAL goes with it.
+/// Callers hold the store's lock.
+fn prune_leftover(store_dir: &Path, leftover: &Path) -> Result<Option<String>> {
     if !regular_file(&store_dir.join("graph.kuzu")) {
-        return Some("the live graph is missing".to_owned());
+        return Ok(Some("the live graph is missing".to_owned()));
     }
-    if backup.extension().is_some_and(|ext| ext == "wal") {
-        return (!removed.contains(&backup.with_extension("")))
-            .then(|| "its backup database was not compared in this run".to_owned());
+    let name = leftover.file_name().unwrap_or_default().to_string_lossy();
+    if let Some(suffix) = name.strip_prefix(DISCARD_PREFIX) {
+        let files = SwapFiles::new(store_dir, suffix);
+        if swap::exists(&files.backup_db) {
+            return Ok(Some("a backup with the same number exists".to_owned()));
+        }
+        files.finish_discard()?;
+        return Ok(None);
     }
-    graph_mismatch_reason(store_dir, backup)
+    let suffix = name.strip_prefix(BACKUP_PREFIX).unwrap_or_default();
+    if suffix.ends_with(".wal") {
+        return Ok(Some(
+            "its backup database was not compared in this run".to_owned(),
+        ));
+    }
+    if let Some(reason) = graph_mismatch_reason(store_dir, leftover) {
+        return Ok(Some(reason));
+    }
+    SwapFiles::new(store_dir, suffix).discard_backup()?;
+    Ok(None)
 }
 
 fn graph_mismatch_reason(store_dir: &Path, backup: &Path) -> Option<String> {
@@ -563,13 +594,16 @@ fn backed_up_store_dir(backup_dir: &Path) -> Option<PathBuf> {
     Some(backup_dir.with_file_name(id))
 }
 
-fn is_pre_compact_leftover(file_name: &str) -> bool {
-    file_name
-        .strip_prefix("graph.kuzu.pre-compact-")
-        .map(|rest| !rest.is_empty())
-        .unwrap_or(false)
+fn is_swap_leftover(file_name: &str) -> bool {
+    [BACKUP_PREFIX, DISCARD_PREFIX].iter().any(|prefix| {
+        file_name
+            .strip_prefix(prefix)
+            .is_some_and(|rest| !rest.is_empty())
+    })
 }
 
+/// When the graph or its WAL last changed. A store in use can go a long time
+/// without a checkpoint, and only the WAL shows it.
 fn unknown_dir_reference_mtime(dir: &Path) -> Option<std::time::SystemTime> {
     // A directory timestamp alone is not evidence of a GCX store. Avoid
     // following symlinks or treating unreadable metadata as missing.
@@ -577,11 +611,18 @@ fn unknown_dir_reference_mtime(dir: &Path) -> Option<std::time::SystemTime> {
     {
         return None;
     }
-    let graph = fs::symlink_metadata(dir.join("graph.kuzu")).ok()?;
+    let [db, wal] = branch::payload_files_in_dir(dir);
+    let graph = fs::symlink_metadata(db).ok()?;
     if !graph.is_file() {
         return None;
     }
-    graph.modified().ok()
+    let graph_modified = graph.modified().ok()?;
+    match fs::symlink_metadata(wal) {
+        Ok(wal) if wal.is_file() => Some(graph_modified.max(wal.modified().ok()?)),
+        Ok(_) => None,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(graph_modified),
+        Err(_) => None,
+    }
 }
 
 fn is_older_than_days(mtime: std::time::SystemTime, days: u32, now: std::time::SystemTime) -> bool {
@@ -590,6 +631,11 @@ fn is_older_than_days(mtime: std::time::SystemTime, days: u32, now: std::time::S
         Ok(age) => age >= threshold,
         Err(_) => false,
     }
+}
+
+fn is_still_old(dir: &Path, days: Option<u32>) -> bool {
+    days.zip(unknown_dir_reference_mtime(dir))
+        .is_some_and(|(days, mtime)| is_older_than_days(mtime, days, std::time::SystemTime::now()))
 }
 
 /// Compute a dry-run [`PrunePlan`] for `root` under `policy`. Never deletes files.
@@ -645,7 +691,7 @@ pub fn plan_prune(root: &Path, policy: &PrunePolicy) -> Result<PrunePlan> {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
-            if is_pre_compact_leftover(&name_str) && entry.file_type()?.is_file() {
+            if is_swap_leftover(&name_str) && entry.file_type()?.is_file() {
                 leftovers.push(entry.path());
             }
         }
@@ -673,28 +719,19 @@ pub fn plan_prune(root: &Path, policy: &PrunePolicy) -> Result<PrunePlan> {
         identities.insert(usage.dir.clone(), target_identity(&usage.dir, &metadata));
     }
     Ok(PrunePlan {
+        unknown_older_than_days: policy.unknown_older_than_days,
         items,
         bytes,
         identities,
     })
 }
 
-fn try_lock_store_dir(store_dir: &Path) -> Result<Option<fs::File>> {
+fn try_lock_store_dir(store_dir: &Path) -> Result<Option<branch::RepositoryLock>> {
     let lock_path = store_dir.join("serve.lock");
     if fs::symlink_metadata(&lock_path).is_ok_and(|m| !m.is_file()) {
         return Ok(None);
     }
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lock_path)?;
-    match fs2::FileExt::try_lock_exclusive(&file) {
-        Ok(()) => Ok(Some(file)),
-        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
-        Err(err) => Err(GitCortexError::Io(err)),
-    }
+    Ok(branch::RepositoryLock::try_acquire_in(store_dir)?.flatten())
 }
 
 /// Execute a [`PrunePlan`], skipping any target whose repository `serve.lock`
@@ -703,10 +740,15 @@ fn try_lock_store_dir(store_dir: &Path) -> Result<Option<fs::File>> {
 /// under that lock.
 pub fn apply_prune(plan: &PrunePlan) -> Result<PruneReport> {
     let mut report = PruneReport::default();
-    let mut removed_backups = Vec::new();
+    // Deleted together with their backup database, which sorts before them.
+    let mut removed_wals = Vec::new();
 
     for (usage, reason) in &plan.items {
         let target = &usage.dir;
+        if removed_wals.contains(target) {
+            report.removed = report.removed.saturating_add(usage.bytes);
+            continue;
+        }
         let payload = *reason == "pre-compact backup";
         let store_dir = if payload {
             target.parent().unwrap_or(target)
@@ -733,18 +775,19 @@ pub fn apply_prune(plan: &PrunePlan) -> Result<PruneReport> {
             continue;
         }
         if payload {
-            if let Some(reason) = backup_keep_reason(store_dir, target, &removed_backups) {
+            if let Some(reason) = prune_leftover(store_dir, target)? {
                 report.skipped_recovery.push((target.clone(), reason));
                 continue;
             }
-            fs::remove_file(target)?;
-            removed_backups.push(target.clone());
+            let name = target.file_name().unwrap_or_default().to_string_lossy();
+            let backup = name.replacen(DISCARD_PREFIX, BACKUP_PREFIX, 1);
+            removed_wals.push(wal_of(&target.with_file_name(backup)));
         } else {
             // Lock creation adds an empty file. Compare the current inventory,
             // including Git reachability, before removing a directory.
             if inspect_repo_dir(target)? != *usage
                 || (usage.status == RepoStatus::Unknown
-                    && unknown_dir_reference_mtime(target).is_none())
+                    && !is_still_old(target, plan.unknown_older_than_days))
             {
                 report.skipped_changed.push(target.clone());
                 continue;
@@ -768,7 +811,7 @@ pub fn apply_prune(plan: &PrunePlan) -> Result<PruneReport> {
                     continue;
                 }
             }
-            fs::remove_dir_all(target)?;
+            branch::remove_store_dir(target)?;
         }
         report.removed = report.removed.saturating_add(usage.bytes);
     }
