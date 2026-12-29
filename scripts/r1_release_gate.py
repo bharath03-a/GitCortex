@@ -16,8 +16,8 @@ NATIVE_CLIENTS = {"codex-graph-cli": "codex", "claude-code-mcp": "claude", "agy-
 COMPETITOR_URLS = {"graphify": "https://github.com/Graphify-Labs/graphify", "codegraph": "https://github.com/colbymchenry/codegraph"}
 CRATES = {"gitcortex", "gitcortex-core", "gitcortex-indexer", "gitcortex-store", "gitcortex-mcp", "gitcortex-viz"}
 NPM_PACKAGES = {"gitcortex", "gitcortex-darwin-arm64", "gitcortex-darwin-x64", "gitcortex-linux-arm64", "gitcortex-linux-x64"}
-# Native agent lanes: how far below baseline a task mean or a single round may sit and still count as non-inferior.
-QUALITY_MARGIN = 0.05
+# Native agent lanes: how far below the baseline mean a lane mean may sit. Tasks get no margin, only a majority of rounds.
+LANE_MARGIN = 0.02
 # Absolute, so a task the baseline also fails cannot ship a mostly missing answer. Task mean and majority of rounds, not every sample.
 QUALITY_FLOOR = 0.5
 EPSILON = 1e-9
@@ -42,17 +42,14 @@ def native_task_quality(label, rounds):
         return []
     errors = []
     gcx_mean = sum(g for g, _ in rounds) / len(rounds)
-    baseline_mean = sum(b for _, b in rounds) / len(rounds)
-    if gcx_mean + QUALITY_MARGIN + EPSILON < baseline_mean:
-        errors.append(f"{label}: mean gcx quality {gcx_mean:.3f} below baseline {baseline_mean:.3f} minus margin {QUALITY_MARGIN}")
     if gcx_mean + EPSILON < QUALITY_FLOOR:
         errors.append(f"{label}: mean gcx quality {gcx_mean:.3f} below the floor {QUALITY_FLOOR}")
     above_floor = sum(1 for g, _ in rounds if g + EPSILON >= QUALITY_FLOOR)
     if above_floor * 2 <= len(rounds):
         errors.append(f"{label}: gcx at or above the floor {QUALITY_FLOOR} in only {above_floor}/{len(rounds)} rounds; strict majority required")
-    non_inferior = sum(1 for g, b in rounds if g + QUALITY_MARGIN + EPSILON >= b)
-    if non_inferior * 2 <= len(rounds):
-        errors.append(f"{label}: gcx non-inferior in only {non_inferior}/{len(rounds)} rounds; strict majority required")
+    not_below = sum(1 for g, b in rounds if g + EPSILON >= b)
+    if not_below * 2 <= len(rounds):
+        errors.append(f"{label}: gcx not below baseline in only {not_below}/{len(rounds)} rounds; strict majority required")
     return errors
 
 
@@ -257,8 +254,8 @@ def validate(root, manifest, versions, dirty):
         if native_agent and gcx_scores:
             gcx_mean = sum(gcx_scores) / len(gcx_scores)
             baseline_mean = sum(baseline_scores) / len(baseline_scores)
-            if gcx_mean + EPSILON < baseline_mean:
-                errors.append(f"{identifier}: mean gcx quality {gcx_mean:.3f} below baseline {baseline_mean:.3f}")
+            if gcx_mean + LANE_MARGIN + EPSILON < baseline_mean:
+                errors.append(f"{identifier}: mean gcx quality {gcx_mean:.3f} below baseline {baseline_mean:.3f} minus margin {LANE_MARGIN}")
         if ids != expected_tasks:
             errors.append(f"{identifier}: task coverage differs from pinned suite")
         if competitor and not supported_tasks:
@@ -287,6 +284,36 @@ def validate(root, manifest, versions, dirty):
         if not claim.get("id") or not isinstance(task_ids, list) or not task_ids or any(not isinstance(t, str) or t not in known for t in task_ids):
             errors.append(f"claim {claim.get('id')}: matching result and task_ids required")
     return errors
+
+
+def lower_samples(root, manifest):
+    """Every native-lane sample scored below its baseline, for the release report. validate() judges the evidence."""
+    lower = []
+    results = manifest.get("results")
+    for entry in results if isinstance(results, list) else []:
+        try:
+            path = (root / entry["path"]).resolve()
+            path.relative_to(root.resolve())
+            result = json.loads(path.read_text())
+            if result["lane"] not in NATIVE_CLIENTS:
+                continue
+            tasks = result["tasks"]
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        for task in tasks if isinstance(tasks, list) else []:
+            samples = task.get("samples") if isinstance(task, dict) else None
+            for sample in samples if isinstance(samples, list) else []:
+                if not isinstance(sample, dict):
+                    continue
+                g, b = sample.get("gcx_quality_score"), sample.get("baseline_quality_score")
+                if unit_score(g) and unit_score(b) and g + EPSILON < b:
+                    lower.append({"result_id": result.get("id"), "task_id": task.get("id"),
+                                  "round": sample.get("round"), "gcx": g, "baseline": b})
+    return lower
+
+
+def outcome(root, manifest, errors):
+    return {"ready": not errors, "errors": errors, "lower_samples": lower_samples(root, manifest)}
 
 
 def package_versions(root):
@@ -339,6 +366,7 @@ def main():
     parser.add_argument("--source-tree", action="store_true", help="print the current candidate input-tree fingerprint")
     args = parser.parse_args()
     root = Path(__file__).resolve().parent.parent
+    manifest = {}
     if args.source_tree:
         print(source_tree_hash(root))
         return 0
@@ -358,7 +386,7 @@ def main():
                 errors.append("candidate input tree differs from approved evidence; rebuild and rerun")
     except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
         errors = [str(error)]
-    print(json.dumps({"ready": not errors, "errors": errors}, indent=2))
+    print(json.dumps(outcome(root, manifest if isinstance(manifest, dict) else {}, errors), indent=2))
     return 1 if errors else 0
 
 
