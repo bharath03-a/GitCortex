@@ -9,10 +9,12 @@ use git2::{FileMode, Repository};
 use gitcortex_core::error::{GitCortexError, Result};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use std::{
-    collections::HashSet,
-    fs,
+    collections::{HashMap, HashSet},
+    ffi::OsStr,
+    fs, io,
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard},
+    sync::{Mutex, MutexGuard, OnceLock},
 };
 
 const IGNORE_FILE: &str = ".gitcortex/ignore";
@@ -81,9 +83,35 @@ fn tree_config_bytes(repo: &Repository, tree: &git2::Tree<'_>) -> TreeConfig {
     }
 }
 
-/// Bytes of a repository-relative source; `None` means intentionally skipped.
+pub(crate) enum Source {
+    Bytes(Vec<u8>),
+    /// Out of scope: excluded, a symlink, or a submodule.
+    Skipped,
+    Gone,
+    /// Exists, but its content is unavailable for this reason.
+    Unreadable(String),
+}
+
+const NO_BLOB: &str = "its content is not in the local Git repository";
+
+/// Content of a blob, or why it is unavailable.
+pub(crate) fn read_blob(repo: &Repository, id: git2::Oid) -> std::result::Result<Vec<u8>, String> {
+    match repo.find_blob(id) {
+        Ok(blob) => Ok(blob.content().to_vec()),
+        Err(error) if error.code() == git2::ErrorCode::NotFound => Err(NO_BLOB.to_owned()),
+        Err(error) => Err(error.message().to_owned()),
+    }
+}
+
+impl From<std::result::Result<Vec<u8>, String>> for Source {
+    fn from(content: std::result::Result<Vec<u8>, String>) -> Self {
+        content.map_or_else(Self::Unreadable, Self::Bytes)
+    }
+}
+
+/// An error fails the whole run; use [`Source::Unreadable`] for one file.
 pub(crate) trait SourceProvider: Sync {
-    fn read(&self, path: &Path) -> Result<Option<Vec<u8>>>;
+    fn read(&self, path: &Path) -> Result<Source>;
     /// Go modules of the commit being indexed.
     fn go_modules(&self) -> Result<GoModules>;
     /// Only immutable committed blobs may be served from the parse cache.
@@ -91,27 +119,100 @@ pub(crate) trait SourceProvider: Sync {
         None
     }
 }
-pub(crate) struct DiskSource<'a>(pub &'a IncrementalIndexer);
+/// Reads the checkout. Sources that a sparse checkout leaves out come from Git,
+/// so that the graph does not depend on which directories are checked out.
+pub(crate) struct DiskSource<'a> {
+    indexer: &'a IncrementalIndexer,
+    sparse: OnceLock<Option<SparseFiles>>,
+}
+
+struct SparseFiles {
+    repo: Mutex<Repository>,
+    blobs: HashMap<PathBuf, git2::Oid>,
+}
+
+impl SparseFiles {
+    fn load(root: &Path) -> Option<Self> {
+        let repo = Repository::open(root).ok()?;
+        let blobs = repo
+            .index()
+            .ok()?
+            .iter()
+            .filter(|entry| {
+                entry.flags_extended & git2::IndexEntryExtendedFlag::SKIP_WORKTREE.bits() != 0
+                    && i32::try_from(entry.mode).is_ok_and(is_regular)
+            })
+            .map(|entry| (PathBuf::from(OsStr::from_bytes(&entry.path)), entry.id))
+            .collect();
+        Some(Self {
+            repo: Mutex::new(repo),
+            blobs,
+        })
+    }
+}
+
+fn is_missing(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
+}
+
+impl<'a> DiskSource<'a> {
+    pub(crate) fn new(indexer: &'a IncrementalIndexer) -> Self {
+        Self {
+            indexer,
+            sparse: OnceLock::new(),
+        }
+    }
+
+    fn missing(&self, path: &Path) -> Result<Source> {
+        let sparse = self
+            .sparse
+            .get_or_init(|| SparseFiles::load(&self.indexer.repo_root));
+        let Some((sparse, id)) = sparse
+            .as_ref()
+            .and_then(|sparse| Some((sparse, *sparse.blobs.get(path)?)))
+        else {
+            return Ok(Source::Gone);
+        };
+        let repo = sparse
+            .repo
+            .lock()
+            .map_err(|_| GitCortexError::Git("sparse file mutex poisoned".to_owned()))?;
+        Ok(read_blob(&repo, id).into())
+    }
+}
+
 impl SourceProvider for DiskSource<'_> {
     fn go_modules(&self) -> Result<GoModules> {
-        GoModules::from_head(&self.0.repo_root)
+        GoModules::from_head(&self.indexer.repo_root)
     }
-    fn read(&self, path: &Path) -> Result<Option<Vec<u8>>> {
-        if self.0.should_ignore(path) {
-            return Ok(None);
+    fn read(&self, path: &Path) -> Result<Source> {
+        let lstat = fs::symlink_metadata(self.indexer.repo_root.join(path));
+        if self.indexer.should_ignore(path) {
+            return Ok(match lstat {
+                Err(error) if is_missing(&error) => Source::Gone,
+                _ => Source::Skipped,
+            });
+        }
+        match lstat {
+            Err(error) if is_missing(&error) => return self.missing(path),
+            Err(error) => return Ok(Source::Unreadable(error.to_string())),
+            Ok(metadata) if metadata.is_dir() => return Ok(Source::Skipped),
+            Ok(_) => {}
         }
         // Skipped like a tree symlink: following one could read outside the
         // repository.
-        let Some(absolute) = self.0.source_path(path)? else {
+        let Some(absolute) = self.indexer.source_path(path)? else {
             tracing::warn!(path = %path.display(), "skipping source symlink; symlinks are never followed");
-            return Ok(None);
+            return Ok(Source::Skipped);
         };
-        fs::read(&absolute)
-            .map(Some)
-            .map_err(|e| GitCortexError::Parse {
-                file: absolute,
-                message: e.to_string(),
-            })
+        match fs::read(&absolute) {
+            Ok(bytes) => Ok(Source::Bytes(bytes)),
+            Err(error) if is_missing(&error) => self.missing(path),
+            Err(error) => Ok(Source::Unreadable(error.to_string())),
+        }
     }
 }
 /// Reads one commit's blobs; never consults the checkout, index, or HEAD.
@@ -183,7 +284,7 @@ impl TreeSource {
             .lock()
             .map_err(|_| GitCortexError::Git("tree source mutex poisoned".to_owned()))
     }
-    fn excluded(&self, path: &Path) -> bool {
+    pub(crate) fn excluded(&self, path: &Path) -> bool {
         self.ignore
             .matched_path_or_any_parents(path, false)
             .is_ignore()
@@ -269,16 +370,19 @@ impl SourceProvider for TreeSource {
         let tree = repo.find_tree(self.tree).map_err(git)?;
         GoModules::from_tree(&repo, &tree)
     }
-    fn read(&self, path: &Path) -> Result<Option<Vec<u8>>> {
+    fn read(&self, path: &Path) -> Result<Source> {
         let repo = self.repo()?;
         let tree = repo.find_tree(self.tree).map_err(git)?;
-        let entry = tree.get_path(path).map_err(git)?;
+        let entry = match tree.get_path(path) {
+            Ok(entry) => entry,
+            Err(error) if error.code() == git2::ErrorCode::NotFound => return Ok(Source::Gone),
+            Err(error) => return Err(git(error)),
+        };
         // A symlink's blob is only its target path; it is skipped, as on disk.
         if !is_regular(entry.filemode()) {
-            return Ok(None);
+            return Ok(Source::Skipped);
         }
-        let blob = repo.find_blob(entry.id()).map_err(git)?;
-        Ok(Some(blob.content().to_vec()))
+        Ok(read_blob(&repo, entry.id()).into())
     }
     fn parse_cache(&self) -> Option<&ParseCache> {
         self.cache.as_ref()

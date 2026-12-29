@@ -3,7 +3,12 @@
 use std::path::Path;
 
 use git2::{Delta, DiffOptions, Repository, Tree};
-use gitcortex_core::error::{GitCortexError, Result};
+use gitcortex_core::{
+    error::{GitCortexError, Result},
+    graph::UnindexedFile,
+};
+
+use crate::tree_source::read_blob;
 
 const GO_MOD: &str = "go.mod";
 const GO_WORK: &str = "go.work";
@@ -29,16 +34,29 @@ pub(crate) struct GoModules {
     modules: Vec<GoModule>,
     /// `(go.work directory, path)` of every `go.work` replacement.
     workspace_replaces: Vec<(String, String)>,
+    /// Module files left out because Git does not have their content. Calls
+    /// into those modules match by name only.
+    pub(crate) unreadable: Vec<UnindexedFile>,
 }
 
 impl GoModules {
     pub(crate) fn from_tree(repo: &Repository, tree: &Tree<'_>) -> Result<Self> {
         let mut files = Vec::new();
+        let mut unreadable = Vec::new();
         for (path, id) in go_mod_changes(repo, None, tree)? {
-            let blob = repo.find_blob(id).map_err(git)?;
-            files.push((path, String::from_utf8_lossy(blob.content()).into_owned()));
+            match read_blob(repo, id) {
+                Ok(bytes) => files.push((path, String::from_utf8_lossy(&bytes).into_owned())),
+                Err(reason) => unreadable.push(UnindexedFile {
+                    path: path.into(),
+                    reason,
+                    retry: true,
+                }),
+            }
         }
-        Ok(Self::parse(&files))
+        Ok(Self {
+            unreadable,
+            ..Self::parse(&files)
+        })
     }
 
     /// Modules of HEAD, matching the commit an index is certified against. An

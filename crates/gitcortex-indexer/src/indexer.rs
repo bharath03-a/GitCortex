@@ -6,7 +6,7 @@ use std::{
 
 use gitcortex_core::{
     error::{GitCortexError, Result},
-    graph::{Edge, GraphDiff, Node, NodeId, NodeMetadata, Span},
+    graph::{Edge, GraphDiff, Node, NodeId, NodeMetadata, Span, UnindexedFile},
     resolution::{
         candidate_count_is_resolvable, go_package_target, qualified_call_target_matches,
         qualifier_match_is_proven, split_call_target, target_kind_is_valid,
@@ -20,7 +20,7 @@ use crate::{
     differ::{Differ, FileChange},
     go_modules::GoModules,
     parser::{parser_for_path, ParseResult},
-    tree_source::{DiskSource, SourceProvider, TreeSource},
+    tree_source::{DiskSource, Source, SourceProvider, TreeSource},
 };
 
 type FileIndexResult = Result<(
@@ -55,7 +55,12 @@ pub fn is_markdown(path: &Path) -> bool {
 pub struct IncrementalIndexer {
     pub(crate) repo_root: PathBuf,
     ignorer: Gitignore,
+    retries: Vec<PathBuf>,
 }
+
+/// More unindexed files than this are left to the next full index, so that a
+/// large partial clone does not look for every missing object on each commit.
+const MAX_RETRIES: usize = 1_000;
 
 impl IncrementalIndexer {
     /// Build an indexer rooted at `repo_root`.
@@ -66,7 +71,29 @@ impl IncrementalIndexer {
         Ok(Self {
             repo_root: repo_root.to_owned(),
             ignorer,
+            retries: Vec::new(),
         })
+    }
+
+    /// Also index `paths`, which an earlier run could not read, when a run
+    /// starts from a commit. A full run covers them anyway.
+    pub fn with_retries(self, paths: Vec<PathBuf>) -> Self {
+        let retries = if paths.len() > MAX_RETRIES {
+            Vec::new()
+        } else {
+            paths
+        };
+        Self { retries, ..self }
+    }
+
+    fn retries_missing_from(&self, changes: &[FileChange]) -> Vec<FileChange> {
+        let reported: HashSet<&Path> = changes.iter().map(FileChange::path).collect();
+        self.retries
+            .iter()
+            .filter(|path| !reported.contains(path.as_path()) && has_parser(path))
+            .cloned()
+            .map(FileChange::Modified)
+            .collect()
     }
 
     /// Run an incremental index from `from_sha` (exclusive) to HEAD.
@@ -80,7 +107,7 @@ impl IncrementalIndexer {
         let differ = Differ::open(&self.repo_root)?;
         let head_sha = differ.head_sha()?;
 
-        if from_sha.map(|s| s == head_sha).unwrap_or(false) {
+        if from_sha == Some(head_sha.as_str()) && self.retries.is_empty() {
             return Ok((GraphDiff::default(), head_sha));
         }
 
@@ -98,6 +125,9 @@ impl IncrementalIndexer {
             let all = differ.changed_files(None, &["go"])?;
             changes.extend(all.into_iter().filter(|c| !reported.contains(c.path())));
         }
+        if from_sha.is_some() {
+            changes.extend(self.retries_missing_from(&changes));
+        }
         // Excluded files are never read; their nodes are only removed.
         let (excluded, changes): (Vec<_>, Vec<_>) = changes
             .into_iter()
@@ -106,7 +136,7 @@ impl IncrementalIndexer {
             return Ok((GraphDiff::default(), head_sha));
         }
         let (mut diff, head_sha) =
-            self.run_source(changes, head_sha, from_sha, &DiskSource(self))?;
+            self.run_source(changes, head_sha, from_sha, &DiskSource::new(self))?;
         diff.removed_files
             .extend(excluded.into_iter().map(|change| change.path().to_owned()));
         Ok((diff, head_sha))
@@ -115,10 +145,10 @@ impl IncrementalIndexer {
     /// Index HEAD's committed blobs using the checkout's GitCortex ignore rules.
     pub fn run_committed(&self, from_sha: Option<&str>) -> Result<(GraphDiff, String)> {
         let source = TreeSource::with_checkout_rules(&self.repo_root, &self.ignorer)?;
-        if from_sha == Some(source.sha.as_str()) {
+        if from_sha == Some(source.sha.as_str()) && self.retries.is_empty() {
             return Ok((GraphDiff::default(), source.sha));
         }
-        let changes = source.changes(from_sha, &self.supported_extensions())?;
+        let changes = self.tree_changes(&source, from_sha)?;
         self.run_source(changes, source.sha.clone(), from_sha, &source)
     }
 
@@ -147,8 +177,20 @@ impl IncrementalIndexer {
         cache: Option<&crate::parse_cache::CacheSettings>,
     ) -> Result<(GraphDiff, String)> {
         let source = TreeSource::new(&self.repo_root, rev, cache)?;
-        let changes = source.changes(from_sha, &self.supported_extensions())?;
+        let changes = self.tree_changes(&source, from_sha)?;
         self.run_source(changes, source.sha.clone(), from_sha, &source)
+    }
+
+    fn tree_changes(&self, source: &TreeSource, from: Option<&str>) -> Result<Vec<FileChange>> {
+        let mut changes = source.changes(from, &self.supported_extensions())?;
+        if from.is_some() {
+            let retries = self.retries_missing_from(&changes);
+            changes.extend(retries.into_iter().map(|change| match change {
+                FileChange::Modified(path) if source.excluded(&path) => FileChange::Deleted(path),
+                change => change,
+            }));
+        }
+        Ok(changes)
     }
 
     /// Full [`Self::run_tree`] without the reserved directories that
@@ -208,7 +250,10 @@ impl IncrementalIndexer {
         }
 
         // Merge diffs and collect all deferred (cross-file) references.
-        let mut merged = GraphDiff::default();
+        let mut merged = GraphDiff {
+            unindexed_files: go_modules.unreadable.clone(),
+            ..GraphDiff::default()
+        };
         let mut all_calls: Vec<(NodeId, String, u32)> = Vec::new();
         let mut all_uses: Vec<(NodeId, String)> = Vec::new();
         let mut all_implements: Vec<(NodeId, String)> = Vec::new();
@@ -455,20 +500,16 @@ impl IncrementalIndexer {
         } else {
             GoModules::default()
         };
+        let source = DiskSource::new(self);
         let per_file: Vec<FileIndexResult> = rel_paths
             .par_iter()
-            // A removed file still contributes removed_files below. Do not let
-            // one deletion abort indexing the rest of a live-edit batch.
-            .map(|path| {
-                if matches!(fs::symlink_metadata(self.repo_root.join(path)),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound) {
-                    Ok((GraphDiff { source_hashes: vec![(path.clone(), None)], ..GraphDiff::default() },
-                        Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()))
-                } else { self.index_source(path, &DiskSource(self), &go_modules) }
-            })
+            .map(|path| self.index_source(path, &source, &go_modules))
             .collect();
 
-        let mut merged = GraphDiff::default();
+        let mut merged = GraphDiff {
+            unindexed_files: go_modules.unreadable.clone(),
+            ..GraphDiff::default()
+        };
         let mut all_calls: Vec<(NodeId, String, u32)> = Vec::new();
         let mut all_uses: Vec<(NodeId, String)> = Vec::new();
         let mut all_implements: Vec<(NodeId, String)> = Vec::new();
@@ -617,8 +658,28 @@ impl IncrementalIndexer {
             )
         };
 
-        let Some(bytes) = provider.read(repo_relative_path)? else {
-            return Ok(empty());
+        let left_out = |source_hash: Option<Option<String>>, unindexed: Option<(String, bool)>| {
+            let path = || repo_relative_path.to_owned();
+            let mut result = empty();
+            result.0.removed_files.push(path());
+            result.0.source_hashes = source_hash.map(|hash| (path(), hash)).into_iter().collect();
+            result.0.unindexed_files = unindexed
+                .map(|(reason, retry)| UnindexedFile {
+                    path: path(),
+                    reason,
+                    retry,
+                })
+                .into_iter()
+                .collect();
+            result
+        };
+
+        let bytes = match provider.read(repo_relative_path)? {
+            Source::Bytes(bytes) => bytes,
+            Source::Skipped => return Ok(empty()),
+            Source::Gone => return Ok(left_out(Some(None), None)),
+            // Without a hash: the file is neither indexed nor deleted.
+            Source::Unreadable(reason) => return Ok(left_out(None, Some((reason, true)))),
         };
         let source_hash = git2::Oid::hash_object(git2::ObjectType::Blob, &bytes)
             .map_err(|error| GitCortexError::Git(error.to_string()))?;
@@ -628,13 +689,7 @@ impl IncrementalIndexer {
         let Some(source) = text else {
             // Oversized or binary source is excluded from AST extraction, but
             // it still existed: never certify it as a deleted file.
-            let mut excluded = empty();
-            excluded.0.removed_files.push(repo_relative_path.to_owned());
-            excluded
-                .0
-                .source_hashes
-                .push((repo_relative_path.to_owned(), Some(source_hash.to_string())));
-            return Ok(excluded);
+            return Ok(left_out(Some(Some(source_hash.to_string())), None));
         };
 
         let parser = match parser_for_path(repo_relative_path) {
@@ -648,7 +703,16 @@ impl IncrementalIndexer {
         let mut parsed = match cache.and_then(|c| c.get(repo_relative_path, &bytes)) {
             Some(hit) => hit,
             None => {
-                let mut parsed = parser.parse(repo_relative_path, source)?;
+                let mut parsed = match parser.parse(repo_relative_path, source) {
+                    Ok(parsed) => parsed,
+                    Err(GitCortexError::Parse { message, .. }) => {
+                        return Ok(left_out(
+                            Some(Some(source_hash.to_string())),
+                            Some((message, false)),
+                        ))
+                    }
+                    Err(error) => return Err(error),
+                };
                 stabilize_parse_result(&mut parsed);
                 if let Some(cache) = cache {
                     cache.put(repo_relative_path, &bytes, &parsed);
@@ -734,6 +798,12 @@ impl IncrementalIndexer {
 pub const MAX_PARSE_BYTES: usize = 512 * 1024;
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
+
+fn has_parser(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| SUPPORTED_EXTENSIONS.contains(&extension))
+}
 
 fn is_go(path: &Path) -> bool {
     path.extension().is_some_and(|extension| extension == "go")

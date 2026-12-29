@@ -5,7 +5,7 @@ use std::{
 
 use gitcortex_core::{
     error::{GitCortexError, Result},
-    graph::{Edge, GraphDiff, Node, NodeId},
+    graph::{Edge, GraphDiff, Node, NodeId, UnindexedFile},
     resolution::{
         database_candidate_count_is_resolvable, qualified_call_falls_back_to_name,
         qualified_call_target_matches, qualified_call_targets, qualifier_match_is_proven,
@@ -2102,6 +2102,7 @@ impl KuzuGraphStore {
                 dir.join(format!("{}.ignore", entry.key)),
                 dir.join(format!("{}.epoch", entry.key)),
                 dir.join(format!("{}.derivation", entry.key)),
+                dir.join(format!("{}.unindexed", entry.key)),
                 dir.join(format!("embeddings_{}.bin", entry.key)),
             ] {
                 remove_if_exists(&sidecar)?;
@@ -4038,6 +4039,14 @@ impl GraphStore for KuzuGraphStore {
 
     fn set_index_derivation_version(&mut self, branch_name: &str, version: u32) -> Result<()> {
         branch::write_derivation_version(&self.repo_id, branch_name, version)
+    }
+
+    fn unindexed_files(&self, branch_name: &str) -> Result<Vec<UnindexedFile>> {
+        branch::read_unindexed_files(&self.repo_id, branch_name)
+    }
+
+    fn set_unindexed_files(&mut self, branch_name: &str, files: &[UnindexedFile]) -> Result<()> {
+        branch::write_unindexed_files(&self.repo_id, branch_name, files)
     }
 
     fn working_tree_dirty(&self, branch_name: &str) -> Result<bool> {

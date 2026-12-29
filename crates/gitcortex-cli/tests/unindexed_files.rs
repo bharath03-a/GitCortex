@@ -1,0 +1,133 @@
+//! Sources that cannot be read are left out and named; the rest is indexed.
+mod common;
+use common::*;
+
+use std::os::unix::fs::PermissionsExt;
+
+fn write(f: &Fixture, rel: &str, text: &str) {
+    let path = f.repo.path().join(rel);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+fn commit(f: &Fixture, message: &str) {
+    f.git(&["add", "--sparse", "-A"]);
+    f.git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=t@t",
+        "commit",
+        "-m",
+        message,
+    ]);
+}
+
+fn hook(f: &Fixture) -> String {
+    let out = f.run(&["hook"]);
+    assert!(out.status.success(), "{}", message(&out));
+    message(&out)
+}
+
+fn lookup(f: &Fixture, name: &str) -> String {
+    let out = f.run(&["query", "lookup-symbol", name]);
+    assert!(out.status.success(), "{}", message(&out));
+    message(&out)
+}
+
+/// Every definition and caller of `names`, to compare two graphs.
+fn answers(f: &Fixture, names: &[&str]) -> Vec<String> {
+    names
+        .iter()
+        .flat_map(|name| {
+            let callers = message(&f.run(&["query", "find-callers", name]));
+            [lookup(f, name), callers]
+        })
+        .collect()
+}
+
+#[test]
+fn init_in_a_sparse_checkout_indexes_what_is_not_checked_out() {
+    let f = Fixture::new();
+    write(&f, "in/a.rs", "pub fn inside() { outside(); }\n");
+    write(&f, "out/b.rs", "pub fn outside() {}\n");
+    commit(&f, "two directories");
+    f.git(&["sparse-checkout", "set", "in"]);
+    assert!(!f.repo.path().join("out/b.rs").exists());
+
+    f.init();
+    let found = lookup(&f, "outside");
+    assert!(found.contains("out/b.rs"), "{found}");
+    assert!(!found.contains("unverified"), "{found}");
+}
+
+#[test]
+fn a_blob_missing_from_git_does_not_stop_later_commits() {
+    let f = Fixture::new();
+    f.init();
+    write(&f, "gone.rs", "pub fn gone() { greet(); }\n");
+    write(&f, "first.rs", "pub fn first() {}\n");
+    commit(&f, "with gone");
+    let blob = f.git(&["rev-parse", "HEAD:gone.rs"]);
+    let object = f
+        .repo
+        .path()
+        .join(".git/objects")
+        .join(&blob[..2])
+        .join(&blob[2..]);
+    let aside = f.data.path().join("aside");
+    std::fs::rename(&object, &aside).unwrap();
+
+    let first = hook(&f);
+    assert!(first.contains("gone.rs"), "{first}");
+    for name in ["first", "gone"] {
+        let found = lookup(&f, name);
+        assert!(found.contains("files_not_indexed"), "{found}");
+        assert!(found.contains("gone.rs"), "{found}");
+    }
+    let unused = f.run(&["query", "find-unused"]);
+    assert!(!unused.status.success(), "{}", message(&unused));
+
+    write(&f, "second.rs", "pub fn second() {}\n");
+    commit(&f, "second");
+    let second = hook(&f);
+    assert!(second.contains("-2 files"), "{second}");
+    assert!(lookup(&f, "second").contains("second.rs"));
+
+    std::fs::rename(&aside, &object).unwrap();
+    write(&f, "third.rs", "pub fn third() {}\n");
+    commit(&f, "third");
+    hook(&f);
+    let names = ["gone", "greet", "first", "second", "third"];
+    let caught_up = answers(&f, &names);
+    assert!(
+        !caught_up.concat().contains("index unverified"),
+        "{caught_up:?}"
+    );
+    let clean = f.run(&["clean"]);
+    assert!(clean.status.success(), "{}", message(&clean));
+    f.init();
+    assert_eq!(caught_up, answers(&f, &names));
+}
+
+#[test]
+fn init_leaves_out_a_file_it_may_not_read_until_it_can() {
+    let f = Fixture::new();
+    write(&f, "locked.rs", "pub fn locked() {}\n");
+    commit(&f, "locked");
+    let path = f.repo.path().join("locked.rs");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&path).is_ok() {
+        return; // root ignores permissions
+    }
+    f.init();
+    let found = lookup(&f, "greet");
+    assert!(found.contains("sample.rs"), "{found}");
+    assert!(found.contains("locked.rs"), "{found}");
+
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    f.init();
+    let found = lookup(&f, "locked");
+    assert!(found.contains("locked.rs"), "{found}");
+    assert!(!found.contains("unverified"), "{found}");
+}

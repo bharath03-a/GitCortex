@@ -106,6 +106,7 @@ struct TreeApply {
     sha: String,
     previous: Option<String>,
     baseline: Option<String>,
+    retries: Vec<PathBuf>,
     epoch: u64,
     interrupted: bool,
 }
@@ -136,12 +137,18 @@ fn begin_tree_apply(
     let same_rules = previous
         .as_deref()
         .is_some_and(|sha| indexed_under_committed_rules(root, key, sha).unwrap_or(false));
+    let baseline = previous
+        .clone()
+        .filter(|_| !interrupted && !dirty && current && same_rules);
+    let retries = match baseline {
+        Some(_) => super::unindexed::retries(store, key)?,
+        None => Vec::new(),
+    };
     store.set_working_tree_dirty(key, true)?;
     Ok(TreeApply {
         sha,
-        baseline: previous
-            .clone()
-            .filter(|_| !interrupted && !dirty && current && same_rules),
+        baseline,
+        retries,
         previous,
         epoch,
         interrupted,
@@ -149,7 +156,9 @@ fn begin_tree_apply(
 }
 
 fn tree_diff(root: &Path, plan: &TreeApply) -> anyhow::Result<GraphDiff> {
-    let (diff, _) = IncrementalIndexer::new(root)?.run_tree(&plan.sha, plan.baseline.as_deref())?;
+    let (diff, _) = IncrementalIndexer::new(root)?
+        .with_retries(plan.retries.clone())
+        .run_tree(&plan.sha, plan.baseline.as_deref())?;
     Ok(diff)
 }
 
@@ -180,6 +189,7 @@ fn finish_tree_apply(
     if plan.baseline.is_none() {
         store.set_index_derivation_version(key, gitcortex_indexer::INDEX_DERIVATION_VERSION)?;
     }
+    super::unindexed::record(store, key, &diff, plan.baseline.is_none())?;
     super::ignore_rules::persist_indexed_rules(root, key, tree_rules.as_deref())?;
     store.set_last_indexed_sha(key, &plan.sha)?;
     store.set_working_tree_dirty(key, false)?;

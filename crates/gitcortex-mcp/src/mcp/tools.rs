@@ -313,7 +313,10 @@ impl GitCortexServer {
         };
         let mut state = super::readiness::inspect_commit(store, branch, &sha);
         let outdated = super::derivation::is_outdated(&state);
-        if !matches!(state.state, "missing" | "stale" | "unverified") && !outdated {
+        // Indexing the same commit again would miss the same files.
+        if (!matches!(state.state, "missing" | "stale" | "unverified") && !outdated)
+            || super::unindexed::is_incomplete(&state)
+        {
             return state;
         }
         state.reason = None;
@@ -2432,6 +2435,14 @@ impl GitCortexServer {
                 (
                     super::derivation::WARNING,
                     "Observed graph evidence only; the graph was built by an older extractor.",
+                )
+            } else if let Some(scope) = before
+                .iter()
+                .find(|scope| super::unindexed::is_incomplete(scope))
+            {
+                (
+                    scope.next_action.as_str(),
+                    "Observed graph evidence only; some files are missing from the graph.",
                 )
             } else {
                 (

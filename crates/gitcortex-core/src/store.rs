@@ -2,7 +2,7 @@ use std::path::Path;
 
 use crate::{
     error::Result,
-    graph::{Edge, GraphDiff, Node},
+    graph::{Edge, GraphDiff, Node, UnindexedFile},
     schema::{EdgeConfidence, EdgeKind, NodeKind, Visibility},
 };
 
@@ -1036,6 +1036,23 @@ pub trait GraphStore: Send + Sync {
     /// Record the extractor derivation version. Call only after a full
     /// index: an incremental update leaves older edges in unchanged files.
     fn set_index_derivation_version(&mut self, branch: &str, version: u32) -> Result<()>;
+
+    /// Sources missing from the graph of `branch` because they could not be indexed.
+    fn unindexed_files(&self, _branch: &str) -> Result<Vec<UnindexedFile>> {
+        Ok(Vec::new())
+    }
+
+    /// Replace the list of [`Self::unindexed_files`]. Call before the commit is
+    /// recorded, so that an incomplete graph is never certified. Backends that
+    /// cannot keep the list must reject one that is not empty.
+    fn set_unindexed_files(&mut self, _branch: &str, files: &[UnindexedFile]) -> Result<()> {
+        if files.is_empty() {
+            return Ok(());
+        }
+        Err(crate::error::GitCortexError::Store(
+            "this backend cannot record unindexed files".to_owned(),
+        ))
+    }
 
     /// Whether this branch contains an unverified working-tree overlay. Kept
     /// separate from the indexed commit so callers can still use a real SHA.

@@ -694,6 +694,11 @@ async fn run_watcher(
                                 }
                             }
                             observed_disk = observed;
+                            // Git reports no change when only permissions did.
+                            for path in super::unindexed::readable_now(&repo_root, &current) {
+                                events_pending.store(true, Ordering::Release);
+                                queue_pending(&mut pending, path, &rescan);
+                            }
                             if !pending.is_empty() { first_event.get_or_insert_with(Instant::now); }
                         }
                         Err(_) => { rescan.store(true, Ordering::Release); }
@@ -1082,11 +1087,14 @@ pub(crate) fn reconcile_disk(
     revision: &AtomicU64,
     snapshots: &mut HashMap<PathBuf, Option<String>>,
 ) -> anyhow::Result<()> {
-    let indexed = {
+    let (indexed, unindexed) = {
         let store = store
             .lock()
             .map_err(|_| anyhow::anyhow!("store mutex poisoned"))?;
-        store.list_all_nodes(branch)?
+        (
+            store.list_all_nodes(branch)?,
+            store.unindexed_files(branch)?,
+        )
     };
     // Broad work only on startup, scope change, or explicit event-loss recovery.
     let out = std::process::Command::new("git")
@@ -1111,7 +1119,9 @@ pub(crate) fn reconcile_disk(
         indexed
             .into_iter()
             .filter(|node| node.kind != gitcortex_core::schema::NodeKind::Folder)
-            .map(|node| root.join(node.file))
+            .map(|node| node.file)
+            .chain(unindexed.into_iter().map(|file| file.path))
+            .map(|file| root.join(file))
             .filter(|path| should_watch(path)),
     );
     let mut paths: Vec<_> = paths.into_iter().collect();
@@ -1232,6 +1242,10 @@ fn apply_disk_batch_inner(
             snapshots.remove(path);
         }
     }
+    for file in diff.unindexed_files.iter().filter(|file| file.retry) {
+        snapshots.remove(&file.path);
+    }
+    super::unindexed::record(&mut *store, branch, &diff, false)?;
     // Certify only bytes indexed under rules that held for the whole batch and
     // that HEAD's committed rules (if any) still agree with.
     let rules_settled = rules_before.is_some()
@@ -1354,7 +1368,10 @@ pub(crate) fn sync_commit(
     } else {
         last.as_deref()
     };
-    let (mut diff, indexed_head) = IncrementalIndexer::new(root)?.run(base)?;
+    let retries = super::unindexed::retries(&*store, branch)?;
+    let (mut diff, indexed_head) = IncrementalIndexer::new(root)?
+        .with_retries(retries)
+        .run(base)?;
     if rules_mismatch {
         diff.removed_files.extend(
             store
@@ -1381,6 +1398,10 @@ pub(crate) fn sync_commit(
         {
             super::ignore_rules::persist_indexed_rules(root, branch, rules.as_deref())?;
         }
+    }
+    super::unindexed::record(&mut *store, branch, &diff, base.is_none())?;
+    for file in diff.unindexed_files.iter().filter(|file| file.retry) {
+        snapshots.remove(&file.path);
     }
     for (path, hash) in &diff.source_hashes {
         snapshots.insert(path.clone(), hash.clone());

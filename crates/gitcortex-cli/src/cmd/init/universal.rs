@@ -191,7 +191,10 @@ pub fn initial_index(repo_root: &Path) -> Result<(usize, usize)> {
             .unwrap_or(false)
     });
 
-    let full_rebuild = interrupted || dirty_overlay || rules_mismatch || outdated;
+    // Also rebuilds when the list itself is damaged.
+    let incomplete = gitcortex_mcp::mcp::unindexed::retries(&store, &branch)
+        .map_or(true, |files| !files.is_empty());
+    let full_rebuild = interrupted || dirty_overlay || rules_mismatch || outdated || incomplete;
     if full_rebuild || last_sha.as_deref() != Some(head_sha.as_str()) {
         let indexer = IncrementalIndexer::new(repo_root).context("failed to create indexer")?;
         let (mut diff, indexed_head_sha) = indexer
@@ -236,6 +239,12 @@ pub fn initial_index(repo_root: &Path) -> Result<(usize, usize)> {
             &branch,
             rules_before.as_ref(),
         )?;
+        gitcortex_mcp::mcp::unindexed::record(
+            &mut store,
+            &branch,
+            &diff,
+            full_rebuild || last_sha.is_none(),
+        )?;
         store
             .set_last_indexed_sha(&branch, &indexed_head_sha)
             .context("persist sha")?;
@@ -249,6 +258,9 @@ pub fn initial_index(repo_root: &Path) -> Result<(usize, usize)> {
         anyhow::bail!(
             "graph store looks inconsistent: {nodes} nodes but {edges} edges on {branch}; run `gcx clean && gcx init`"
         );
+    }
+    if let Some(missing) = gitcortex_mcp::mcp::unindexed::summary(&store, &branch)? {
+        eprintln!("gcx  {missing}");
     }
     let created_graph = store.created_graph();
     drop(store);

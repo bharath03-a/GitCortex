@@ -115,7 +115,11 @@ fn report_status(repo_root: &Path, store: &dyn GraphStore, branch: &str) -> Resu
                 &readiness.branch,
                 "unverified (observed counts only; working-tree coverage is unverified)",
                 &last_sha,
-                &readiness.next_action,
+                &format!(
+                    "{}{}",
+                    readiness.next_action,
+                    gitcortex_mcp::mcp::unindexed::lines(&readiness.unindexed_files)
+                ),
             )?;
             Ok(())
         }

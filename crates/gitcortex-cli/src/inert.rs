@@ -1,20 +1,7 @@
 //! Render repository-controlled text (paths, symbols, refs) so that neither a
 //! terminal nor a Markdown renderer interprets it.
 
-/// Escape control characters, including terminal escapes, and the invisible
-/// characters that reorder or hide text.
-pub fn plain(text: &str) -> String {
-    text.chars().fold(String::new(), |mut out, ch| {
-        let hidden = matches!(ch,
-            '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}');
-        if ch.is_control() || hidden {
-            out.extend(ch.escape_default());
-        } else {
-            out.push(ch);
-        }
-        out
-    })
-}
+pub use gitcortex_mcp::mcp::inert::plain;
 
 /// Markdown code span whose fence no backtick run in `text` can close.
 pub fn code_span(text: &str) -> String {

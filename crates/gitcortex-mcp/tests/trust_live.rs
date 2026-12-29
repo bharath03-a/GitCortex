@@ -147,7 +147,9 @@ async fn connect(socket: &Path, compact: bool) -> RunningService<RoleClient, ()>
 
 impl Live {
     async fn start(case: &str, compact: bool) -> Self {
-        let repo = seed_repo(case);
+        Self::serve(seed_repo(case), compact).await
+    }
+    async fn serve(repo: TestRepo, compact: bool) -> Self {
         let (daemon, runtime, socket) = spawn_daemon(&repo);
         let client = connect(&socket, compact).await;
         Self {
@@ -920,5 +922,36 @@ async fn failed_tree_index_scenario(compact: bool) {
         assert!(tokio::time::Instant::now() < deadline, "retry: {data}");
         tokio::time::sleep(POLL).await;
     }
+    live.client.cancel().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_is_named_while_it_cannot_be_read_and_indexed_afterwards() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = seed_repo("clean");
+    repo.write("locked.rs", "pub fn locked() {}\n");
+    repo.commit("locked");
+    let path = repo.root().join("locked.rs");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&path).is_ok() {
+        return; // root ignores permissions
+    }
+    let live = Live::serve(repo, true).await;
+    let partial = live
+        .wait_for("original", "unreadable file", |data| {
+            data["index"]["reason"] == "files_not_indexed" && !items(data).is_empty()
+        })
+        .await;
+    assert_eq!(partial["index"]["state"], "unverified", "{partial}");
+    assert_eq!(partial["evidence_complete"], false, "{partial}");
+    assert!(partial.to_string().contains("locked.rs"), "{partial}");
+
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let found = live
+        .wait_for("locked", "file readable again", |data| {
+            is_ready(data) && !items(data).is_empty()
+        })
+        .await;
+    assert!(found["index"]["reason"].is_null(), "{found}");
     live.client.cancel().await.unwrap();
 }

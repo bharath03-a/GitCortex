@@ -3,6 +3,7 @@ use std::{
     fs::{self, File, OpenOptions},
     hash::{DefaultHasher, Hash, Hasher},
     io::{self, Read, Seek, Write},
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     sync::{
@@ -13,7 +14,10 @@ use std::{
 };
 
 use directories::BaseDirs;
-use gitcortex_core::error::{GitCortexError, Result};
+use gitcortex_core::{
+    error::{GitCortexError, Result},
+    graph::UnindexedFile,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{lifecycle::LifecycleLock, swap};
@@ -990,6 +994,62 @@ pub fn read_derivation_version(repo_id: &str, branch: &str) -> Result<Option<u32
 pub fn write_derivation_version(repo_id: &str, branch: &str, version: u32) -> Result<()> {
     let path = derivation_version_path(repo_id, branch);
     write_atomic(&path, version.to_string().as_bytes())
+}
+
+/// Path to the list of sources that are missing from a branch's graph.
+pub fn unindexed_files_path(repo_id: &str, branch: &str) -> PathBuf {
+    data_dir(repo_id).join(format!("{}.unindexed", sanitize(branch)))
+}
+
+/// Read the sources missing from `branch`'s graph; no file means none.
+pub fn read_unindexed_files(repo_id: &str, branch: &str) -> Result<Vec<UnindexedFile>> {
+    let bytes = match fs::read(unindexed_files_path(repo_id, branch)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(GitCortexError::Io(e)),
+    };
+    let damaged = || GitCortexError::Store("the list of unindexed files is damaged".to_owned());
+    let mut fields = bytes
+        .strip_suffix(b"\0")
+        .ok_or_else(damaged)?
+        .split(|b| *b == 0);
+    let mut files = Vec::new();
+    while let Some(path) = fields.next() {
+        let reason = fields.next().ok_or_else(damaged)?;
+        let retry = match fields.next() {
+            Some(b"retry") => true,
+            Some(b"") => false,
+            _ => return Err(damaged()),
+        };
+        files.push(UnindexedFile {
+            path: PathBuf::from(std::ffi::OsStr::from_bytes(path)),
+            reason: String::from_utf8_lossy(reason).into_owned(),
+            retry,
+        });
+    }
+    Ok(files)
+}
+
+/// Atomically replace the list of sources missing from `branch`'s graph. NUL
+/// separates the fields, because paths need not be UTF-8.
+pub fn write_unindexed_files(repo_id: &str, branch: &str, files: &[UnindexedFile]) -> Result<()> {
+    let path = unindexed_files_path(repo_id, branch);
+    if files.is_empty() {
+        return match fs::remove_file(&path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(GitCortexError::Io(e)),
+            _ => Ok(()),
+        };
+    }
+    let mut bytes = Vec::new();
+    for file in files {
+        bytes.extend_from_slice(file.path.as_os_str().as_bytes());
+        bytes.push(0);
+        bytes.extend(file.reason.bytes().filter(|b| *b != 0));
+        bytes.push(0);
+        bytes.extend_from_slice(if file.retry { b"retry" } else { b"" });
+        bytes.push(0);
+    }
+    write_atomic(&path, &bytes)
 }
 
 /// Path to the persisted `.gitcortex/ignore` rules hash for a specific branch.
