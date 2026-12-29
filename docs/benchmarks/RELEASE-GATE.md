@@ -34,13 +34,13 @@ Each agent sample runs one task twice: a baseline arm without GitCortex and a
 | Lanes | `retrieval`, `codex-graph-cli` (or declared substitute `agy-mcp`), `claude-code-mcp`, `graphify`, `codegraph` |
 | Suite | every task and repository commit of `tools/agent-bench/suite.toml` (35 tasks) |
 | Rounds, agent and competitor lanes | at least 3, at most 100 |
-| Rounds, retrieval | 1 (deterministic, no model) |
+| Rounds, retrieval | at least 1; `r1_normalize.py` writes 1 (deterministic, no model) |
 | `QUALITY_MARGIN` | 0.05 |
 | Agent lanes, per task | mean `gcx` quality >= mean baseline quality - 0.05 |
 | Agent lanes, per task | `gcx >= baseline - 0.05` in a strict majority of rounds |
 | Agent lanes, per lane | mean `gcx` quality >= mean baseline quality (no margin) |
 | All lanes | every supported sample is `valid` |
-| Retrieval | no task loses quality or MRR against the baseline trace |
+| Retrieval | the summary says quality and relevance are non-inferior; `r1_normalize.py` computes this from quality and MRR against the baseline trace |
 | Competitor lanes | losses are recorded and do not fail the gate |
 
 It also checks checksums, the candidate commit, binary and source-tree hashes,
@@ -49,12 +49,13 @@ package versions, a clean worktree and that each claim names valid tasks. See
 
 ### The margin does not yet apply to real runs
 
-`r1_normalize.py` marks an agent sample `valid` only when both arms ran without
-error, `gcx` quality is **not below** baseline quality and `gcx` quality is at
-least 0.5. The gate rejects every invalid sample. So one sample that is lower
-than its baseline by any amount fails the gate, and the margin and majority
-rules above cannot rescue it. Until the harness changes, plan for this stricter
-rule.
+`r1_normalize.py` takes `valid` from `replay` in `agent_report.py`: both arms
+ran without error, `gcx` quality is **not below** baseline quality, and `gcx`
+quality is at least 0.5. The gate rejects every invalid sample. So one sample
+that is lower than its baseline by any amount, or below 0.5, fails the gate, and
+the margin and majority rules above cannot rescue it. Such a candidate fails:
+do not run the lane again for a better draw. To have the margin apply, change
+the harness before the candidate is benchmarked.
 
 ## Checked by the reviewer
 
@@ -73,7 +74,7 @@ for f in sys.argv[1:]:
     a = json.load(open(f))["aggregate"]
     for k in ("uncached_tokens", "tokens"):
         print(f, k, round(a["gcx_" + k] / a["baseline_" + k], 3))' \
-  tools/agent-bench/results/*-mcp.summary.json
+  <agent lane summaries>
 ```
 
 For reference, v0.8.1 ([evidence](v0.8.1/README.md)):

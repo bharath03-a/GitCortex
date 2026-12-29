@@ -15,7 +15,7 @@ Single source of truth: `[workspace.package].version` in the workspace
 | Surface | Where the version lives |
 |---|---|
 | Workspace crates | `Cargo.toml` `workspace.package.version` |
-| Workspace path deps | `Cargo.toml` `workspace.dependencies.gitcortex-* version = "0.X"` |
+| Workspace path deps | `Cargo.toml` `workspace.dependencies.gitcortex-* version = "0.X.Y"` |
 | npm umbrella + per-platform pkgs | `npm/packages/*/package.json` `version` + `optionalDependencies` |
 | Python sdist | `python/src/gitcortex/__init__.py` `__version__` |
 | README example output | `README.md` (`gcx doctor` / `gcx update` examples) |
@@ -26,7 +26,8 @@ We follow SemVer 0.x. Why: [ADR 0006](docs/adr/0006-release-and-versioning.md).
 
 The **public contract** is the `gcx` command line (commands, flags, exit codes,
 JSON output), the MCP server (tools, actions, parameters, response fields) and
-the on-disk store. The `gitcortex-*` library crates are published so that `gcx`
+the on-disk store. The local HTTP API of `gcx viz` serves its own web UI and is
+not part of it. The `gitcortex-*` library crates are published so that `gcx`
 builds from crates.io. Their Rust API is internal and may change in any release.
 
 ### Patch (`0.X.Y`)
@@ -36,7 +37,9 @@ builds from crates.io. Their Rust API is internal and may change in any release.
 - New CLI commands, flags and languages.
 - Changed CLI or MCP answers that are more correct or more cautious: hiding
   unproven edges, listing candidates instead of guessing, reporting an error
-  instead of an empty result, shortening a repeated or oversized block.
+  instead of an empty result.
+- Smaller responses: leaving out repeated metadata that has not changed, or
+  trimming an oversized list.
 - Extractor changes that raise `INDEX_DERIVATION_VERSION`. Older stores report
   `degraded` until `gcx init` rebuilds them.
 - Dependency and minimum Rust version updates.
@@ -53,7 +56,9 @@ exists.
   new storage backend.
 - Removing or renaming a CLI command or flag, an MCP tool or action, or a
   response field, or changing a field's type or an exit code's meaning. A renamed
-  command or action keeps its old name as an alias for one minor.
+  command or action keeps its old name as an alias for one minor. Leaving out
+  unchanged repeated metadata, or returning candidates instead of symbol data
+  for an ambiguous name, is not removal.
 - Dropping a supported platform.
 
 Bundle breaking changes into as few minors as possible. 0.9.0 is the SQLite
@@ -121,8 +126,8 @@ NEW_VERSION="0.3.0"
 
 # 1. Cargo workspace
 sed -i.bak "s/^version *= *\"[0-9.]*\"/version = \"${NEW_VERSION}\"/" Cargo.toml
-# On a minor bump, also edit every gitcortex-* `version = "0.X"` line in
-# [workspace.dependencies].
+# Also set every gitcortex-* line in [workspace.dependencies] to the full new
+# version, so a published crate never resolves to an older sibling.
 cargo update --workspace   # workspace crates in Cargo.lock
 
 # 2. npm packages
@@ -249,7 +254,7 @@ Each manual step requires:
 
 - A valid `CARGO_REGISTRY_TOKEN` in your environment (or run
   `cargo login` once).
-- The workspace path-deps in `Cargo.toml` carrying matching `version = "0.X"`
+- The workspace path-deps in `Cargo.toml` carrying matching `version = "0.X.Y"`
   pins (so crates.io accepts them without local-path fallback).
 
 If a publish fails:

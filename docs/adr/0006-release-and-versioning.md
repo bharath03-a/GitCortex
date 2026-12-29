@@ -28,6 +28,8 @@ work queued for 0.8.3 changes CLI and MCP answers
   only warning.
 - A crate user who depends on `gitcortex-*` with a caret requirement can be
   broken by a patch.
+- `cargo install gitcortex --version <older>` without `--locked` picks the
+  newest `gitcortex-*` patch of that minor and may then fail to build.
 
 ## Alternatives considered
 

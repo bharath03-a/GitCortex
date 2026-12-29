@@ -168,7 +168,8 @@ Quality rule for native agent lanes, with `QUALITY_MARGIN = 0.05`:
   number in [0, 1], and a `quality_non_inferior` flag that disagrees with
   `gcx >= baseline` is an error.
 
-A single noisy round does not fail the gate. The rule is evaluated on the
+In practice one lower sample still fails the gate, because it is also marked
+invalid; see [RELEASE-GATE.md](../../docs/benchmarks/RELEASE-GATE.md). The rule is evaluated on the
 latest sample for each (task, round), after reruns replace superseded samples.
 Retrieval stays strict per sample, and competitor lanes keep their losses as
 recorded outcomes.
