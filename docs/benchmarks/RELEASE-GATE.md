@@ -37,7 +37,7 @@ Each agent sample runs one task twice: a baseline arm without GitCortex and a
 | Rounds, retrieval | at least 1; `r1_normalize.py` writes 1 (deterministic, no model) |
 | Agent lanes, per task | `gcx >= baseline` in a strict majority of rounds |
 | `QUALITY_FLOOR`, agent lanes, per task | mean `gcx` quality >= 0.5 and `gcx` >= 0.5 in a strict majority of rounds, whatever the baseline scored |
-| `LANE_MARGIN`, agent lanes, per lane | mean `gcx` quality >= mean baseline quality - 0.02 |
+| `LANE_LOSS_CAP`, agent lanes, per lane | `sum(max(0, baseline - gcx)) / samples` <= 0.02 |
 | All lanes | every supported sample is `valid` (ran without error) |
 | Retrieval | the summary says quality and relevance are non-inferior; `r1_normalize.py` computes this from quality and MRR against the baseline trace |
 | Competitor lanes | losses are recorded and do not fail the gate |
@@ -56,29 +56,32 @@ rules above judge it.
 
 ### How these thresholds differ from v0.8.1
 
-They are **looser**. The v0.8.1 gate failed on any agent sample below its
-baseline or below 0.5. Now one lower sample in a task passes, and a lane may
-average up to 0.02 below its baseline.
+They are **looser** than the rules in force before. Those failed on any agent
+sample below its baseline or below 0.5 (v0.8.1), or on any lone loss that no
+other round of the task made up (GCX-142). Now one lower sample in a task passes,
+and a lane may lose up to 0.02 quality per sample.
 
 Why: every task has 1 or 2 required items, so one lower sample moves a 3-round
 task mean by at least 0.167. No small task margin can absorb that, and reruns
 for a low score are forbidden. A loss that repeats within a task still fails.
-With 105 samples, 0.02 is about four samples losing half their score, net of
-gains. There is no task mean margin.
+
+The lane cap counts losses in full: gains elsewhere do not offset them. With 105
+samples, 0.02 allows four samples losing half their score, not five. There is no
+task mean margin.
 
 The thresholds were set on 2026-12-29, before any 0.8.3 results (GCX-144).
 
 The v0.8.1 native traces pass these rules, with and without its two
-low-quality reruns. Without them they fail the v0.8.1 rules.
+low-quality reruns (gross loss at most 0.005). Without them they fail the
+earlier rules.
 
 ### What these rules miss
 
 - They compare with the baseline arm of the same run, not with the previous
   release. A `gcx` quality drop stays invisible while `gcx` is still at or above
   the baseline, including on tasks where the baseline is weak.
-- The lane rule is net of gains. One loss in each of many tasks passes if gains
-  elsewhere offset it. Against the v0.8.1 Claude baseline (0.838, `gcx` 0.981),
-  17 tasks could each miss one round completely and the lane would still pass.
+- Up to four half-score losses in a lane pass, wherever they fall, if no task
+  repeats one.
 - `lower_samples` compares with the baseline, so a sample where both arms score
   0 is not listed.
 

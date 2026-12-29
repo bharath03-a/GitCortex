@@ -16,8 +16,8 @@ NATIVE_CLIENTS = {"codex-graph-cli": "codex", "claude-code-mcp": "claude", "agy-
 COMPETITOR_URLS = {"graphify": "https://github.com/Graphify-Labs/graphify", "codegraph": "https://github.com/colbymchenry/codegraph"}
 CRATES = {"gitcortex", "gitcortex-core", "gitcortex-indexer", "gitcortex-store", "gitcortex-mcp", "gitcortex-viz"}
 NPM_PACKAGES = {"gitcortex", "gitcortex-darwin-arm64", "gitcortex-darwin-x64", "gitcortex-linux-arm64", "gitcortex-linux-x64"}
-# Native agent lanes: how far below the baseline mean a lane mean may sit. Tasks get no margin, only a majority of rounds.
-LANE_MARGIN = 0.02
+# Native agent lanes: quality lost to the baseline, summed over lower samples and divided by all samples. Gains do not offset it.
+LANE_LOSS_CAP = 0.02
 # Absolute, so a task the baseline also fails cannot ship a mostly missing answer. Task mean and majority of rounds, not every sample.
 QUALITY_FLOOR = 0.5
 EPSILON = 1e-9
@@ -252,10 +252,9 @@ def validate(root, manifest, versions, dirty):
             if type(rounds) is not int or not 1 <= rounds <= 100 or sample_rounds != set(range(1, rounds + 1)):
                 errors.append(f"{identifier}/{task['id']}: incomplete round coverage")
         if native_agent and gcx_scores:
-            gcx_mean = sum(gcx_scores) / len(gcx_scores)
-            baseline_mean = sum(baseline_scores) / len(baseline_scores)
-            if gcx_mean + LANE_MARGIN + EPSILON < baseline_mean:
-                errors.append(f"{identifier}: mean gcx quality {gcx_mean:.3f} below baseline {baseline_mean:.3f} minus margin {LANE_MARGIN}")
+            loss = sum(max(0.0, b - g) for g, b in zip(gcx_scores, baseline_scores)) / len(gcx_scores)
+            if loss > LANE_LOSS_CAP + EPSILON:
+                errors.append(f"{identifier}: gcx gross quality loss {loss:.4f} per sample above the cap {LANE_LOSS_CAP}")
         if ids != expected_tasks:
             errors.append(f"{identifier}: task coverage differs from pinned suite")
         if competitor and not supported_tasks:
@@ -297,9 +296,12 @@ def lower_samples(root, manifest):
             if sha256(path) != entry["sha256"]:
                 continue
             result = json.loads(path.read_text())
-            if result["lane"] not in NATIVE_CLIENTS or result["id"] in seen:
+            identifier = result["id"]
+            if identifier in seen:
                 continue
-            seen.add(result["id"])
+            seen.add(identifier)
+            if result["lane"] not in NATIVE_CLIENTS:
+                continue
             tasks = result["tasks"]
         except (OSError, ValueError, KeyError, TypeError):
             continue
