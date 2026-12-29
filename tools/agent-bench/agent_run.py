@@ -661,6 +661,10 @@ def isolated_claude_env() -> dict[str, str]:
     return env
 
 
+def sample_valid(baseline: ArmResult, gcx: ArmResult) -> bool:
+    return not baseline.error and not gcx.error
+
+
 def error_arm_result(message: str) -> ArmResult:
     """One flaky/slow client call must not discard an otherwise-completed
     benchmark batch. Callers catch subprocess timeouts and BenchErrors per
@@ -824,12 +828,7 @@ def main() -> int:
                     else 0
                 )
                 quality_non_inferior = graph.quality_score >= baseline.quality_score
-                valid = (
-                    not baseline.error
-                    and not graph.error
-                    and quality_non_inferior
-                    and graph.quality_score >= 0.5
-                )
+                valid = sample_valid(baseline, graph)
                 command_budget_met = graph.commands <= 4
                 sample = AgentTaskResult(
                     task_id=task.id,

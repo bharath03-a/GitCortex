@@ -127,12 +127,7 @@ def replay(samples: list[dict[str, Any]], tasks: dict[str, Any]) -> list[dict[st
             row["gcx"]["quality_score"] >= row["baseline"]["quality_score"]
         )
         row["command_budget_met"] = row["gcx"]["commands"] <= 4
-        row["valid"] = (
-            not row["baseline"]["error"]
-            and not row["gcx"]["error"]
-            and row["quality_non_inferior"]
-            and row["gcx"]["quality_score"] >= 0.5
-        )
+        row["valid"] = not row["baseline"]["error"] and not row["gcx"]["error"]
         replayed.append(row)
     return replayed
 
@@ -202,7 +197,7 @@ def markdown(report: dict[str, Any]) -> str:
             "",
             "- Repositories and tasks are pinned in `tools/agent-bench/suite.toml`.",
             "- Baseline and graph arms run in separate ephemeral native-client sessions with deterministic alternating order.",
-            "- Graph validity requires exactly one successful GitCortex command and non-inferior required source evidence.",
+            "- A sample is valid when both arms ran without error and the graph arm made exactly one successful GitCortex call. Quality is reported separately and judged by `scripts/r1_release_gate.py`.",
             "- Total and uncached usage are both reported because client cache behavior materially affects totals.",
             "- The command budget means one graph call plus at most three verification commands.",
             "- Run three complete rounds before treating a single-round aggregate as a release claim.",

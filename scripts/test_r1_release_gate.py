@@ -1,16 +1,22 @@
 import copy
 import importlib.util
+import io
 import json
 from pathlib import Path
 import tempfile
 import subprocess
 import shutil
+import sys
 import unittest
+from contextlib import redirect_stdout
 
 
 spec = importlib.util.spec_from_file_location("r1_release_gate", Path(__file__).with_name("r1_release_gate.py"))
 gate = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gate)
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools/agent-bench"))
+import r1_normalize  # noqa: E402
 
 
 class ReleaseGateTests(unittest.TestCase):
@@ -356,6 +362,93 @@ class ReleaseGateTests(unittest.TestCase):
                 self.setUp()
                 self.substitute_agy(**change)
                 self.assertTrue(self.check())
+
+
+class NormalizedNativeLaneTests(unittest.TestCase):
+    """Raw agent traces through r1_normalize and then the gate."""
+
+    LANE = 2  # claude-code-mcp
+    FILES = [f"f{n}.go" for n in range(10)]
+
+    def setUp(self):
+        self.fixture = ReleaseGateTests("test_valid_evidence")
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.root = self.fixture.root
+        suite = self.root / "suite.toml"
+        suite.write_text('suite = "fixture"\nversion = 1\n[[repos]]\nname = "fixture"\nurl = "https://example.invalid/fixture"\n'
+                         f'commit = "{"d" * 40}"\n[[tasks]]\nid = "task"\nrepo = "fixture"\naction = "callers"\n'
+                         f'query = "pkg.Thing"\nrequired = {json.dumps(self.FILES)}\n')
+        self.fixture.manifest["suite_sha256"] = gate.sha256(suite)
+        for index in range(len(self.fixture.manifest["results"])):
+            self.fixture.mutate(index, lambda d: d.update(suite_sha256=self.fixture.manifest["suite_sha256"]))
+
+    def arm(self, found, calls, **overrides):
+        return {"total_tokens": 15, "uncached_tokens": 15, "commands": 1, "gcx_calls": calls, "gcx_errors": 0,
+                "answer": "answer " + " ".join(self.FILES[:found]), "error_messages": [], **overrides}
+
+    def check(self, gcx, baseline, gcx_arm=None, baseline_arm=None):
+        """gcx, baseline: required files named per round, out of 10. Arm overrides apply to round 1."""
+        manifest = self.fixture.manifest
+        rows = [{"type": "meta", "lane": "claude-code-mcp", "client": "claude", "client_version": "x", "model": "haiku",
+                 "suite_sha256": manifest["suite_sha256"], "gcx_sha256": manifest["binary_sha256"],
+                 "repo_commits": {"fixture": "d" * 40}}]
+        for n, (g, b) in enumerate(zip(gcx, baseline), 1):
+            rows.append({"type": "sample", "task_id": "task", "repo": "fixture", "action": "callers", "round": n,
+                         "baseline": self.arm(b, 0, **((baseline_arm or {}) if n == 1 else {})),
+                         "gcx": self.arm(g, 1, **((gcx_arm or {}) if n == 1 else {})),
+                         "token_ratio": 1.0, "uncached_token_ratio": 1.0})
+        trace = self.root / "native.jsonl"
+        trace.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        entry = manifest["results"][self.LANE]
+        with redirect_stdout(io.StringIO()):
+            code = r1_normalize.main(["native", "--trace", str(trace), "--id", "claude-code-mcp-candidate",
+                                      "--candidate-commit", "a" * 40, "--suite", str(self.root / "suite.toml"),
+                                      "--root", str(self.root), "--out", str(self.root / entry["path"])])
+        self.assertEqual(code, 0)
+        entry["sha256"] = gate.sha256(self.root / entry["path"])
+        return self.fixture.check()
+
+    def assert_only(self, errors, *fragments):
+        self.assertEqual(len(errors), len(fragments), errors)
+        for error, fragment in zip(errors, fragments):
+            self.assertIn(fragment, error)
+
+    def test_one_sample_slightly_below_baseline_passes(self):
+        self.assertEqual(self.check([9, 10, 10], [10, 10, 9]), [])
+
+    def test_lane_mean_still_has_no_margin(self):
+        self.assert_only(self.check([9, 10, 10], [10, 10, 10]), "candidate: mean gcx quality")
+
+    def test_per_task_regression_beyond_margin_fails(self):
+        self.assert_only(self.check([7, 10, 10], [10, 10, 9]),
+                         "/task: mean gcx quality", "candidate: mean gcx quality")
+
+    def test_loss_in_majority_of_rounds_fails(self):
+        self.assert_only(self.check([9, 9, 10], [10, 10, 8]), "strict majority")
+
+    def test_errored_arm_fails(self):
+        for arm in ["gcx_arm", "baseline_arm"]:
+            for change in [{"error_messages": ["network"]}, {"total_tokens": 0}, {"answer": ""}]:
+                with self.subTest(arm=arm, change=change):
+                    errors = self.check([10, 10, 10], [10, 10, 10], **{arm: change})
+                    self.assertIn("claude-code-mcp-candidate/task: invalid or quality regression", errors)
+                    self.assertIn("claude-code-mcp-candidate/task: duplicate, invalid, or regressed round", errors)
+
+    def test_wrong_gcx_call_count_fails(self):
+        for arm, change in [("gcx_arm", {"gcx_calls": 2}), ("gcx_arm", {"gcx_errors": 1}), ("baseline_arm", {"gcx_calls": 1})]:
+            with self.subTest(arm=arm, change=change):
+                errors = self.check([10, 10, 10], [10, 10, 10], **{arm: change})
+                self.assertTrue(any("invalid" in e for e in errors), errors)
+
+    def test_task_below_quality_floor_fails_even_when_baseline_is_no_better(self):
+        self.assert_only(self.check([4, 4, 4], [4, 4, 4]), "/task: mean gcx quality 0.400 below the floor 0.5")
+
+    def test_task_at_quality_floor_passes(self):
+        self.assertEqual(self.check([5, 5, 5], [5, 5, 5]), [])
+
+    def test_one_sample_below_quality_floor_passes_when_task_mean_holds(self):
+        self.assertEqual(self.check([4, 10, 10], [4, 10, 10]), [])
 
 
 if __name__ == "__main__":

@@ -18,6 +18,8 @@ CRATES = {"gitcortex", "gitcortex-core", "gitcortex-indexer", "gitcortex-store",
 NPM_PACKAGES = {"gitcortex", "gitcortex-darwin-arm64", "gitcortex-darwin-x64", "gitcortex-linux-arm64", "gitcortex-linux-x64"}
 # Native agent lanes: how far below baseline a task mean or a single round may sit and still count as non-inferior.
 QUALITY_MARGIN = 0.05
+# Absolute, so a task the baseline also fails cannot ship a mostly missing answer. Task mean, not per sample.
+QUALITY_FLOOR = 0.5
 EPSILON = 1e-9
 
 
@@ -38,6 +40,8 @@ def native_task_quality(label, rounds):
     baseline_mean = sum(b for _, b in rounds) / len(rounds)
     if gcx_mean + QUALITY_MARGIN + EPSILON < baseline_mean:
         errors.append(f"{label}: mean gcx quality {gcx_mean:.3f} below baseline {baseline_mean:.3f} minus margin {QUALITY_MARGIN}")
+    if gcx_mean + EPSILON < QUALITY_FLOOR:
+        errors.append(f"{label}: mean gcx quality {gcx_mean:.3f} below the floor {QUALITY_FLOOR}")
     non_inferior = sum(1 for g, b in rounds if g + QUALITY_MARGIN + EPSILON >= b)
     if non_inferior * 2 <= len(rounds):
         errors.append(f"{label}: gcx non-inferior in only {non_inferior}/{len(rounds)} rounds; strict majority required")
