@@ -84,7 +84,7 @@ not a substitute for correctness, security, packaging, and independent review.
 
 The gate also rejects package-version disagreement, dirty or untracked files,
 duplicate/empty results, missing provenance, missing lanes, invalid tasks,
-quality regressions, and claims without matching result/task identifiers.
+quality regressions ([RELEASE-GATE.md](RELEASE-GATE.md)), and claims without matching result/task identifiers.
 It checks workspace Cargo, lockfile crates, npm platform/umbrella versions and
 optional dependency pins, and Python's version.
 

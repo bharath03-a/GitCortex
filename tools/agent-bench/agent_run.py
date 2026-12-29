@@ -158,7 +158,7 @@ def parse_codex_events(raw: str, task: Task, gcx_marker: str, expect_gcx: bool) 
     tool_invalid = (expect_gcx and (gcx_calls != 1 or gcx_errors != 0)) or (
         not expect_gcx and gcx_calls != 0
     )
-    error = bool(errors) or total == 0 or not answer or tool_invalid
+    error = bool(errors) or total == 0 or not answer.strip() or tool_invalid
     return ArmResult(
         **usage,
         total_tokens=total,
@@ -277,7 +277,7 @@ def parse_claude_events(raw: str, task: Task, expect_gcx: bool) -> ArmResult:
         required_found=found,
         required_missing=missing,
         quality_score=quality,
-        error=bool(errors) or total == 0 or not answer or tool_invalid,
+        error=bool(errors) or total == 0 or not answer.strip() or tool_invalid,
         error_messages=errors,
     )
 
@@ -559,7 +559,7 @@ def parse_agy_events(raw: str, task: Task, expect_gcx: bool) -> ArmResult:
         required_found=found,
         required_missing=missing,
         quality_score=quality,
-        error=bool(errors) or total == 0 or not answer or tool_invalid,
+        error=bool(errors) or total == 0 or not answer.strip() or tool_invalid,
         error_messages=errors,
     )
 
@@ -659,6 +659,10 @@ def isolated_claude_env() -> dict[str, str]:
     env.pop("CLAUDE_CODE_SSE_PORT", None)
     env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
     return env
+
+
+def sample_valid(baseline: ArmResult, gcx: ArmResult) -> bool:
+    return not baseline.error and not gcx.error
 
 
 def error_arm_result(message: str) -> ArmResult:
@@ -824,12 +828,7 @@ def main() -> int:
                     else 0
                 )
                 quality_non_inferior = graph.quality_score >= baseline.quality_score
-                valid = (
-                    not baseline.error
-                    and not graph.error
-                    and quality_non_inferior
-                    and graph.quality_score >= 0.5
-                )
+                valid = sample_valid(baseline, graph)
                 command_budget_met = graph.commands <= 4
                 sample = AgentTaskResult(
                     task_id=task.id,

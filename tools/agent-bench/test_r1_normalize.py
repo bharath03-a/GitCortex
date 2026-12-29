@@ -87,8 +87,9 @@ class NormalizeTest(unittest.TestCase):
         sample["valid"] = True
         trace = self.write("agy.jsonl", [self.native_meta(), sample])
         _, result = self.run_kind("native", "--trace", str(trace))
-        self.assertFalse(result["tasks"][0]["valid"])
+        self.assertTrue(result["tasks"][0]["valid"])
         self.assertFalse(result["tasks"][0]["quality_non_inferior"])
+        self.assertEqual(result["tasks"][0]["samples"][0]["gcx_quality_score"], 0.0)
 
     def test_rerun_replaces_round_and_records_superseded_sample(self) -> None:
         first = self.write("first.jsonl", [self.native_meta(), self.native_sample(1, "no evidence") | {"valid": False}])
