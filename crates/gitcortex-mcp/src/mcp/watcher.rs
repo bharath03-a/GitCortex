@@ -337,7 +337,15 @@ fn clean_startup(
         return None;
     }
     let rules = super::ignore_rules::rules_hash(root).ok()?;
-    if rules != super::ignore_rules::committed_rules_hash(root, head).ok()?
+    let from_git = super::ignore_rules::committed_rules_hash(root, head).ok()?;
+    // `gcx init` leaves its rules file untracked. That is no edit, and the
+    // recorded hash below proves that the graph was built under those rules.
+    // A graph bootstrapped from Git would not be, and an outdated one still
+    // needs the reconcile that rebuilds it.
+    let needs_disk = rules != from_git
+        && (indexed.is_none() || super::derivation::outdated(store, branch).ok()?);
+    if needs_disk
+        || super::ignore_rules::rules_modified(root, head).ok()?
         || !super::readiness::changed_sources(root).ok()?.is_empty()
         || !checkout_matches(root, branch, head)
     {
@@ -1520,6 +1528,50 @@ mod tests {
             None
         );
         assert_eq!(store.mutation_epoch("main").expect("epoch"), epoch);
+    }
+
+    #[test]
+    fn clean_startup_reuses_a_graph_built_under_untracked_rules() {
+        use crate::mcp::ignore_rules::{persist_indexed_rules, rules_hash};
+        use crate::mcp::test_support::{commit_file, lock_stores, TempRepo};
+        let _guard = lock_stores();
+        let repo = TempRepo::init();
+        let root = repo.path();
+        commit_file(root, "hidden.rs", "pub fn hidden() {}\n", "hidden");
+        let head = commit_file(root, "a.rs", "pub fn a() {}\n", "a");
+        let rules = root.join(".gitcortex/ignore");
+        std::fs::create_dir_all(root.join(".gitcortex")).expect("dir");
+        std::fs::write(&rules, "hidden.rs\n").expect("rules");
+        let mut store = KuzuGraphStore::open(root).expect("store");
+        let revision = AtomicU64::new(0);
+        let check =
+            |store: &mut KuzuGraphStore| clean_startup(root, store, "main", &head, &revision);
+        assert_eq!(check(&mut store), None, "nothing is indexed");
+        assert_eq!(store.last_indexed_sha("main").expect("sha"), None);
+
+        let (diff, _) = IncrementalIndexer::new(root)
+            .expect("indexer")
+            .run(None)
+            .expect("index");
+        store.apply_diff("main", &diff).expect("apply");
+        store.set_last_indexed_sha("main", &head).expect("sha");
+        let version = |store: &mut KuzuGraphStore, version| {
+            store
+                .set_index_derivation_version("main", version)
+                .expect("derivation")
+        };
+        version(&mut store, gitcortex_indexer::INDEX_DERIVATION_VERSION);
+        let recorded = rules_hash(root).expect("hash");
+        persist_indexed_rules(root, "main", recorded.as_deref()).expect("record");
+        assert_eq!(check(&mut store), Some(recorded));
+        version(&mut store, 0);
+        assert_eq!(check(&mut store), None, "outdated");
+        version(&mut store, gitcortex_indexer::INDEX_DERIVATION_VERSION);
+
+        std::fs::write(&rules, "none.rs\n").expect("edit");
+        assert_eq!(check(&mut store), None, "rules changed");
+        std::fs::remove_file(&rules).expect("remove");
+        assert_eq!(check(&mut store), None, "rules removed");
     }
 
     #[test]

@@ -19,6 +19,8 @@ are tag dates.
 - **`gcx status` reports stores without a recorded checkout:** it prints their count, their size, and the command that previews their removal.
 
 ### Fixed
+- **Starting the MCP daemon no longer rebuilds a graph that is up to date:** with the untracked `.gitcortex/ignore` that `gcx init` writes, every daemon start indexed the whole repository again. It now reuses a graph that was built under the same rules (GCX-8).
+- **A symlinked or large `.gitcortex/ignore` no longer re-indexes everything on each commit:** rules behind a symlink or over 256 KiB could not be compared with the indexed ones, so every hook run indexed all files again and readiness stayed `unverified`. If the rules cannot be read at all, the hook now says so (GCX-8).
 - **Opening a repository no longer touches a store it has not locked:** if its store was pruned at the same moment, `gcx init`, `gcx clean`, or compaction could wipe or change the new store of another process. They now work only on the store they locked (GCX-134).
 - **An interrupted `gcx storage prune` no longer leaves a half-deleted store:** the store is moved aside before it is deleted, and the next `gcx storage prune --apply` deletes what is left.
 - **Commits are indexed when file notifications fail:** if the OS refused file notifications (one dangling symlink is enough on macOS), a running MCP daemon stayed `degraded` and indexed nothing, while hooks still left commits to it. It now polls for changes instead, restarts its watcher after a crash, and exits if it can no longer write to the graph (GCX-135).
