@@ -102,5 +102,15 @@ class CodexArmIsolationTests(unittest.TestCase):
             self.assertIn(flag, seen[0])
 
 
+class ForcedSampleValidityTests(unittest.TestCase):
+    def test_validity_is_about_errors_not_quality(self) -> None:
+        ok = agent_run.error_arm_result("x")
+        ok.error = False
+        failed = agent_run.error_arm_result("x")
+        self.assertTrue(agent_run.sample_valid(ok, ok))
+        self.assertFalse(agent_run.sample_valid(ok, failed))
+        self.assertFalse(agent_run.sample_valid(failed, ok))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -120,19 +120,14 @@ def replay(samples: list[dict[str, Any]], tasks: dict[str, Any]) -> list[dict[st
             arm["error"] = (
                 bool(arm["error_messages"])
                 or arm["total_tokens"] == 0
-                or not arm["answer"]
+                or not arm["answer"].strip()
                 or tool_error
             )
         row["quality_non_inferior"] = (
             row["gcx"]["quality_score"] >= row["baseline"]["quality_score"]
         )
         row["command_budget_met"] = row["gcx"]["commands"] <= 4
-        row["valid"] = (
-            not row["baseline"]["error"]
-            and not row["gcx"]["error"]
-            and row["quality_non_inferior"]
-            and row["gcx"]["quality_score"] >= 0.5
-        )
+        row["valid"] = not row["baseline"]["error"] and not row["gcx"]["error"]
         replayed.append(row)
     return replayed
 
@@ -163,37 +158,37 @@ def markdown(report: dict[str, Any]) -> str:
         "",
         "## By lane and transport",
         "",
-        "| Lane | Trial mode | Transport | Valid | Total | Uncached | Command budget |",
-        "|---|---|---|---:|---:|---:|---:|",
+        "| Lane | Trial mode | Transport | Valid | Non-inferior | Total | Uncached | Command budget |",
+        "|---|---|---|---:|---:|---:|---:|---:|",
     ])
     for lane_name, values in report.get("by_lane", {}).items():
         mode, transport = classify_lane(lane_name)
         lines.append(
-            f"| `{lane_name}` | {mode} | {transport} | {values['valid']}/{values['samples']} | {values['token_geomean']:.2f}× | {values['uncached_token_geomean']:.2f}× | {values['command_budget_met']}/{values['samples']} |"
+            f"| `{lane_name}` | {mode} | {transport} | {values['valid']}/{values['samples']} | {values['quality_non_inferior']}/{values['samples']} | {values['token_geomean']:.2f}× | {values['uncached_token_geomean']:.2f}× | {values['command_budget_met']}/{values['samples']} |"
         )
     lines.extend([
         "",
         "## By repository",
         "",
-        "| Repo | Valid | Total | Uncached | Command budget |",
-        "|---|---:|---:|---:|---:|",
+        "| Repo | Valid | Non-inferior | Total | Uncached | Command budget |",
+        "|---|---:|---:|---:|---:|---:|",
     ])
     for name, values in report["by_repo"].items():
         lines.append(
-            f"| {name} | {values['valid']}/{values['samples']} | {values['token_geomean']:.2f}× | {values['uncached_token_geomean']:.2f}× | {values['command_budget_met']}/{values['samples']} |"
+            f"| {name} | {values['valid']}/{values['samples']} | {values['quality_non_inferior']}/{values['samples']} | {values['token_geomean']:.2f}× | {values['uncached_token_geomean']:.2f}× | {values['command_budget_met']}/{values['samples']} |"
         )
     lines.extend(
         [
             "",
             "## By workflow",
             "",
-            "| Workflow | Valid | Total | Uncached | Command budget |",
-            "|---|---:|---:|---:|---:|",
+            "| Workflow | Valid | Non-inferior | Total | Uncached | Command budget |",
+            "|---|---:|---:|---:|---:|---:|",
         ]
     )
     for name, values in report["by_action"].items():
         lines.append(
-            f"| {name} | {values['valid']}/{values['samples']} | {values['token_geomean']:.2f}× | {values['uncached_token_geomean']:.2f}× | {values['command_budget_met']}/{values['samples']} |"
+            f"| {name} | {values['valid']}/{values['samples']} | {values['quality_non_inferior']}/{values['samples']} | {values['token_geomean']:.2f}× | {values['uncached_token_geomean']:.2f}× | {values['command_budget_met']}/{values['samples']} |"
         )
     lines.extend(
         [
@@ -202,7 +197,7 @@ def markdown(report: dict[str, Any]) -> str:
             "",
             "- Repositories and tasks are pinned in `tools/agent-bench/suite.toml`.",
             "- Baseline and graph arms run in separate ephemeral native-client sessions with deterministic alternating order.",
-            "- Graph validity requires exactly one successful GitCortex command and non-inferior required source evidence.",
+            "- A sample is valid when both arms ran without error and the graph arm made exactly one successful GitCortex call. Quality is reported separately and judged by `scripts/r1_release_gate.py`.",
             "- Total and uncached usage are both reported because client cache behavior materially affects totals.",
             "- The command budget means one graph call plus at most three verification commands.",
             "- Run three complete rounds before treating a single-round aggregate as a release claim.",

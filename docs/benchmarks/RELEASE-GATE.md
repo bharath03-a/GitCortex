@@ -38,8 +38,9 @@ Each agent sample runs one task twice: a baseline arm without GitCortex and a
 | `QUALITY_MARGIN` | 0.05 |
 | Agent lanes, per task | mean `gcx` quality >= mean baseline quality - 0.05 |
 | Agent lanes, per task | `gcx >= baseline - 0.05` in a strict majority of rounds |
+| `QUALITY_FLOOR`, agent lanes, per task | mean `gcx` quality >= 0.5 and `gcx` >= 0.5 in a strict majority of rounds, whatever the baseline scored |
 | Agent lanes, per lane | mean `gcx` quality >= mean baseline quality (no margin) |
-| All lanes | every supported sample is `valid` |
+| All lanes | every supported sample is `valid` (ran without error) |
 | Retrieval | the summary says quality and relevance are non-inferior; `r1_normalize.py` computes this from quality and MRR against the baseline trace |
 | Competitor lanes | losses are recorded and do not fail the gate |
 
@@ -47,15 +48,30 @@ It also checks checksums, the candidate commit, binary and source-tree hashes,
 package versions, a clean worktree and that each claim names valid tasks. See
 [R1-RELEASE-GATE.md](R1-RELEASE-GATE.md).
 
-### The margin does not yet apply to real runs
+### What `valid` means
 
-`r1_normalize.py` takes `valid` from `replay` in `agent_report.py`: both arms
-ran without error, `gcx` quality is **not below** baseline quality, and `gcx`
-quality is at least 0.5. The gate rejects every invalid sample. So one sample
-that is lower than its baseline by any amount, or below 0.5, fails the gate, and
-the margin and majority rules above cannot rescue it. Such a candidate fails:
-do not run the lane again for a better draw. To have the margin apply, change
-the harness before the candidate is benchmarked.
+In an agent lane a sample is `valid` when both arms ran without error: no
+client or network error, a non-empty answer with token usage, exactly one
+successful GitCortex call in the `gcx` arm and none in the baseline arm. A task
+is `valid` when all its samples are. Quality is not part of `valid`; the quality
+rules above judge it. One lower sample therefore passes when its task holds the
+margin and the majority and the lane mean is not below the baseline mean. The
+lane mean has no margin, so a single loss with every other sample tied still
+fails the gate.
+
+On the current suite the margin absorbs no lone loss. Every task has 1 or 2
+required items, so one lower sample moves a 3-round task mean by at least 0.167.
+It passes only if another round of the same task makes that up.
+
+The floor covers what a comparison cannot: a task where both arms miss most of
+the required evidence. Like the margin rules it needs the task mean and a strict
+majority of rounds, so one bad sample does not trip it.
+
+A claim may cite an agent-lane task only if none of its samples is below
+baseline.
+
+Summaries written before this rule marked lower-quality samples invalid.
+Regenerate them from their traces with `r1_normalize.py`.
 
 ## Checked by the reviewer
 

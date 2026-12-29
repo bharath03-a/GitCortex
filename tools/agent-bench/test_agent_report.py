@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import agent_report
@@ -106,6 +107,27 @@ class AgentReportSeparationTests(unittest.TestCase):
             self.assertIn("## By lane and transport", md)
             self.assertIn("| `codex-graph-cli` | forced | cli |", md)
             self.assertIn("| `claude-code-mcp` | forced | mcp |", md)
+
+class ReplayValidityTests(unittest.TestCase):
+    """`valid` means both arms ran without error; quality is judged by the release gate."""
+
+    def replay(self, gcx_answer: str, **gcx_overrides: object) -> dict:
+        task = SimpleNamespace(action="callers", required=["command.go", "completions.go", "args.go"])
+        sample = {"task_id": "t",
+                  "baseline": _arm("command.go completions.go args.go", gcx_calls=0, total=1000, uncached=400),
+                  "gcx": _arm(gcx_answer, gcx_calls=1, total=500, uncached=200) | gcx_overrides}
+        return agent_report.replay([sample], {"t": task})[0]
+
+    def test_lower_quality_is_valid_but_not_non_inferior(self) -> None:
+        for answer in ["command.go completions.go", "no evidence"]:
+            with self.subTest(answer=answer):
+                row = self.replay(answer)
+                self.assertTrue(row["valid"])
+                self.assertFalse(row["quality_non_inferior"])
+
+    def test_errored_arm_is_invalid(self) -> None:
+        self.assertFalse(self.replay("command.go", error_messages=["network"])["valid"])
+        self.assertFalse(self.replay("command.go", gcx_calls=2)["valid"])
 
 
 if __name__ == "__main__":

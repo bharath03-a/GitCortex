@@ -163,13 +163,18 @@ Quality rule for native agent lanes, with `QUALITY_MARGIN = 0.05`:
   hide a loss.
 - Per task, gcx must be non-inferior (`gcx >= baseline - margin`) in a strict
   majority of rounds.
+- Per task, gcx quality must be at least `QUALITY_FLOOR = 0.5`, both as the
+  mean and in a strict majority of rounds, even when the baseline scores no
+  higher.
 - Per lane, mean gcx quality must not be below mean baseline quality.
 - Non-inferiority is derived from the scores. Each score must be a finite
   number in [0, 1], and a `quality_non_inferior` flag that disagrees with
   `gcx >= baseline` is an error.
 
-In practice one lower sample still fails the gate, because it is also marked
-invalid; see [RELEASE-GATE.md](../../docs/benchmarks/RELEASE-GATE.md). The rule is evaluated on the
+A native sample is `valid` when both arms ran without error; quality does not
+enter into it (see [RELEASE-GATE.md](../../docs/benchmarks/RELEASE-GATE.md)).
+`agent_run.py` and `agent_report.py` use the same meaning, so their exit status
+reports errored samples, not quality losses. The rule is evaluated on the
 latest sample for each (task, round), after reruns replace superseded samples.
 Retrieval stays strict per sample, and competitor lanes keep their losses as
 recorded outcomes.
