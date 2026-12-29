@@ -337,6 +337,14 @@ jobs:
           path: crates/gitcortex-viz/dist-viz/
       # --allow-dirty: Cargo counts the gitignored viz bundle as uncommitted.
       - run: cargo package --workspace --locked --allow-dirty
+      # publish.yml packages again in a job that compiles nothing and requires
+      # identical files; prove here that they are reproducible.
+      - name: Packaging is reproducible
+        run: |
+          (cd target/package && sha256sum ./*.crate) > "$RUNNER_TEMP/crates.sha256"
+          find crates -type f -exec touch {} +
+          cargo package --workspace --locked --no-verify --allow-dirty
+          (cd target/package && sha256sum -c "$RUNNER_TEMP/crates.sha256")
 
   coverage:
     name: rust · coverage
