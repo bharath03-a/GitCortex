@@ -226,6 +226,12 @@ fn join(dir: &str, rest: &str) -> String {
     }
 }
 
+/// Whether `path` decides where Go imports lead. Git holds the content that counts.
+pub fn is_go_module_file(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name == GO_MOD || name == GO_WORK)
+}
+
 /// `go.mod` and `go.work` files that differ between two trees, with their blob
 /// in `to` (zero when deleted). Diffs because `Tree::walk` rejects non-UTF-8 names.
 fn go_mod_changes(
@@ -253,9 +259,7 @@ fn go_mod_changes(
                 file.mode(),
                 git2::FileMode::Blob | git2::FileMode::BlobExecutable
             );
-            let name = path.file_name()?;
-            let known = name == GO_MOD || name == GO_WORK;
-            (known && regular && !vendored).then(|| {
+            (is_go_module_file(path) && regular && !vendored).then(|| {
                 let path = path.to_string_lossy().into_owned();
                 (path, delta.new_file().id())
             })

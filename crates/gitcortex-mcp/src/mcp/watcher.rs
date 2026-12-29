@@ -332,6 +332,7 @@ fn clean_startup(
     store.check_graph_readable(branch).ok()?;
     let indexer = IncrementalIndexer::new(root).ok()?;
     let committed = committed_paths(root, head, &indexer)?;
+    store.unindexed_files(branch).ok()?;
     let indexed = store.last_indexed_sha(branch).ok()?;
     if store.working_tree_dirty(branch).ok()? || indexed.as_deref().is_some_and(|sha| sha != head) {
         return None;
@@ -1087,6 +1088,15 @@ pub(crate) fn reconcile_disk(
     revision: &AtomicU64,
     snapshots: &mut HashMap<PathBuf, Option<String>>,
 ) -> anyhow::Result<()> {
+    let list_damaged = store
+        .lock()
+        .map_err(|_| anyhow::anyhow!("store mutex poisoned"))?
+        .unindexed_files(branch)
+        .is_err();
+    if list_damaged {
+        // Only a full run knows again which files are missing.
+        sync_commit(root, store, branch, head, true, snapshots)?;
+    }
     let (indexed, unindexed) = {
         let store = store
             .lock()
@@ -1363,16 +1373,13 @@ pub(crate) fn sync_commit(
     let rules_mismatch = rules_before.as_ref().is_none_or(|rules| {
         !super::ignore_rules::indexed_rules_match(root, branch, rules).unwrap_or(false)
     });
-    let base = if rules_mismatch {
-        None
-    } else {
-        last.as_deref()
-    };
-    let retries = super::unindexed::retries(&*store, branch)?;
+    let retries = super::unindexed::retries(&*store, branch).ok();
+    let from_scratch = rules_mismatch || retries.is_none();
+    let base = if from_scratch { None } else { last.as_deref() };
     let (mut diff, indexed_head) = IncrementalIndexer::new(root)?
-        .with_retries(retries)
+        .with_retries(retries.unwrap_or_default())
         .run(base)?;
-    if rules_mismatch {
+    if from_scratch {
         diff.removed_files.extend(
             store
                 .list_all_nodes(branch)?
@@ -1593,6 +1600,46 @@ mod tests {
         assert_eq!(check(&mut store), None, "rules changed");
         std::fs::remove_file(&rules).expect("remove");
         assert_eq!(check(&mut store), None, "rules removed");
+    }
+
+    #[test]
+    fn a_damaged_list_of_missing_files_is_repaired() {
+        use crate::mcp::test_support::{commit_file, lock_stores, TempRepo};
+        let _guard = lock_stores();
+        let repo = TempRepo::init();
+        let root = repo.path();
+        let first = commit_file(root, "a.rs", "pub fn a() {}\n", "a");
+        let mut store = KuzuGraphStore::open(root).expect("store");
+        let revision = AtomicU64::new(0);
+        assert!(clean_startup(root, &mut store, "main", &first, &revision).is_some());
+        let list = gitcortex_store::branch::unindexed_files_path(store.repo_id(), "main");
+        let damage = || std::fs::write(&list, "a.rs").expect("damage");
+        damage();
+        assert!(store.unindexed_files("main").is_err());
+        assert_eq!(
+            clean_startup(root, &mut store, "main", &first, &revision),
+            None
+        );
+
+        let store = Arc::new(Mutex::new(store));
+        let mut snapshots = HashMap::new();
+        let ready = |head: &str| {
+            let store = store.lock().expect("store");
+            assert!(store.unindexed_files("main").expect("list").is_empty());
+            let state = super::super::readiness::inspect(root, &*store, "main");
+            assert_eq!(state.state, "ready", "{head}: {:?}", state.reason);
+        };
+        reconcile_disk(root, &store, "main", &first, &revision, &mut snapshots).expect("reconcile");
+        ready(&first);
+        let next = commit_file(root, "b.rs", "pub fn b() {}\n", "b");
+        damage();
+        sync_commit(root, &store, "main", &next, true, &mut snapshots).expect("sync");
+        reconcile_disk(root, &store, "main", &next, &revision, &mut snapshots).expect("reconcile");
+        ready(&next);
+        damage();
+        let mut store = store.lock().expect("store");
+        super::super::tree_jobs::apply_tree_index(root, &mut *store, "main", &next).expect("tree");
+        assert!(store.unindexed_files("main").expect("list").is_empty());
     }
 
     #[test]

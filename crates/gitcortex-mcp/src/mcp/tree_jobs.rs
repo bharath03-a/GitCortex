@@ -137,13 +137,11 @@ fn begin_tree_apply(
     let same_rules = previous
         .as_deref()
         .is_some_and(|sha| indexed_under_committed_rules(root, key, sha).unwrap_or(false));
+    let retries = super::unindexed::retries(store, key).ok();
     let baseline = previous
         .clone()
-        .filter(|_| !interrupted && !dirty && current && same_rules);
-    let retries = match baseline {
-        Some(_) => super::unindexed::retries(store, key)?,
-        None => Vec::new(),
-    };
+        .filter(|_| !interrupted && !dirty && current && same_rules && retries.is_some());
+    let retries = retries.unwrap_or_default();
     store.set_working_tree_dirty(key, true)?;
     Ok(TreeApply {
         sha,
@@ -770,22 +768,22 @@ mod tests {
         let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let race = key_race();
         race.overlay_then_leave_checkout();
-        let blob = git(
+        let tree = git(
             race.repo.path(),
-            &["rev-parse", &format!("{}:a.rs", race.s1)],
+            &["rev-parse", &format!("{}^{{tree}}", race.s1)],
         );
         let path = race
             .repo
             .path()
             .join(".git/objects")
-            .join(&blob[..2])
-            .join(&blob[2..]);
-        let bytes = std::fs::read(&path).expect("loose blob");
+            .join(&tree[..2])
+            .join(&tree[2..]);
+        let bytes = std::fs::read(&path).expect("loose tree");
         std::fs::remove_file(&path).expect("corrupt fixture");
         apply_tree_index_shared(race.repo.path(), &race.store, "X", &race.s1, || {})
             .err()
-            .expect("job fails on the missing blob");
-        std::fs::write(&path, bytes).expect("repair blob");
+            .expect("job fails on the missing tree");
+        std::fs::write(&path, bytes).expect("repair tree");
         assert!(!race.overlay_exists());
         assert!(race
             .store
@@ -858,14 +856,14 @@ mod tests {
             .commit(Some("HEAD"), &sig, &sig, "fixture", &tree, &[])
             .expect("commit")
             .to_string();
-        let blob_id = blob.to_string();
-        let blob_path = repo
+        let tree_id = tree.id().to_string();
+        let tree_path = repo
             .path()
             .join("objects")
-            .join(&blob_id[..2])
-            .join(&blob_id[2..]);
-        let bytes = std::fs::read(&blob_path).expect("loose blob");
-        std::fs::remove_file(&blob_path).expect("corrupt fixture");
+            .join(&tree_id[..2])
+            .join(&tree_id[2..]);
+        let bytes = std::fs::read(&tree_path).expect("loose tree");
+        std::fs::remove_file(&tree_path).expect("corrupt fixture");
         let store = Arc::new(Mutex::new(
             KuzuGraphStore::open(root.path()).expect("store"),
         ));
@@ -893,7 +891,7 @@ mod tests {
             }
             other => panic!("expected failure: {other:?}"),
         }
-        std::fs::write(blob_path, bytes).expect("repair blob");
+        std::fs::write(tree_path, bytes).expect("repair tree");
         jobs.entries.lock().expect("entries").insert(
             sanitize("feature"),
             JobEntry::Failed {

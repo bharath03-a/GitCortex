@@ -687,8 +687,10 @@ mod tests {
                 .join(&blob[2..]),
         )
         .unwrap();
-        assert!(indexer.run_tree(&sha, None).is_err());
+        let (partial, _) = indexer.run_tree(&sha, None).unwrap();
+        assert_eq!(partial.unindexed_files[0].path, guide);
         let (diff, actual) = indexer.run_tree_unreserved(&sha).unwrap();
+        assert!(diff.unindexed_files.is_empty());
         assert_eq!(actual, sha);
         assert!(names(&diff).contains(&"alpha"));
         assert!(

@@ -183,6 +183,9 @@ fn index_head(repo_root: &std::path::Path, branch_switch: bool) -> Result<()> {
     let elapsed = t0.elapsed().as_millis();
     if diff.is_empty() {
         eprintln!("gcx  [{branch}]  (no changes)  ({elapsed}ms)");
+        if let Some(missing) = unindexed::summary(&store, &branch)? {
+            eprintln!("gcx  {missing}");
+        }
         tracing::debug!(elapsed_ms = elapsed, "no changes");
         return Ok(());
     }

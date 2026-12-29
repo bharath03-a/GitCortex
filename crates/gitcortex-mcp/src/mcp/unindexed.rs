@@ -78,7 +78,7 @@ pub(crate) fn readable_now(root: &Path, branch: &str) -> Vec<PathBuf> {
     gitcortex_store::branch::read_unindexed_files(&repo_id, branch)
         .unwrap_or_default()
         .into_iter()
-        .filter(|file| file.retry)
+        .filter(|file| file.retry && !gitcortex_indexer::is_go_module_file(&file.path))
         .map(|file| root.join(file.path))
         .filter(|path| path.is_file() && std::fs::File::open(path).is_ok())
         .collect()

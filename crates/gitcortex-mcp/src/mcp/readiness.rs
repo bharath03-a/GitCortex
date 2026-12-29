@@ -401,6 +401,7 @@ pub(crate) fn inspect_checkout(
         (Ok(Some(indexed)), Some(target), _, _) if indexed != target => "stale",
         _ if outdated.is_err() => "unavailable",
         _ if matches!(outdated, Ok(true)) => "degraded",
+        _ if unindexed.is_err() => "unavailable",
         (_, _, _, Some(false)) if checkout_scope => {
             if overlay_verified && complete {
                 "ready"
@@ -408,7 +409,7 @@ pub(crate) fn inspect_checkout(
                 "unverified"
             }
         }
-        _ if persisted_dirty.is_err() || unindexed.is_err() => "unavailable",
+        _ if persisted_dirty.is_err() => "unavailable",
         _ if !complete => "unverified",
         _ if rules_mismatch => "unverified",
         _ if persisted_dirty.as_ref().copied().unwrap_or(true) => "unverified",
@@ -420,10 +421,11 @@ pub(crate) fn inspect_checkout(
         .filter(|_| state == "unverified")
         .unwrap_or_default();
     let missing = (!unindexed.is_empty()).then(|| {
-        let edited = changed.iter().flatten().any(|path| {
-            let listed = unindexed.iter().any(|file| file.path == *path);
-            !listed
-        });
+        let edited = checkout_scope
+            && changed.iter().flatten().any(|path| {
+                let listed = unindexed.iter().any(|file| file.path == *path);
+                !listed
+            });
         let edits = if edited {
             "The working tree also has edits. "
         } else {

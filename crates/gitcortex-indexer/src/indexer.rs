@@ -18,7 +18,7 @@ use rayon::prelude::*;
 
 use crate::{
     differ::{Differ, FileChange},
-    go_modules::GoModules,
+    go_modules::{is_go_module_file, GoModules},
     parser::{parser_for_path, ParseResult},
     tree_source::{DiskSource, Source, SourceProvider, TreeSource},
 };
@@ -96,6 +96,15 @@ impl IncrementalIndexer {
             .collect()
     }
 
+    /// Go module files to try again after `from`. Every Go file depends on them.
+    fn retried_modules(&self, from: Option<&str>) -> Vec<PathBuf> {
+        self.retries
+            .iter()
+            .filter(|path| from.is_some() && is_go_module_file(path))
+            .cloned()
+            .collect()
+    }
+
     /// Run an incremental index from `from_sha` (exclusive) to HEAD.
     ///
     /// Returns:
@@ -120,7 +129,8 @@ impl IncrementalIndexer {
             let all = differ.changed_files(None, &extensions)?;
             changes.extend(all.into_iter().filter(|c| !reported.contains(c.path())));
         }
-        if differ.go_modules_changed(from_sha)? {
+        let modules = self.retried_modules(from_sha);
+        if !modules.is_empty() || differ.go_modules_changed(from_sha)? {
             let reported: HashSet<PathBuf> = changes.iter().map(|c| c.path().to_owned()).collect();
             let all = differ.changed_files(None, &["go"])?;
             changes.extend(all.into_iter().filter(|c| !reported.contains(c.path())));
@@ -132,13 +142,14 @@ impl IncrementalIndexer {
         let (excluded, changes): (Vec<_>, Vec<_>) = changes
             .into_iter()
             .partition(|change| self.should_ignore(change.path()));
-        if changes.is_empty() && excluded.is_empty() {
+        if changes.is_empty() && excluded.is_empty() && modules.is_empty() {
             return Ok((GraphDiff::default(), head_sha));
         }
         let (mut diff, head_sha) =
             self.run_source(changes, head_sha, from_sha, &DiskSource::new(self))?;
         diff.removed_files
             .extend(excluded.into_iter().map(|change| change.path().to_owned()));
+        diff.removed_files.extend(modules);
         Ok((diff, head_sha))
     }
 
@@ -148,8 +159,7 @@ impl IncrementalIndexer {
         if from_sha == Some(source.sha.as_str()) && self.retries.is_empty() {
             return Ok((GraphDiff::default(), source.sha));
         }
-        let changes = self.tree_changes(&source, from_sha)?;
-        self.run_source(changes, source.sha.clone(), from_sha, &source)
+        self.run_tree_source(&source, from_sha)
     }
 
     /// Index a commit's blobs without reading the checkout or HEAD.
@@ -177,12 +187,27 @@ impl IncrementalIndexer {
         cache: Option<&crate::parse_cache::CacheSettings>,
     ) -> Result<(GraphDiff, String)> {
         let source = TreeSource::new(&self.repo_root, rev, cache)?;
-        let changes = self.tree_changes(&source, from_sha)?;
-        self.run_source(changes, source.sha.clone(), from_sha, &source)
+        self.run_tree_source(&source, from_sha)
+    }
+
+    fn run_tree_source(
+        &self,
+        source: &TreeSource,
+        from: Option<&str>,
+    ) -> Result<(GraphDiff, String)> {
+        let changes = self.tree_changes(source, from)?;
+        let (mut diff, sha) = self.run_source(changes, source.sha.clone(), from, source)?;
+        diff.removed_files.extend(self.retried_modules(from));
+        Ok((diff, sha))
     }
 
     fn tree_changes(&self, source: &TreeSource, from: Option<&str>) -> Result<Vec<FileChange>> {
         let mut changes = source.changes(from, &self.supported_extensions())?;
+        if !self.retried_modules(from).is_empty() {
+            let reported: HashSet<PathBuf> = changes.iter().map(|c| c.path().to_owned()).collect();
+            let all = source.changes(None, &["go"])?;
+            changes.extend(all.into_iter().filter(|c| !reported.contains(c.path())));
+        }
         if from.is_some() {
             let retries = self.retries_missing_from(&changes);
             changes.extend(retries.into_iter().map(|change| match change {
@@ -606,7 +631,10 @@ impl IncrementalIndexer {
         // Remove stale nodes for these files before the store applies additions.
         for p in abs_paths {
             if let Ok(rel) = p.strip_prefix(&self.repo_root) {
-                merged.removed_files.push(rel.to_owned());
+                // Its content comes from HEAD, and other Go files depend on it.
+                if !is_go_module_file(rel) {
+                    merged.removed_files.push(rel.to_owned());
+                }
             }
         }
 

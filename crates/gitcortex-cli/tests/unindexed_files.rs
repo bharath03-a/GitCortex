@@ -111,6 +111,42 @@ fn a_blob_missing_from_git_does_not_stop_later_commits() {
 }
 
 #[test]
+fn a_go_mod_missing_from_git_is_tried_again() {
+    let f = Fixture::new();
+    f.init();
+    write(&f, "go.mod", "module example.com/m\n");
+    write(&f, "pkg/lib.go", "package pkg\n\nfunc Help() {}\n");
+    write(&f, "other/lib.go", "package other\n\nfunc Help() {}\n");
+    write(
+        &f,
+        "cmd/main.go",
+        "package main\n\nimport \"example.com/m/pkg\"\n\nfunc main() { pkg.Help() }\n",
+    );
+    commit(&f, "go");
+    let blob = f.git(&["rev-parse", "HEAD:go.mod"]);
+    let objects = f.repo.path().join(".git/objects");
+    let object = objects.join(&blob[..2]).join(&blob[2..]);
+    let aside = f.data.path().join("aside");
+    std::fs::rename(&object, &aside).unwrap();
+    assert!(hook(&f).contains("go.mod"));
+    assert!(lookup(&f, "main").contains("files_not_indexed"));
+    assert!(hook(&f).contains("go.mod"));
+
+    std::fs::rename(&aside, &object).unwrap();
+    hook(&f);
+    let names = ["main", "Help"];
+    let caught_up = answers(&f, &names);
+    assert!(
+        !caught_up.concat().contains("index unverified"),
+        "{caught_up:?}"
+    );
+    let clean = f.run(&["clean"]);
+    assert!(clean.status.success(), "{}", message(&clean));
+    f.init();
+    assert_eq!(caught_up, answers(&f, &names));
+}
+
+#[test]
 fn init_leaves_out_a_file_it_may_not_read_until_it_can() {
     let f = Fixture::new();
     write(&f, "locked.rs", "pub fn locked() {}\n");
