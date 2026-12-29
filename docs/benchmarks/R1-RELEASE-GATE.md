@@ -2,7 +2,8 @@
 
 Run `python3 scripts/r1_release_gate.py` from the repository. A missing manifest
 or incomplete evidence fails with JSON `ready: false`, actionable `errors`, and
-exit status 1. No placeholder success manifest is supplied.
+exit status 1. The JSON also has `lower_samples`, the agent samples scored below
+their baseline. No placeholder success manifest is supplied.
 
 Default manifest: `tools/agent-bench/r1-release-manifest.json`. `--manifest PATH`
 selects another file. All result and artifact paths are repository-relative;

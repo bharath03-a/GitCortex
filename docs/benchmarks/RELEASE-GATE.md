@@ -77,7 +77,10 @@ low-quality reruns. Without them they fail the v0.8.1 rules.
   release. A `gcx` quality drop stays invisible while `gcx` is still at or above
   the baseline, including on tasks where the baseline is weak.
 - The lane rule is net of gains. One loss in each of many tasks passes if gains
-  elsewhere offset it.
+  elsewhere offset it. Against the v0.8.1 Claude baseline (0.838, `gcx` 0.981),
+  17 tasks could each miss one round completely and the lane would still pass.
+- `lower_samples` compares with the baseline, so a sample where both arms score
+  0 is not listed.
 
 The gate prints every agent sample below its baseline under `lower_samples`,
 whether it passes or not. Put that list in the release report and compare `gcx`
@@ -90,7 +93,7 @@ one bad sample does not trip it.
 A claim may cite an agent-lane task only if none of its samples is below
 baseline.
 
-Summaries written before this rule marked lower-quality samples invalid.
+Summaries from v0.8.1 and earlier harnesses mark lower-quality samples invalid.
 Regenerate them from their traces with `r1_normalize.py`.
 
 ## Checked by the reviewer

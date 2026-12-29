@@ -98,7 +98,7 @@ class ReleaseGateTests(unittest.TestCase):
         self.scores(2, [1.0, 0.5, 1.0], [0.5, 1.0, 0.5], [True, False, True])
         self.assertEqual(self.check(), [])
 
-    def test_native_lane_mean_below_baseline_fails(self):
+    def test_native_lane_mean_far_below_baseline_fails(self):
         self.scores(2, [1.0, 0.5, 0.5], [1.0, 1.0, 0.5], [True, False, True])
         self.assertTrue(any("mean gcx quality" in e for e in self.check()))
 
@@ -136,7 +136,7 @@ class ReleaseGateTests(unittest.TestCase):
         self.assertTrue(any("/task:" in e and "mean gcx quality" in e for e in errors), errors)
 
     def test_majority_of_rounds_regressed_with_one_tie_fails(self):
-        # Task and lane means hold; only the per-round majority catches it.
+        # The lane mean holds and the task is above the floor; only the per-round majority catches it.
         self.native_tasks(2, [([0.54, 0.54, 1.0], [0.6, 0.6, 1.0]), self.GAIN, self.GAIN])
         errors = self.check()
         self.assertTrue(any("/task:" in e and "majority" in e for e in errors), errors)
@@ -174,6 +174,23 @@ class ReleaseGateTests(unittest.TestCase):
         self.assertEqual(outcome["lower_samples"], [
             {"result_id": "codex-graph-cli-candidate", "task_id": "task", "round": 1, "gcx": 0.5, "baseline": 1.0},
             {"result_id": "claude-code-mcp-candidate", "task_id": "task", "round": 3, "gcx": 0.999, "baseline": 1.0}])
+
+    def test_only_native_lanes_are_listed_and_listing_does_not_fail_the_gate(self):
+        self.scores(2, [0.5, 1.0, 1.0], [1.0, 0.5, 1.0], [False, True, True])
+        self.scores(3, [0.5, 1.0, 1.0], [1.0, 1.0, 1.0], [False, True, True])
+        outcome = gate.outcome(self.root, self.manifest, self.check())
+        self.assertTrue(outcome["ready"], outcome["errors"])
+        self.assertEqual([s["result_id"] for s in outcome["lower_samples"]], ["claude-code-mcp-candidate"])
+
+    def test_listing_reads_each_result_once_and_only_checksummed_files_inside_the_root(self):
+        self.scores(2, [0.5, 1.0, 1.0], [1.0, 1.0, 1.0], [False, True, True])
+        entry = self.manifest["results"][2]
+        self.manifest["results"].append(dict(entry))
+        self.assertEqual(len(gate.lower_samples(self.root, self.manifest)), 1)
+        self.manifest["results"] = [dict(entry, sha256="f" * 64)]
+        self.assertEqual(gate.lower_samples(self.root, self.manifest), [])
+        self.manifest["results"] = [dict(entry, path="../outside.json")]
+        self.assertEqual(gate.lower_samples(self.root, self.manifest), [])
 
     def test_listing_lower_samples_survives_broken_evidence(self):
         self.mutate(1, lambda d: d.update(tasks=[None, {"id": "task", "samples": [None, {"round": 1}]}]))

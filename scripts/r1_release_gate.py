@@ -37,7 +37,7 @@ def no_lower_sample(task):
 
 
 def native_task_quality(label, rounds):
-    """rounds: (gcx, baseline) per scored round. Judged per task so gains elsewhere cannot mask a loss."""
+    """rounds: (gcx, baseline) per scored round. A loss in most rounds of a task fails however the lane averages."""
     if not rounds:
         return []
     errors = []
@@ -288,15 +288,18 @@ def validate(root, manifest, versions, dirty):
 
 def lower_samples(root, manifest):
     """Every native-lane sample scored below its baseline, for the release report. validate() judges the evidence."""
-    lower = []
+    lower, seen = [], set()
     results = manifest.get("results")
     for entry in results if isinstance(results, list) else []:
         try:
             path = (root / entry["path"]).resolve()
             path.relative_to(root.resolve())
-            result = json.loads(path.read_text())
-            if result["lane"] not in NATIVE_CLIENTS:
+            if sha256(path) != entry["sha256"]:
                 continue
+            result = json.loads(path.read_text())
+            if result["lane"] not in NATIVE_CLIENTS or result["id"] in seen:
+                continue
+            seen.add(result["id"])
             tasks = result["tasks"]
         except (OSError, ValueError, KeyError, TypeError):
             continue
@@ -307,7 +310,7 @@ def lower_samples(root, manifest):
                     continue
                 g, b = sample.get("gcx_quality_score"), sample.get("baseline_quality_score")
                 if unit_score(g) and unit_score(b) and g + EPSILON < b:
-                    lower.append({"result_id": result.get("id"), "task_id": task.get("id"),
+                    lower.append({"result_id": result["id"], "task_id": task.get("id"),
                                   "round": sample.get("round"), "gcx": g, "baseline": b})
     return lower
 
