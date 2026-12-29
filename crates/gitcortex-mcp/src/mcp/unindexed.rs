@@ -96,7 +96,7 @@ pub(crate) fn action(files: &[UnindexedFile]) -> String {
         n => (format!("{n} files"), "are"),
     };
     let next = if files.iter().any(|file| file.retry) {
-        "Inspect them directly; once their content is available, run gcx init."
+        "Inspect them directly; once their content is available, run gcx init, or gcx index --branch for a branch that is not checked out."
     } else {
         "Inspect them directly, or exclude them in .gitcortex/ignore."
     };

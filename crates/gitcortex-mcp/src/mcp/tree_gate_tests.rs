@@ -281,12 +281,12 @@ fn failed_job_reports_stable_actionable_next_step() {
             .revparse_single("refs/heads/feat/x")
             .and_then(|o| o.peel_to_tree())
             .expect("tree");
-        let blob = tree.get_name("b.rs").expect("entry").id().to_string();
+        let tree = tree.id().to_string();
         let path = repo
             .path()
             .join("objects")
-            .join(&blob[..2])
-            .join(&blob[2..]);
+            .join(&tree[..2])
+            .join(&tree[2..]);
         std::fs::remove_file(path).expect("corrupt fixture");
 
         let deadline = tokio::time::Instant::now() + DEADLINE;

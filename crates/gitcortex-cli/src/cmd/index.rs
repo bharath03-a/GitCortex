@@ -54,6 +54,13 @@ fn index_branch(root: &std::path::Path, branch: &str) -> Result<()> {
             outcome.sha
         );
     }
+    print_missing(&store, branch)
+}
+
+fn print_missing(store: &KuzuGraphStore, key: &str) -> Result<()> {
+    if let Some(missing) = gitcortex_mcp::mcp::unindexed::summary(store, key)? {
+        eprintln!("{missing}");
+    }
     Ok(())
 }
 
@@ -73,5 +80,5 @@ fn index_commit(root: &std::path::Path, rev: &str) -> Result<()> {
         ""
     };
     println!("Indexed commit {sha}{state}");
-    Ok(())
+    print_missing(&store, &sha)
 }

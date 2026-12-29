@@ -868,15 +868,14 @@ async fn failed_tree_index_scenario(compact: bool) {
         .peel_to_commit()
         .unwrap();
     let tree = commit.tree().unwrap();
-    let entry = tree.get_name("a.rs").unwrap();
-    let blob_id = entry.id().to_string();
-    let blob_path = git_repo
+    let tree_id = tree.id().to_string();
+    let tree_path = git_repo
         .path()
         .join("objects")
-        .join(&blob_id[..2])
-        .join(&blob_id[2..]);
-    let bytes = std::fs::read(&blob_path).unwrap();
-    std::fs::remove_file(&blob_path).unwrap();
+        .join(&tree_id[..2])
+        .join(&tree_id[2..]);
+    let bytes = std::fs::read(&tree_path).unwrap();
+    std::fs::remove_file(&tree_path).unwrap();
 
     let first = live.call("graph_stats", json!({"branch": "feat/x"})).await;
     assert_eq!(state(&first), "indexing", "{first}");
@@ -899,8 +898,8 @@ async fn failed_tree_index_scenario(compact: bool) {
         "expected failure message in next_action: {failed}"
     );
 
-    // Repair the loose blob and advance the branch so a new request retries and reaches ready.
-    std::fs::write(&blob_path, bytes).unwrap();
+    // Repair the loose tree and advance the branch so a new request retries and reaches ready.
+    std::fs::write(&tree_path, bytes).unwrap();
     live.repo.git(&["checkout", "feat/x"]);
     live.repo.write("b.rs", "pub fn after_repair() {}\n");
     live.repo.commit("repair");

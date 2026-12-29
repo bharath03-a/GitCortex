@@ -111,6 +111,36 @@ fn a_blob_missing_from_git_does_not_stop_later_commits() {
 }
 
 #[test]
+fn indexing_another_branch_names_a_missing_file_and_tries_it_again() {
+    let f = Fixture::new();
+    f.init();
+    f.git(&["checkout", "-b", "other"]);
+    write(&f, "gone.rs", "pub fn gone() {}\n");
+    commit(&f, "with gone");
+    let blob = f.git(&["rev-parse", "HEAD:gone.rs"]);
+    f.git(&["checkout", "main"]);
+    let objects = f.repo.path().join(".git/objects");
+    let object = objects.join(&blob[..2]).join(&blob[2..]);
+    let aside = f.data.path().join("aside");
+    std::fs::rename(&object, &aside).unwrap();
+    let index = || {
+        let out = f.run(&["index", "--branch", "other"]);
+        assert!(out.status.success(), "{}", message(&out));
+        message(&out)
+    };
+    let first = index();
+    assert!(first.contains("gone.rs"), "{first}");
+    assert!(first.contains("gcx index --branch"), "{first}");
+
+    std::fs::rename(&aside, &object).unwrap();
+    let second = index();
+    assert!(!second.contains("gone.rs"), "{second}");
+    let found = message(&f.run(&["query", "lookup-symbol", "gone", "--branch", "other"]));
+    assert!(found.contains("gone.rs"), "{found}");
+    assert!(!found.contains("unverified"), "{found}");
+}
+
+#[test]
 fn a_go_mod_missing_from_git_is_tried_again() {
     let f = Fixture::new();
     f.init();
