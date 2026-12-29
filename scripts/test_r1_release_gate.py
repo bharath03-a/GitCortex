@@ -442,13 +442,33 @@ class NormalizedNativeLaneTests(unittest.TestCase):
                 self.assertTrue(any("invalid" in e for e in errors), errors)
 
     def test_task_below_quality_floor_fails_even_when_baseline_is_no_better(self):
-        self.assert_only(self.check([4, 4, 4], [4, 4, 4]), "/task: mean gcx quality 0.400 below the floor 0.5")
+        self.assert_only(self.check([4, 4, 4], [4, 4, 4]), "/task: mean gcx quality 0.400 below the floor 0.5",
+                         "/task: gcx at or above the floor 0.5 in only 0/3 rounds")
 
     def test_task_at_quality_floor_passes(self):
         self.assertEqual(self.check([5, 5, 5], [5, 5, 5]), [])
 
     def test_one_sample_below_quality_floor_passes_when_task_mean_holds(self):
         self.assertEqual(self.check([4, 10, 10], [4, 10, 10]), [])
+
+    def test_majority_of_rounds_below_quality_floor_fails_despite_task_mean(self):
+        self.assert_only(self.check([4, 4, 7], [4, 4, 7]), "/task: gcx at or above the floor 0.5 in only 1/3 rounds")
+
+    def test_blank_answer_is_an_error(self):
+        for arm in ["gcx_arm", "baseline_arm"]:
+            with self.subTest(arm=arm):
+                errors = self.check([10, 10, 10], [10, 10, 10], **{arm: {"answer": " \n"}})
+                self.assertTrue(any("invalid" in e for e in errors), errors)
+
+    def test_claim_cannot_cite_a_task_with_a_lower_sample(self):
+        self.fixture.manifest["claims"] = [{"id": "claim", "result_id": "claude-code-mcp-candidate", "task_ids": ["task"]}]
+        self.assert_only(self.check([9, 10, 10], [10, 10, 9]), "claim claim: matching result")
+        self.assertEqual(self.check([10, 10, 10], [10, 10, 9]), [])
+
+    def test_lone_loss_on_a_two_item_task_exceeds_the_margin(self):
+        # suite.toml tasks have 1 or 2 required items: the smallest loss moves a 3-round task mean by 0.167.
+        self.assert_only(self.check([5, 10, 10], [10, 10, 10]),
+                         "/task: mean gcx quality", "candidate: mean gcx quality")
 
 
 if __name__ == "__main__":

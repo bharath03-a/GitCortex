@@ -163,8 +163,9 @@ Quality rule for native agent lanes, with `QUALITY_MARGIN = 0.05`:
   hide a loss.
 - Per task, gcx must be non-inferior (`gcx >= baseline - margin`) in a strict
   majority of rounds.
-- Per task, mean gcx quality must be at least `QUALITY_FLOOR = 0.5`, even when
-  the baseline scores no higher.
+- Per task, gcx quality must be at least `QUALITY_FLOOR = 0.5`, both as the
+  mean and in a strict majority of rounds, even when the baseline scores no
+  higher.
 - Per lane, mean gcx quality must not be below mean baseline quality.
 - Non-inferiority is derived from the scores. Each score must be a finite
   number in [0, 1], and a `quality_non_inferior` flag that disagrees with

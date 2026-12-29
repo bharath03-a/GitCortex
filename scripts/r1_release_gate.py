@@ -18,7 +18,7 @@ CRATES = {"gitcortex", "gitcortex-core", "gitcortex-indexer", "gitcortex-store",
 NPM_PACKAGES = {"gitcortex", "gitcortex-darwin-arm64", "gitcortex-darwin-x64", "gitcortex-linux-arm64", "gitcortex-linux-x64"}
 # Native agent lanes: how far below baseline a task mean or a single round may sit and still count as non-inferior.
 QUALITY_MARGIN = 0.05
-# Absolute, so a task the baseline also fails cannot ship a mostly missing answer. Task mean, not per sample.
+# Absolute, so a task the baseline also fails cannot ship a mostly missing answer. Task mean and majority of rounds, not every sample.
 QUALITY_FLOOR = 0.5
 EPSILON = 1e-9
 
@@ -29,6 +29,11 @@ def score(value):
 
 def unit_score(value):
     return score(value) and 0.0 <= value <= 1.0
+
+
+def no_lower_sample(task):
+    samples = task.get("samples")
+    return isinstance(samples, list) and all(isinstance(s, dict) and s.get("quality_non_inferior") is True for s in samples)
 
 
 def native_task_quality(label, rounds):
@@ -42,6 +47,9 @@ def native_task_quality(label, rounds):
         errors.append(f"{label}: mean gcx quality {gcx_mean:.3f} below baseline {baseline_mean:.3f} minus margin {QUALITY_MARGIN}")
     if gcx_mean + EPSILON < QUALITY_FLOOR:
         errors.append(f"{label}: mean gcx quality {gcx_mean:.3f} below the floor {QUALITY_FLOOR}")
+    above_floor = sum(1 for g, _ in rounds if g + EPSILON >= QUALITY_FLOOR)
+    if above_floor * 2 <= len(rounds):
+        errors.append(f"{label}: gcx at or above the floor {QUALITY_FLOOR} in only {above_floor}/{len(rounds)} rounds; strict majority required")
     non_inferior = sum(1 for g, b in rounds if g + QUALITY_MARGIN + EPSILON >= b)
     if non_inferior * 2 <= len(rounds):
         errors.append(f"{label}: gcx non-inferior in only {non_inferior}/{len(rounds)} rounds; strict majority required")
@@ -272,7 +280,10 @@ def validate(root, manifest, versions, dirty):
         result = seen.get(result_id) if isinstance(result_id, str) else None
         task_ids = claim.get("task_ids")
         result_tasks = result.get("tasks") if result else []
-        known = {t["id"] for t in result_tasks if isinstance(t, dict) and isinstance(t.get("id"), str) and t.get("valid") is True and t.get("outcome") != "unsupported"} if isinstance(result_tasks, list) else set()
+        lane = result.get("lane") if result else None
+        native = isinstance(lane, str) and lane in NATIVE_CLIENTS
+        known = {t["id"] for t in result_tasks if isinstance(t, dict) and isinstance(t.get("id"), str) and t.get("valid") is True and t.get("outcome") != "unsupported"
+                 and (not native or no_lower_sample(t))} if isinstance(result_tasks, list) else set()
         if not claim.get("id") or not isinstance(task_ids, list) or not task_ids or any(not isinstance(t, str) or t not in known for t in task_ids):
             errors.append(f"claim {claim.get('id')}: matching result and task_ids required")
     return errors

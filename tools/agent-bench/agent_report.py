@@ -120,7 +120,7 @@ def replay(samples: list[dict[str, Any]], tasks: dict[str, Any]) -> list[dict[st
             arm["error"] = (
                 bool(arm["error_messages"])
                 or arm["total_tokens"] == 0
-                or not arm["answer"]
+                or not arm["answer"].strip()
                 or tool_error
             )
         row["quality_non_inferior"] = (
@@ -158,37 +158,37 @@ def markdown(report: dict[str, Any]) -> str:
         "",
         "## By lane and transport",
         "",
-        "| Lane | Trial mode | Transport | Valid | Total | Uncached | Command budget |",
-        "|---|---|---|---:|---:|---:|---:|",
+        "| Lane | Trial mode | Transport | Valid | Non-inferior | Total | Uncached | Command budget |",
+        "|---|---|---|---:|---:|---:|---:|---:|",
     ])
     for lane_name, values in report.get("by_lane", {}).items():
         mode, transport = classify_lane(lane_name)
         lines.append(
-            f"| `{lane_name}` | {mode} | {transport} | {values['valid']}/{values['samples']} | {values['token_geomean']:.2f}× | {values['uncached_token_geomean']:.2f}× | {values['command_budget_met']}/{values['samples']} |"
+            f"| `{lane_name}` | {mode} | {transport} | {values['valid']}/{values['samples']} | {values['quality_non_inferior']}/{values['samples']} | {values['token_geomean']:.2f}× | {values['uncached_token_geomean']:.2f}× | {values['command_budget_met']}/{values['samples']} |"
         )
     lines.extend([
         "",
         "## By repository",
         "",
-        "| Repo | Valid | Total | Uncached | Command budget |",
-        "|---|---:|---:|---:|---:|",
+        "| Repo | Valid | Non-inferior | Total | Uncached | Command budget |",
+        "|---|---:|---:|---:|---:|---:|",
     ])
     for name, values in report["by_repo"].items():
         lines.append(
-            f"| {name} | {values['valid']}/{values['samples']} | {values['token_geomean']:.2f}× | {values['uncached_token_geomean']:.2f}× | {values['command_budget_met']}/{values['samples']} |"
+            f"| {name} | {values['valid']}/{values['samples']} | {values['quality_non_inferior']}/{values['samples']} | {values['token_geomean']:.2f}× | {values['uncached_token_geomean']:.2f}× | {values['command_budget_met']}/{values['samples']} |"
         )
     lines.extend(
         [
             "",
             "## By workflow",
             "",
-            "| Workflow | Valid | Total | Uncached | Command budget |",
-            "|---|---:|---:|---:|---:|",
+            "| Workflow | Valid | Non-inferior | Total | Uncached | Command budget |",
+            "|---|---:|---:|---:|---:|---:|",
         ]
     )
     for name, values in report["by_action"].items():
         lines.append(
-            f"| {name} | {values['valid']}/{values['samples']} | {values['token_geomean']:.2f}× | {values['uncached_token_geomean']:.2f}× | {values['command_budget_met']}/{values['samples']} |"
+            f"| {name} | {values['valid']}/{values['samples']} | {values['quality_non_inferior']}/{values['samples']} | {values['token_geomean']:.2f}× | {values['uncached_token_geomean']:.2f}× | {values['command_budget_met']}/{values['samples']} |"
         )
     lines.extend(
         [

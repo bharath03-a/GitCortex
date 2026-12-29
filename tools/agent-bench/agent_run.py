@@ -158,7 +158,7 @@ def parse_codex_events(raw: str, task: Task, gcx_marker: str, expect_gcx: bool) 
     tool_invalid = (expect_gcx and (gcx_calls != 1 or gcx_errors != 0)) or (
         not expect_gcx and gcx_calls != 0
     )
-    error = bool(errors) or total == 0 or not answer or tool_invalid
+    error = bool(errors) or total == 0 or not answer.strip() or tool_invalid
     return ArmResult(
         **usage,
         total_tokens=total,
@@ -277,7 +277,7 @@ def parse_claude_events(raw: str, task: Task, expect_gcx: bool) -> ArmResult:
         required_found=found,
         required_missing=missing,
         quality_score=quality,
-        error=bool(errors) or total == 0 or not answer or tool_invalid,
+        error=bool(errors) or total == 0 or not answer.strip() or tool_invalid,
         error_messages=errors,
     )
 
@@ -559,7 +559,7 @@ def parse_agy_events(raw: str, task: Task, expect_gcx: bool) -> ArmResult:
         required_found=found,
         required_missing=missing,
         quality_score=quality,
-        error=bool(errors) or total == 0 or not answer or tool_invalid,
+        error=bool(errors) or total == 0 or not answer.strip() or tool_invalid,
         error_messages=errors,
     )
 

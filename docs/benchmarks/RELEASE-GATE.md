@@ -38,7 +38,7 @@ Each agent sample runs one task twice: a baseline arm without GitCortex and a
 | `QUALITY_MARGIN` | 0.05 |
 | Agent lanes, per task | mean `gcx` quality >= mean baseline quality - 0.05 |
 | Agent lanes, per task | `gcx >= baseline - 0.05` in a strict majority of rounds |
-| `QUALITY_FLOOR`, agent lanes, per task | mean `gcx` quality >= 0.5, whatever the baseline scored |
+| `QUALITY_FLOOR`, agent lanes, per task | mean `gcx` quality >= 0.5 and `gcx` >= 0.5 in a strict majority of rounds, whatever the baseline scored |
 | Agent lanes, per lane | mean `gcx` quality >= mean baseline quality (no margin) |
 | All lanes | every supported sample is `valid` (ran without error) |
 | Retrieval | the summary says quality and relevance are non-inferior; `r1_normalize.py` computes this from quality and MRR against the baseline trace |
@@ -59,9 +59,16 @@ margin and the majority and the lane mean is not below the baseline mean. The
 lane mean has no margin, so a single loss with every other sample tied still
 fails the gate.
 
+On the current suite the margin absorbs no lone loss. Every task has 1 or 2
+required items, so one lower sample moves a 3-round task mean by at least 0.167.
+It passes only if another round of the same task makes that up.
+
 The floor covers what a comparison cannot: a task where both arms miss most of
-the required evidence. It applies to the task mean, so one bad sample does not
-trip it.
+the required evidence. Like the margin rules it needs the task mean and a strict
+majority of rounds, so one bad sample does not trip it.
+
+A claim may cite an agent-lane task only if none of its samples is below
+baseline.
 
 Summaries written before this rule marked lower-quality samples invalid.
 Regenerate them from their traces with `r1_normalize.py`.
