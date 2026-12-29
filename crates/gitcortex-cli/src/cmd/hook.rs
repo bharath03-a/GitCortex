@@ -117,7 +117,13 @@ fn index_head(repo_root: &std::path::Path, branch_switch: bool) -> Result<()> {
 
     let last_sha = store.last_indexed_sha(&branch)?;
     let dirty_overlay = store.working_tree_dirty(&branch)?;
-    let rules_before = gitcortex_mcp::mcp::ignore_rules::rules_hash(repo_root).ok();
+    let rules_before = gitcortex_mcp::mcp::ignore_rules::rules_hash(repo_root)
+        .inspect_err(|error| {
+            eprintln!(
+                "gcx  cannot read the ignore rules, so every commit re-indexes all files: {error}"
+            );
+        })
+        .ok();
     let rules_mismatch = rules_before.as_ref().is_none_or(|rules| {
         !gitcortex_mcp::mcp::ignore_rules::indexed_rules_match(repo_root, &branch, rules)
             .unwrap_or(false)
@@ -154,20 +160,16 @@ fn index_head(repo_root: &std::path::Path, branch_switch: bool) -> Result<()> {
     if from_scratch {
         store.set_index_derivation_version(&branch, INDEX_DERIVATION_VERSION)?;
     }
-    if let Some(rules) = rules_before.as_ref() {
-        if gitcortex_mcp::mcp::ignore_rules::rules_hash(repo_root).ok() == rules_before {
-            gitcortex_mcp::mcp::ignore_rules::persist_indexed_rules(
-                repo_root,
-                &branch,
-                rules.as_deref(),
-            )?;
-        }
-    }
+    let rules_settled = gitcortex_mcp::mcp::ignore_rules::record_run_rules(
+        repo_root,
+        &branch,
+        rules_before.as_ref(),
+    )?;
     store
         .set_last_indexed_sha(&branch, &head_sha)
         .context("failed to persist sha")?;
-    if dirty_overlay || !diff.is_empty() {
-        store.set_working_tree_dirty(&branch, false)?;
+    if !rules_settled || dirty_overlay || !diff.is_empty() {
+        store.set_working_tree_dirty(&branch, !rules_settled)?;
     }
 
     let elapsed = t0.elapsed().as_millis();

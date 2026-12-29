@@ -77,7 +77,7 @@ pub fn apply_tree_index(
     rev: &str,
 ) -> anyhow::Result<TreeIndexOutcome> {
     let sha = resolve_commit(root, rev)?;
-    let plan = begin_tree_apply(store, key, sha, true)?;
+    let plan = begin_tree_apply(root, store, key, sha, true)?;
     super::readiness::remove_overlay_checkpoint(root, key)?;
     let diff = tree_diff(root, &plan)?;
     finish_tree_apply(root, store, key, plan, diff)
@@ -94,7 +94,7 @@ pub(crate) fn bootstrap_tree_index(
     // The diff is always full, so apply it as a full rebuild.
     let plan = TreeApply {
         baseline: None,
-        ..begin_tree_apply(store, key, sha.to_owned(), false)?
+        ..begin_tree_apply(root, store, key, sha.to_owned(), false)?
     };
     super::readiness::remove_overlay_checkpoint(root, key)?;
     let (diff, _) = IncrementalIndexer::new(root)?.run_tree_unreserved(&plan.sha)?;
@@ -110,7 +110,15 @@ struct TreeApply {
     interrupted: bool,
 }
 
+/// Whether the graph of `key` was built under the rules of its own commit. The
+/// checkout may have used others: untracked ones, or those behind a symlink.
+fn indexed_under_committed_rules(root: &Path, key: &str, sha: &str) -> anyhow::Result<bool> {
+    let committed = super::ignore_rules::committed_rules_hash(root, sha)?;
+    super::ignore_rules::indexed_rules_match(root, key, &committed)
+}
+
 fn begin_tree_apply(
+    root: &Path,
     store: &mut dyn GraphStore,
     key: &str,
     sha: String,
@@ -124,12 +132,16 @@ fn begin_tree_apply(
     let current = gitcortex_indexer::is_derivation_current(store.index_derivation_version(key)?);
     let previous = store.last_indexed_sha(key)?;
     let epoch = store.mutation_epoch(key)?;
+    // A commit that is gone cannot be a baseline.
+    let same_rules = previous
+        .as_deref()
+        .is_some_and(|sha| indexed_under_committed_rules(root, key, sha).unwrap_or(false));
     store.set_working_tree_dirty(key, true)?;
     Ok(TreeApply {
         sha,
         baseline: previous
             .clone()
-            .filter(|_| !interrupted && !dirty && current),
+            .filter(|_| !interrupted && !dirty && current && same_rules),
         previous,
         epoch,
         interrupted,
@@ -213,7 +225,7 @@ fn apply_tree_index_shared<G>(
         if checkout_owns_key(root, key)? {
             return Ok(None);
         }
-        let plan = begin_tree_apply(&mut *store, key, sha, false)?;
+        let plan = begin_tree_apply(root, &mut *store, key, sha, false)?;
         // A checked-out key's overlay belongs to the watcher.
         super::readiness::remove_overlay_checkpoint(root, key)?;
         plan

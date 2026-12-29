@@ -231,20 +231,16 @@ pub fn initial_index(repo_root: &Path) -> Result<(usize, usize)> {
         if full_rebuild || last_sha.is_none() {
             store.set_index_derivation_version(&branch, INDEX_DERIVATION_VERSION)?;
         }
-        if let Some(rules) = rules_before.as_ref() {
-            if gitcortex_mcp::mcp::ignore_rules::rules_hash(repo_root).ok() == rules_before {
-                gitcortex_mcp::mcp::ignore_rules::persist_indexed_rules(
-                    repo_root,
-                    &branch,
-                    rules.as_deref(),
-                )?;
-            }
-        }
+        let rules_settled = gitcortex_mcp::mcp::ignore_rules::record_run_rules(
+            repo_root,
+            &branch,
+            rules_before.as_ref(),
+        )?;
         store
             .set_last_indexed_sha(&branch, &indexed_head_sha)
             .context("persist sha")?;
         let dirty = !gitcortex_mcp::mcp::readiness::changed_sources(repo_root)?.is_empty();
-        store.set_working_tree_dirty(&branch, dirty || !verified)?;
+        store.set_working_tree_dirty(&branch, dirty || !verified || !rules_settled)?;
     }
 
     let nodes = store.list_all_nodes(&branch)?.len();
@@ -293,7 +289,8 @@ pub fn write_gitcortex_ignore(repo_root: &Path) -> Result<()> {
     let dir = repo_root.join(".gitcortex");
     fs::create_dir_all(&dir)?;
     let path = dir.join("ignore");
-    if !path.exists() {
+    // A dangling symlink counts as existing: do not write through it.
+    if fs::symlink_metadata(&path).is_err() {
         fs::write(path, DEFAULT_GITCORTEX_IGNORE).context("write .gitcortex/ignore")?;
     }
     Ok(())
