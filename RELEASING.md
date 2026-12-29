@@ -227,16 +227,23 @@ Release, Homebrew, crates.io, npm, and PyPI publication.
 
 `.github/workflows/publish.yml` runs on the version tag push. It publishes
 `gitcortex-core`, `gitcortex-indexer`, `gitcortex-store`, `gitcortex-mcp`,
-`gitcortex-viz`, and `gitcortex` in that order with `cargo publish --no-verify`
-and waits 30 seconds after each crate. It reads the `CARGO_REGISTRY_TOKEN`
-repository secret. `--no-verify` skips the packaging build, so the local
-verification above must pass before tagging.
+`gitcortex-viz`, and `gitcortex` in that order and waits 30 seconds after each
+crate. It reads the `CARGO_REGISTRY_TOKEN` repository secret.
+
+Before the first upload it builds the viz bundle and runs
+`cargo package --workspace --locked`, which compiles every crate from its own
+package. CI runs the same command. `gitcortex-core` and `gitcortex-indexer` are
+verified again as they are published; the other four use `--no-verify` so that
+no KuzuDB build can fail after uploads have started.
 
 It has no manual trigger, and re-running it stops at the first crate that is
 already published. If it stops partway, publish only the remaining crates by
 hand, from the tagged commit, in the same order:
 
 ```bash
+# gitcortex-viz ships this bundle, which is not committed.
+(cd viz && npm ci && npm run build)
+
 # Dependency order matters — crates.io must index each before the next
 # can pull it. There's no atomic "publish workspace" command.
 cargo publish -p gitcortex-core

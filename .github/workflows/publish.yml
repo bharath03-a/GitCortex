@@ -8,7 +8,6 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
 
 jobs:
   publish:
@@ -28,35 +27,69 @@ jobs:
             ~/.cargo/git
           key: ${{ runner.os }}-cargo-publish-${{ hashFiles('**/Cargo.lock') }}
 
+      # gitcortex-viz embeds and ships this bundle; it is not committed.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "20"
+
+      - name: Build viz bundle
+        working-directory: viz
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+
+      - uses: ./.github/actions/setup-libkuzu
+
+      # Builds all six crates from their packages before anything is uploaded:
+      # a published version cannot be replaced, so fail while nothing is out.
+      - name: Verify every package
+        run: cargo package --workspace --locked
+
       - name: Publish gitcortex-core
-        run: cargo publish -p gitcortex-core --no-verify
+        run: cargo publish -p gitcortex-core
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
 
       - name: Wait for crates.io to index gitcortex-core
         run: sleep 30
 
       - name: Publish gitcortex-indexer
-        run: cargo publish -p gitcortex-indexer --no-verify
+        run: cargo publish -p gitcortex-indexer
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
 
       - name: Wait for crates.io to index gitcortex-indexer
         run: sleep 30
 
       - name: Publish gitcortex-store
+        # --no-verify: built by "Verify every package"; do not rebuild after uploads began.
         run: cargo publish -p gitcortex-store --no-verify
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
 
       - name: Wait for crates.io to index gitcortex-store
         run: sleep 30
 
       - name: Publish gitcortex-mcp
+        # --no-verify: built by "Verify every package"; do not rebuild after uploads began.
         run: cargo publish -p gitcortex-mcp --no-verify
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
 
       - name: Wait for crates.io to index gitcortex-mcp
         run: sleep 30
 
       - name: Publish gitcortex-viz
+        # --no-verify: built by "Verify every package"; do not rebuild after uploads began.
         run: cargo publish -p gitcortex-viz --no-verify
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
 
       - name: Wait for crates.io to index gitcortex-viz
         run: sleep 30
 
       - name: Publish gitcortex (CLI binary `gcx`)
+        # --no-verify: built by "Verify every package"; do not rebuild after uploads began.
         run: cargo publish -p gitcortex --no-verify
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}

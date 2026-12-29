@@ -89,7 +89,9 @@ fn ensure_placeholder(dist_dir: &Path, dist_assets: &Path) {
         std::fs::write(&index, placeholder_html).ok();
     }
     if !favicon.exists() {
-        std::fs::write(&favicon, include_bytes!("../../assets/icon.svg")).ok();
+        // Read at run time: assets/ is outside the published crate.
+        let icon = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/icon.svg");
+        std::fs::copy(icon, &favicon).ok();
     }
     for f in [&js, &css, &webgl, &cosmos] {
         if !f.exists() {
