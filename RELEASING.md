@@ -20,53 +20,90 @@ Single source of truth: `[workspace.package].version` in the workspace
 | Python sdist | `python/src/gitcortex/__init__.py` `__version__` |
 | README example output | `README.md` (`gcx doctor` / `gcx update` examples) |
 
-We follow **SemVer 0.x**:
+## Release policy
 
-- `0.X.0` — minor; allowed to break (current line)
-- `0.X.Y` — patch; bugfix only, no schema bumps, no new MCP tools
-- Bump `0.X` when schema (`SCHEMA_VERSION` in `gitcortex-core/src/schema.rs`)
-  changes, when CLI/MCP surface gains/removes commands or tools, or when
-  parser semantics change in a user-visible way.
+We follow SemVer 0.x. Why: [ADR 0006](docs/adr/0006-release-and-versioning.md).
 
-**Version discipline (pre-traction rule):**
+The **public contract** is the `gcx` command line (commands, flags, exit codes,
+JSON output), the MCP server (tools, actions, parameters, response fields) and
+the on-disk store. The `gitcortex-*` library crates are published so that `gcx`
+builds from crates.io. Their Rust API is internal and may change in any release.
 
-Until GitCortex has measurable organic traction, prefer patch releases for
-compatible fixes. This does not override the compatibility rules above: schema,
-public CLI/MCP contract, and user-visible parser changes require a minor bump
-regardless of traction. Do not increase a version solely to imply momentum.
+### Patch (`0.X.Y`)
 
-Rationale: rapidly incrementing `0.X.0` with no users signals fake momentum.
-It also makes the project look further along than it is to potential
-contributors, which sets wrong expectations.
+- Bug fixes and performance work.
+- New MCP tools, actions, parameters and response fields.
+- New CLI commands, flags and languages.
+- Changed CLI or MCP answers that are more correct or more cautious: hiding
+  unproven edges, listing candidates instead of guessing, reporting an error
+  instead of an empty result, shortening a repeated or oversized block.
+- Extractor changes that raise `INDEX_DERIVATION_VERSION`. Older stores report
+  `degraded` until `gcx init` rebuilds them.
+- Dependency and minimum Rust version updates.
+- Library API changes, including new required `GraphStore` methods.
 
-For discretionary minor releases without a compatibility trigger, require at least one of:
-- 50+ GitHub stars from external contributors
-- A production user filing a real issue or PR
-- A measurable week-over-week download trend from public registries
+A patch needs an **upgrade note** in the CHANGELOG when an existing caller can
+see a different answer, must run a command, or needs a newer toolchain. The note
+says what changes, what to run, and how to get the old result where an option
+exists.
 
-`1.0.0` = public launch or first confirmed production deployment.
+### Minor (`0.X.0`) is required for
 
-R1's compatibility-first target is **0.8.0** because PRs 1–4 changed the schema
-and public query contract. Version files remain unchanged until candidate
-validation is complete. PR 5 must verify and document the one-time re-index
-path; ordinary read queries must not destructively rebuild incompatible data.
+- A store format change: `SCHEMA_VERSION` in `gitcortex-core/src/schema.rs`, or a
+  new storage backend.
+- Removing or renaming a CLI command or flag, an MCP tool or action, or a
+  response field, or changing a field's type or an exit code's meaning. A renamed
+  command or action keeps its old name as an alias for one minor.
+- Dropping a supported platform.
 
-Before tagging, run `python3 scripts/r1_release_gate.py`. See
-[the combined R1 gate](docs/benchmarks/R1-RELEASE-GATE.md) for its evidence inputs.
+Bundle breaking changes into as few minors as possible. 0.9.0 is the SQLite
+storage change.
+
+### Current line
+
+The next release is **0.8.3**, a patch release with changed CLI and MCP answers.
+0.8.2 was never tagged or published, so the 0.8.3 notes must include the 0.8.2
+CHANGELOG entry and its upgrade note.
+
+### 1.0
+
+1.0.0 ships when all of these hold:
+
+- Two minor releases in a row with no store format change.
+- The core graph model is declared stable.
+- Native Windows release.
+- A public benchmark of edge precision.
+- At least one production user.
+
+### What we do not do
+
+- Type inference or compilation. The graph is built from syntax, so some
+  relations are inferred by name or missing.
+- Editing your source code. GitCortex reads it; `gcx init` writes its own hooks
+  and editor configuration.
+- Hosting your code or graph. The store is on your machine.
+
+### Release gate
+
+Tagging needs maintainer approval and a passing
+[benchmark release gate](docs/benchmarks/RELEASE-GATE.md):
+`python3 scripts/r1_release_gate.py`. No workflow runs it for you. Edits to
+this file change the source-tree fingerprint, so make them before the candidate
+is benchmarked.
 
 ---
 
 ## Quick checklist
 
 ```text
-[ ] 1. Branch from main: codex/release-vX-Y-Z
+[ ] 1. Branch from main: release/vX.Y.Z
 [ ] 2. Complete implementation, version bumps, tests and required evidence
-[ ] 3. Update CHANGELOG, reference, quickstart, migration and release-note draft
+[ ] 3. Update CHANGELOG (with upgrade note), reference, quickstart, release-note draft
 [ ] 4. Pass docs/DOCUMENTATION-STANDARD.md, including candidate examples/site build
 [ ] 5. Open PR → main, get required review/checks, merge the final candidate
-[ ] 6. Verify version agreement and required release gates on merged main
+[ ] 6. Verify version agreement and the release gate on merged main
 [ ] 7. dist plan       # sanity-check release.yml is up to date
-[ ] 8. Tag the verified commit: git tag vX.Y.Z && git push origin vX.Y.Z
+[ ] 8. With maintainer approval, tag the verified commit: git tag -a vX.Y.Z && git push origin vX.Y.Z
 [ ] 9. Watch release.yml and publish.yml (crates.io), both started by the tag
 [ ] 10. Watch publish-npm.yml and publish-pypi.yml (dispatched by release.yml), verify every channel
 [ ] 11. Verify public documentation, install/upgrade and release notes; announce
@@ -84,11 +121,11 @@ NEW_VERSION="0.3.0"
 
 # 1. Cargo workspace
 sed -i.bak "s/^version *= *\"[0-9.]*\"/version = \"${NEW_VERSION}\"/" Cargo.toml
-# Also bump workspace.dependencies path deps' SemVer minor (e.g. 0.3)
-# Manual edit: change every `version = "0.X"` line in the [workspace.dependencies] block.
+# On a minor bump, also edit every gitcortex-* `version = "0.X"` line in
+# [workspace.dependencies].
+cargo update --workspace   # workspace crates in Cargo.lock
 
 # 2. npm packages
-NPM_MAJOR_MINOR="${NEW_VERSION%.*}"  # not used; we replace exact strings
 for f in npm/packages/*/package.json; do
   sed -i.bak "s/\"[0-9.]*\"/\"${NEW_VERSION}\"/g" "$f"
 done
@@ -97,8 +134,8 @@ done
 sed -i.bak "s/__version__ = \"[0-9.]*\"/__version__ = \"${NEW_VERSION}\"/" \
   python/src/gitcortex/__init__.py
 
-# 4. README example output (gcx doctor / gcx update)
-sed -i.bak "s/0\\.[0-9]*\\.[0-9]*/${NEW_VERSION}/g" README.md
+# 4. README example output (gcx doctor / gcx update): edit by hand. README also
+# cites older versions in benchmark results, which must not change.
 
 # Clean up backups
 find . -name '*.bak' -not -path './target/*' -not -path '*/node_modules/*' -delete
@@ -135,8 +172,8 @@ Then run a real-world E2E:
 cd /tmp && rm -rf gcx-rls-e2e && mkdir gcx-rls-e2e && cd gcx-rls-e2e
 git init -q && echo 'fn main() {}' > main.rs && git add -A && \
   git -c user.email=t@t -c user.name=t commit -q -m init
-/path/to/target/release/gcx init
-/path/to/target/release/gcx query tour --branch master --limit 5
+/path/to/target/release/gcx init --editor none
+/path/to/target/release/gcx query tour --branch "$(git branch --show-current)" --limit 5
 ```
 
 If E2E fails, fix before tagging.
@@ -164,8 +201,11 @@ The release workflow:
    `dist-workspace.toml` (currently: macOS arm64/x64, Linux x64/arm64).
 2. Its `host` job creates and publishes the GitHub Release itself (via
    `GITHUB_TOKEN`) with binaries + checksums attached. No manual publish step.
+   `sign-artifacts` then adds cosign signatures, and `publish-homebrew-formula`
+   pushes the formula to `bharath03-a/homebrew-tap` (not for prereleases).
 3. After `host` succeeds, its `announce` job explicitly dispatches
    `publish-pypi.yml` and `publish-npm.yml` (`gh workflow run … --field tag=…`).
+   `announce` is skipped if the Homebrew job fails.
    `publish-npm.yml` publishes each `@gitcortex/gcx-<plat>` and finally the
    umbrella `gitcortex`; `publish-pypi.yml` builds wheels per platform tag and
    publishes via `pypa/gh-action-pypi-publish`.
@@ -174,7 +214,7 @@ Separately, `publish.yml` (on the same tag push) publishes the workspace
 crates to crates.io. See [Publish to crates.io](#publish-to-cratesio).
 
 So the approved tag push alone triggers, with no further approval: the GitHub
-Release, crates.io, npm, and PyPI publication.
+Release, Homebrew, crates.io, npm, and PyPI publication.
 
 ---
 
@@ -187,8 +227,9 @@ and waits 30 seconds after each crate. It reads the `CARGO_REGISTRY_TOKEN`
 repository secret. `--no-verify` skips the packaging build, so the local
 verification above must pass before tagging.
 
-If the workflow stops partway, publish the remaining crates by hand in the same
-order:
+It has no manual trigger, and re-running it stops at the first crate that is
+already published. If it stops partway, publish only the remaining crates by
+hand, from the tagged commit, in the same order:
 
 ```bash
 # Dependency order matters — crates.io must index each before the next
@@ -213,7 +254,7 @@ Each manual step requires:
 
 If a publish fails:
 
-- **Duplicate version**: bump patch, re-tag, re-run.
+- **Duplicate version**: that crate is already published; continue with the next.
 - **Missing dependency**: wait longer between steps (crates.io indexing is
   eventually-consistent).
 - **Broken metadata**: yank that version and patch.
@@ -250,10 +291,11 @@ it instead of recreating it or reusing it for newer changes.
 | Failure | Recovery |
 |---|---|
 | Tag pushed, release.yml fails | Transient error (runner, network, rate limit): re-run the failed jobs of the same run (`gh run rerun <run-id> --failed`). Source or config correction needed: fix on main and release a new patch version (`0.X.(Y+1)`). Never delete, move, or force-push the tag. |
-| npm publish fails midway | Re-run `publish-npm.yml` from the Actions tab. Individual `@gitcortex/gcx-*` versions are idempotent — npm rejects republishing the same version, which is fine; the workflow will skip them. |
-| PyPI wheel publish fails | Same: re-run `publish-pypi.yml`. PyPI rejects duplicate filenames; the workflow surfaces a friendly error. |
-| crates.io publish fails late in the chain | Bump patch (`0.X.Y` → `0.X.(Y+1)`), publish only the missing crate + its descendants. The previous crates remain valid. |
-| Bad binary published | `cargo yank --vers <X.Y.Z> <crate>` on every affected crate. Cut a patch with the fix. Users who installed via the yanked version aren't auto-upgraded; flag in next release notes. |
+| Homebrew job fails | Re-run the failed job. Until it succeeds, `announce` is skipped: dispatch with `gh workflow run publish-pypi.yml -f tag=vX.Y.Z` and the same for `publish-npm.yml`. If the re-run then succeeds, `announce` may dispatch them again. |
+| npm publish fails midway | Re-run only the failed jobs. A new dispatch does not skip published packages: npm rejects them, and the main package is then not published. |
+| PyPI wheel publish fails | Re-run `publish-pypi.yml`. It uses `skip-existing`, so uploaded wheels are skipped. |
+| crates.io publish fails late in the chain | Publish the remaining crates by hand (see above). If the source must change, release a new patch. |
+| Bad binary published | `cargo yank --version <X.Y.Z> <crate>` on every affected crate. Cut a patch with the fix. Users who installed the yanked version aren't auto-upgraded; flag in next release notes. |
 
 Never delete a tag once binaries have been downloaded — bump and re-publish instead.
 

@@ -1,106 +1,117 @@
-# Historical Claude Token Benchmark
+# Benchmark release gate
 
-> **Status:** retained for historical Claude API comparisons. The pinned, validity-gated agent-first harness is now documented in [`tools/agent-bench/README.md`](../../tools/agent-bench/README.md). Current deterministic results are in [`agent-retrieval-v1.md`](agent-retrieval-v1.md); native-client results are in [`codex-agent-gate-v1.md`](codex-agent-gate-v1.md) and [`claude-agent-gate-v1.md`](claude-agent-gate-v1.md). Do not compare the historical dynamic tasks directly with the pinned v1 suite.
+The metrics, margin, rounds and token guardrail a release candidate must meet.
+They are fixed before the first run of a candidate. Changing one after results
+exist discards those results.
 
-A measured-usage benchmark originally run for releases to catch MCP-tool
-regressions. Unlike the chars/4 proxy in [`token-savings-v0.3.md`](token-savings-v0.3.md),
-every number comes from the token `usage` the Claude API actually reports.
-
-## Why it exists
-
-The proxy benchmark over-states savings by 100–1000× because it assumes the
-baseline reads *whole files*. Real Claude greps and reads only snippets, so its
-baseline is far cheaper than the proxy imagines. Worse, the proxy's biggest
-"wins" (whole-repo questions like dead-code) are actually **losses** in reality —
-real Claude never reads the whole repo, it answers approximately and cheaply,
-while a graph tool returns a large exact result.
-
-So the only number we trust for shipping decisions is **measured usage**.
-
-## What it measures
-
-For each language (one canonical repo each) and each of 7 developer questions,
-Claude answers the question **twice**:
-
-| Arm | Tools allowed | Represents |
-|-----|---------------|------------|
-| baseline | `Read Grep Glob Bash(grep/find/cat/…)` | how Claude works today |
-| gcx | `Read` + the GitCortex MCP tools (no grep) | the graph-first path |
-
-Both arms get the identical question and the identical Claude system prompt, so
-the ~14k-token fixed overhead cancels in the ratio. We record real
-`usage.{input,cache_creation,output}_tokens`, `total_cost_usd`, and `num_turns`.
-
-`tokens = input + cache_creation + output`. `cache_read` is **excluded** — it is
-cheap re-reads of context already counted, and summing it across turns
-double-counts. (It still shows up in `total_cost_usd`, where gcx often wins by
-running fewer turns.)
-
-Each question maps 1:1 to one MCP tool, so the output is a **tool × language
-scorecard** — the thing we act on.
-
-| Question | MCP tool |
-|----------|----------|
-| tour | `start_tour` |
-| search concept | `search_code` |
-| explain symbol | `wiki_symbol` |
-| refactor impact | `find_callers` |
-| trace flow | `trace_path` |
-| 2-hop neighborhood | `get_subgraph` |
-| dead code | `find_unused_symbols` |
-
-## Running it
+Manifest, result format and lane substitution:
+[R1-RELEASE-GATE.md](R1-RELEASE-GATE.md). Harness:
+[tools/agent-bench/README.md](../../tools/agent-bench/README.md).
 
 ```bash
-cargo build --release --bin gcx
-
-# Full sweep, one repo per language, renders the scorecard at the end.
-bash docs/benchmarks/real-sweep.sh                       # haiku, 7 questions
-bash docs/benchmarks/real-sweep.sh claude-sonnet-4-6 7   # production fidelity
-PARALLEL=4 bash docs/benchmarks/real-sweep.sh            # faster, more API contention
-
-# Single repo
-bash docs/benchmarks/real-harness.sh \
-  https://github.com/django/django docs/benchmarks/real-django.json \
-  claude-haiku-4-5-20251001 7
-
-# Re-render the HTML scorecard from existing real-*.json
-python3 docs/benchmarks/real-report.py
+python3 scripts/r1_release_gate.py
 ```
 
-Cost: ~$1–1.5 per repo on haiku (×5 ≈ $5–8). Each session is capped by
-`BUDGET` (default `$0.75`). Token *volume* is roughly model-independent, so
-haiku is a fair cheap proxy for the ratio; use sonnet/opus for a production run.
+No CI or release workflow runs this command. The maintainer runs it before
+tagging. Agent and competitor lanes cost money or quota, so every run needs the
+maintainer's approval and a spending cap.
 
-Outputs: `real-<repo>.json` per repo, `real-report.html` scorecard.
+## Metrics
 
-## The release loop
+- **Quality**, per sample: share of the task's required files and symbols that
+  appear in the answer, from 0 to 1.
+- **Tokens**, per arm: `total_tokens` is input plus output. `uncached_tokens` is
+  input not served from the prompt cache plus output.
+- **Retrieval relevance**: MRR on the tasks with ranked ground truth.
 
+Each agent sample runs one task twice: a baseline arm without GitCortex and a
+`gcx` arm with exactly one GitCortex call.
+
+## Enforced by the script
+
+| Rule | Value |
+|---|---|
+| Lanes | `retrieval`, `codex-graph-cli` (or declared substitute `agy-mcp`), `claude-code-mcp`, `graphify`, `codegraph` |
+| Suite | every task and repository commit of `tools/agent-bench/suite.toml` (35 tasks) |
+| Rounds, agent and competitor lanes | at least 3, at most 100 |
+| Rounds, retrieval | 1 (deterministic, no model) |
+| `QUALITY_MARGIN` | 0.05 |
+| Agent lanes, per task | mean `gcx` quality >= mean baseline quality - 0.05 |
+| Agent lanes, per task | `gcx >= baseline - 0.05` in a strict majority of rounds |
+| Agent lanes, per lane | mean `gcx` quality >= mean baseline quality (no margin) |
+| All lanes | every supported sample is `valid` |
+| Retrieval | no task loses quality or MRR against the baseline trace |
+| Competitor lanes | losses are recorded and do not fail the gate |
+
+It also checks checksums, the candidate commit, binary and source-tree hashes,
+package versions, a clean worktree and that each claim names valid tasks. See
+[R1-RELEASE-GATE.md](R1-RELEASE-GATE.md).
+
+### The margin does not yet apply to real runs
+
+`r1_normalize.py` marks an agent sample `valid` only when both arms ran without
+error, `gcx` quality is **not below** baseline quality and `gcx` quality is at
+least 0.5. The gate rejects every invalid sample. So one sample that is lower
+than its baseline by any amount fails the gate, and the margin and majority
+rules above cannot rescue it. Until the harness changes, plan for this stricter
+rule.
+
+## Checked by the reviewer
+
+The script does not check these.
+
+### Token guardrail
+
+In each agent lane, summed over all samples:
+
+- `gcx` uncached tokens <= **1.10** x baseline uncached tokens
+- `gcx` total tokens <= **1.10** x baseline total tokens
+
+```bash
+python3 -c 'import json,sys
+for f in sys.argv[1:]:
+    a = json.load(open(f))["aggregate"]
+    for k in ("uncached_tokens", "tokens"):
+        print(f, k, round(a["gcx_" + k] / a["baseline_" + k], 3))' \
+  tools/agent-bench/results/*-mcp.summary.json
 ```
-1. Build gcx for the release candidate.
-2. Run the sweep → real-report.html.            verify: scorecard renders, 5 langs
-3. Diff against the previous release's scorecard.
-   - A tool green→red in most languages = REGRESSION. Block release.
-4. Fix the offending tool (usually: cap output size, lower default depth,
-   return a summary instead of a full dump).
-5. Re-run the single repo for that tool's worst language.   verify: ratio recovered
-6. Re-run the full sweep before tagging.        verify: no new red cells
-```
 
-## Reading the verdict column
+For reference, v0.8.1 ([evidence](v0.8.1/README.md)):
 
-- **keep — net win** — geomean ≥ 1.15× across languages. Ship as-is.
-- **marginal** — between 0.9× and 1.15×. Watch; small wins, fixed-overhead bound.
-- **REDESIGN — loses to grep** — loses in most languages. The tool returns more
-  tokens than grep would cost. Fix before leaning on it in agent guidance.
+| Lane | Uncached ratio | Total ratio |
+|---|---|---|
+| `claude-code-mcp` | 0.65 | 0.90 |
+| `agy-mcp` | 1.02 | 0.92 |
 
-## Known structural costs
+A lane over the limit blocks the release, unless the maintainer accepts it in
+writing and the release notes state the number.
 
-- **Fixed MCP tax.** 15 tool schemas ride in every turn of the gcx arm. On small
-  repos and high-fan-out tools this overhead can exceed the savings. Shrinking
-  tool-schema size (terser descriptions, or a single dispatch tool) lifts every
-  cell at once.
-- **High-fan-out dumps lose.** `get_subgraph --depth 2` and `find_callers` on hub
-  symbols serialise huge result sets. Cap count, default to depth 1, summarise.
-- **Whole-repo questions reverse.** `find_unused_symbols` looks like a giant win
-  in the proxy and a loss in reality. Return a short ranked head, not the full list.
+### Reruns
+
+- Rerun a sample at most once, and only when an arm ended in a client, tool or
+  network error. A low quality score is not a reason.
+- Write the rerun to a new trace file, keep the original and name both in the
+  release report. The latest sample for a (task, round) is the one scored.
+
+### Retrieval baseline
+
+The retrieval trace of the latest published release. For 0.8.3 that is
+`tools/agent-bench/results/r1b-retrieval.jsonl` (v0.8.1).
+
+## Limits of this gate
+
+35 tasks, 3 rounds and one model per lane, with no significance test. Passing
+shows no observed regression on this suite. It does not show general
+non-inferiority, and it does not replace tests, security review or install
+checks.
+
+## Other gates
+
+`scripts/eval_release_gate.py` checks claims from the unforced and continuous
+lanes. It is not part of this release gate.
+
+## Record a run
+
+Archive each candidate run under `docs/benchmarks/v<version>/` with a README and
+`provenance.json`. State the commit of this file that was in force, the script
+result, the token ratios, every rerun and any accepted exception.
