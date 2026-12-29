@@ -42,8 +42,16 @@ jobs:
 
       # Builds all six crates from their packages before anything is uploaded:
       # a published version cannot be replaced, so fail while nothing is out.
+      # --allow-dirty: Cargo counts the gitignored viz bundle as uncommitted.
+      # The git status check keeps the protection for everything else.
       - name: Verify every package
-        run: cargo package --workspace --locked
+        run: |
+          changes="$(git status --porcelain)"
+          if [ -n "$changes" ]; then
+            printf 'uncommitted changes:\n%s\n' "$changes"
+            exit 1
+          fi
+          cargo package --workspace --locked --allow-dirty
 
       - name: Publish gitcortex-core
         run: cargo publish -p gitcortex-core
@@ -81,7 +89,8 @@ jobs:
 
       - name: Publish gitcortex-viz
         # --no-verify: built by "Verify every package"; do not rebuild after uploads began.
-        run: cargo publish -p gitcortex-viz --no-verify
+        # --allow-dirty: ships the gitignored viz bundle.
+        run: cargo publish -p gitcortex-viz --no-verify --allow-dirty
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
 

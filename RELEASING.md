@@ -231,8 +231,10 @@ Release, Homebrew, crates.io, npm, and PyPI publication.
 crate. It reads the `CARGO_REGISTRY_TOKEN` repository secret.
 
 Before the first upload it builds the viz bundle and runs
-`cargo package --workspace --locked`, which compiles every crate from its own
-package. CI runs the same command. `gitcortex-core` and `gitcortex-indexer` are
+`cargo package --workspace --locked --allow-dirty`, which compiles every crate from its own
+package. CI runs the same command. `--allow-dirty` is there because Cargo
+counts the gitignored viz bundle as uncommitted; the workflow checks
+`git status` itself first. `gitcortex-core` and `gitcortex-indexer` are
 verified again as they are published; the other four use `--no-verify` so that
 no KuzuDB build can fail after uploads have started.
 
@@ -252,7 +254,7 @@ cargo publish -p gitcortex-indexer
 cargo publish -p gitcortex-store
 sleep 30
 cargo publish -p gitcortex-mcp
-cargo publish -p gitcortex-viz
+cargo publish -p gitcortex-viz --allow-dirty   # ships the gitignored bundle
 sleep 30
 cargo publish -p gitcortex
 ```

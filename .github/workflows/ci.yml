@@ -335,7 +335,8 @@ jobs:
         with:
           name: viz-dist
           path: crates/gitcortex-viz/dist-viz/
-      - run: cargo package --workspace --locked
+      # --allow-dirty: Cargo counts the gitignored viz bundle as uncommitted.
+      - run: cargo package --workspace --locked --allow-dirty
 
   coverage:
     name: rust · coverage
