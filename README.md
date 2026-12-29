@@ -908,7 +908,7 @@ Contributions are welcome, bug reports, language-coverage improvements, new MCP 
 - **Conduct:** [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
 - **Pre-commit gate:** after cloning, install the hook once: `cp hooks/pre-commit .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit`. It auto-formats with `cargo fmt` (re-stages changed files) and runs `cargo clippy -D warnings` before every commit.
 - **Test your changes against real repos:** `scripts/lang-smoke.sh <git-url> <symbol>` clones a repo, indexes it, exercises every query + the MCP round-trip, and prints PASS/FAIL with metrics.
-- **Releasing:** [RELEASING.md](RELEASING.md).
+- **Releasing:** [RELEASING.md](RELEASING.md), including the [release policy, 1.0 criteria and non-goals](RELEASING.md#release-policy).
 
 Good first issues: add a `LanguageParser` for a new language, deepen an existing parser (see [the coverage matrix](#supported-languages)), or add an MCP tool.
 

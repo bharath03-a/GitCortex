@@ -19,7 +19,7 @@ The measurement engine is bash; you are the orchestrator + analyst.
   renders the scorecard.
 - `docs/benchmarks/real-report.py` — builds `real-report.html`, the
   **tool × language matrix**.
-- `docs/benchmarks/RELEASE-GATE.md` — the full method and the release loop.
+- `docs/benchmarks/historical-token-benchmark.md` — the full method and the release loop.
 
 You **do not** count tokens yourself. The headless `claude -p --output-format
 json` inside the harness returns exact usage; that is ground truth. Your job is

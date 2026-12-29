@@ -23,4 +23,4 @@ The agent will:
 Do not let it edit MCP code — it proposes fixes; apply them via the
 `add-mcp-tool` skill, then re-run this to confirm the fix worked.
 
-See `docs/benchmarks/RELEASE-GATE.md` for the full method.
+See `docs/benchmarks/historical-token-benchmark.md` for the full method.
