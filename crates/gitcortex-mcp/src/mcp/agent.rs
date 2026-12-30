@@ -16,6 +16,7 @@ use gitcortex_indexer::parser::MAX_BODY_BYTES;
 use serde::Serialize;
 
 use super::{
+    guidance::hint_is_redundant,
     helpers::{confidence_rank, is_test_file, sig_line},
     possible::{self, next_trim, PossibleMatch, Trim},
     search::SearchHit,
@@ -507,7 +508,7 @@ pub fn find_callers<S: GraphStore + ?Sized>(
         symbol: Some(target_summary),
         candidates: Vec::new(),
         evidence,
-        possible_matches: possible::from_hops("called_by", hidden, &target_file),
+        possible_matches: possible::from_hops("called_by", hidden, &target_file, total),
         coverage: Coverage {
             total,
             returned: 0,
@@ -672,6 +673,7 @@ pub fn get_subgraph<S: GraphStore + ?Sized>(
             &direct.edges,
             &code_nodes(&direct.nodes),
             direction,
+            direct_relations,
         )
     } else {
         Vec::new()
@@ -877,6 +879,7 @@ pub fn symbol_context<S: GraphStore + ?Sized>(
         });
     }
     mix.inferred_omitted = omitted_keys.difference(&seen).count();
+    let total = callers.len() + callees.len() + used_by.len();
     let possible_matches = if mix.inferred_omitted > 0 {
         let related: Vec<_> = graph
             .edges
@@ -888,7 +891,7 @@ pub fn symbol_context<S: GraphStore + ?Sized>(
             })
             .cloned()
             .collect();
-        possible::from_edges(&target, &related, &by_id, "both")
+        possible::from_edges(&target, &related, &by_id, "both", total)
     } else {
         Vec::new()
     };
@@ -897,7 +900,6 @@ pub fn symbol_context<S: GraphStore + ?Sized>(
         diversify_relation_evidence(bucket, &target_file);
     }
 
-    let total = callers.len() + callees.len() + used_by.len();
     for bucket in [&mut callers, &mut callees, &mut used_by] {
         bucket.truncate(options.limit);
     }
@@ -1257,7 +1259,7 @@ pub fn find_callees<S: GraphStore + ?Sized>(
         symbol: Some(to_candidate(&target)),
         candidates: Vec::new(),
         hops,
-        possible_matches: possible::from_hops("calls", hidden, &target_file),
+        possible_matches: possible::from_hops("calls", hidden, &target_file, total),
         coverage: Coverage {
             total,
             returned,
@@ -2249,6 +2251,9 @@ fn trim_envelope(
         .get("possible_matches")
         .and_then(|v| v.as_array())
         .map_or(0, Vec::len);
+    if possible > 0 && hint_is_redundant(data) && data.remove("next").is_some() {
+        return true;
+    }
     let has_body = data.contains_key("body");
     let mut pop = |key: &str| {
         data.get_mut(key)
@@ -2950,16 +2955,23 @@ mod tests {
                 "body": "x".repeat(200),
                 "evidence": rows(confirmed),
                 "possible_matches": rows(possible),
-                "coverage": {"total": confirmed},
+                "coverage": {"total": confirmed, "confidence_mix": {"inferred_omitted": possible}},
+                "index": {"state": "ready"},
+                "next": "check them in source",
+                "next_action": "verify in source",
             });
             let object = data.as_object_mut().unwrap();
             enforce_envelope_budget(object, MIN_BUDGET_TOKENS, 0);
             assert!(fits_byte_budget(object, MIN_BUDGET_TOKENS * 4, 0));
             let len = |key: &str| object[key].as_array().unwrap().len();
+            // The body and the repeated hint are gone before any row is.
+            let rows_cut = len("evidence") + len("possible_matches") < confirmed + possible;
+            assert!(!rows_cut || !(object.contains_key("body") || object.contains_key("next")));
+            assert!(object.contains_key("next_action"));
             (len("evidence"), len("possible_matches"))
         };
         assert_eq!(trimmed(2, 5), (2, 5));
-        assert_eq!(trimmed(5, 5), (5, 3));
+        assert_eq!(trimmed(5, 5), (5, 4));
         assert_eq!(trimmed(20, 5), (6, 3));
         assert_eq!(trimmed(0, 20).0, 0);
         assert!(trimmed(0, 20).1 > 3);

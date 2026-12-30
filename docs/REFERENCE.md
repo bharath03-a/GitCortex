@@ -1174,7 +1174,7 @@ While such matches are hidden, a response has:
 
 | Field | Description |
 |-------|-------------|
-| `possible_matches` | Up to 5 unverified rows: `relation` (`possible_called_by`, `possible_calls`, …), `qualified_name`, `file`, `line`, `hop`, and `is_test` for tests. Nearest first, production code before tests, spread over files. Fewer rows, or none, when the token budget is tight; a confirmed list longer than 5 rows can lose rows so that 3 of these stay |
+| `possible_matches` | Unverified rows, up to 5, or as many as bring a list of fewer than 5 confirmed rows to 10 in total: `relation` (`possible_called_by`, `possible_calls`, …), `qualified_name`, `file`, `line`, `hop`, and `is_test` for tests. Nearest first, production code before tests, spread over files. When the token budget is tight, `body` is left out first, then these rows; a confirmed list longer than 5 rows can lose rows so that 3 of these stay |
 | `coverage.confidence_mix.inferred_omitted` | How many name-only matches are hidden. For `get_subgraph` this also counts edges further from the symbol than the direct ones listed |
 | `evidence_complete` | `false` |
 

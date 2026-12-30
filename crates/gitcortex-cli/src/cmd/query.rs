@@ -430,6 +430,12 @@ pub fn run(cmd: QueryCmd) -> Result<()> {
     Ok(())
 }
 
+/// Printed by `println!` after the payload.
+const NEWLINE_BYTES: usize = 1;
+/// Field that only MCP answers carry. Leaving room for it (and so for the
+/// newline) lists the same possible matches here as over MCP.
+const MCP_ONLY_BYTES: usize = r#","graph_generation":0"#.len();
+
 fn format_indexed_json(
     mut data: serde_json::Value,
     index: &gitcortex_mcp::mcp::readiness::IndexReadiness,
@@ -441,8 +447,12 @@ fn format_indexed_json(
             index.state == "ready" && !gitcortex_mcp::mcp::guidance::hides_inferred(object);
         object.insert("evidence_complete".to_owned(), json!(complete));
         if let Some(budget) = budget_tokens {
-            // Account for the trailing newline printed by `println!`.
-            gitcortex_mcp::mcp::agent::enforce_envelope_budget(object, budget, 1);
+            let framing = if object.contains_key("possible_matches") {
+                MCP_ONLY_BYTES
+            } else {
+                NEWLINE_BYTES
+            };
+            gitcortex_mcp::mcp::agent::enforce_envelope_budget(object, budget, framing);
         }
     }
     data.to_string()
@@ -745,6 +755,38 @@ mod tests {
             unindexed_files: Vec::new(),
             next_action: "Verify source and tests; ignored, oversized, unsupported, and dynamic code can be absent from the static graph.".to_owned(),
             only_uncommitted_edits: false,
+        }
+    }
+
+    #[test]
+    fn possible_matches_are_the_same_as_in_an_mcp_answer() {
+        const BUDGET_TOKENS: usize = 600;
+        let index = sample_index("ready");
+        let rows: Vec<_> = (0..10)
+            .map(|i| json!({"relation": "possible_called_by", "qualified_name": format!("m::f{i}"), "file": "src/adapters/collections.rs", "line": i, "hop": 1}))
+            .collect();
+        for pad in 0..150 {
+            let raw = json!({
+                "answer": "x".repeat(700 + pad),
+                "evidence": [],
+                "possible_matches": rows,
+                "coverage": {"total": 0, "confidence_mix": {"inferred_omitted": 10}},
+                "next_action": "Verify in source.",
+            });
+            let mut mcp = raw.as_object().unwrap().clone();
+            mcp.insert("index".to_owned(), json!(index));
+            mcp.insert("evidence_complete".to_owned(), json!(false));
+            mcp.insert("graph_generation".to_owned(), json!(0));
+            mcp.insert("next".to_owned(), json!("Check them in source."));
+            gitcortex_mcp::mcp::agent::enforce_envelope_budget(&mut mcp, BUDGET_TOKENS, 0);
+
+            let cli = format_indexed_json(raw, &index, Some(BUDGET_TOKENS));
+            let cli: serde_json::Value = serde_json::from_str(&cli).unwrap();
+            assert!(cli["possible_matches"].as_array().unwrap().len() < 10);
+            assert_eq!(
+                cli["possible_matches"], mcp["possible_matches"],
+                "pad={pad}"
+            );
         }
     }
 

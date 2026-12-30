@@ -117,6 +117,15 @@ pub fn hides_inferred(data: &serde_json::Map<String, serde_json::Value>) -> bool
         || data.get("inferred_excluded").and_then(|v| v.as_bool()) == Some(true)
 }
 
+/// Whether the `next` hint only repeats `next_action`: it then speaks of hidden
+/// matches, not of a stale index.
+pub(super) fn hint_is_redundant(data: &serde_json::Map<String, serde_json::Value>) -> bool {
+    let state = data.get("index").and_then(|index| index.get("state"));
+    omitted_inferred(data) > 0
+        && data.contains_key("next_action")
+        && matches!(state.and_then(|v| v.as_str()), Some("ready" | "unverified"))
+}
+
 /// Whether a tool's structured payload represents an empty search/query result.
 pub fn is_empty_result(data: &serde_json::Map<String, serde_json::Value>) -> bool {
     if omitted_inferred(data) > 0 {
@@ -176,6 +185,7 @@ pub fn teaching_hint(
         ));
     }
     let hidden = omitted_inferred(data);
+    // Keep in step with `hint_is_redundant`.
     if hidden > 0 {
         return Some(format!(
             "{hidden} name-only match(es) are not confirmed: check them in source, or include all with include_inferred=true."

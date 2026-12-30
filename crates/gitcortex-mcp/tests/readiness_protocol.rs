@@ -516,3 +516,111 @@ async fn protocol_get_subgraph_include_inferred_reaches_both_tool_modes() {
         service.cancel().await.unwrap();
     }
 }
+
+/// A target with a long body, two confirmed relations and callers known by
+/// name only, one per file, in paths long enough to fill the answer.
+fn many_hidden_callers(root: &Path) {
+    let lines: String = (0..30)
+        .map(|i| format!("        value_{i} = state + {i}\n"))
+        .collect();
+    let target = format!(
+        "class Reader:\n    def fill(self):\n        return 1\n\n    def peek(self):\n        state = self.fill()\n{lines}        return state\n"
+    );
+    std::fs::write(root.join("reader.py"), target).unwrap();
+    let dir = root.join("library/internal/adapters/collections");
+    std::fs::create_dir_all(&dir).unwrap();
+    for i in 0..14 {
+        std::fs::write(
+            dir.join(format!("adapter_{i:02}.py")),
+            format!("def read_collection_{i:02}(source):\n    return source.peek()\n"),
+        )
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn protocol_gives_optional_content_room_to_possible_matches() {
+    let _kuzu_guard = KUZU_LOCK.lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    git(root, &["init", "-b", "main"]);
+    git(root, &["config", "user.name", "Test"]);
+    git(root, &["config", "user.email", "t@t"]);
+    many_hidden_callers(root);
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-m", "start"]);
+    let (diff, sha) = gitcortex_indexer::IncrementalIndexer::new(root)
+        .unwrap()
+        .run(None)
+        .unwrap();
+    let mut store = KuzuGraphStore::open(root).unwrap();
+    store.apply_diff("main", &diff).unwrap();
+    store.set_last_indexed_sha("main", &sha).unwrap();
+    store
+        .set_index_derivation_version("main", gitcortex_indexer::INDEX_DERIVATION_VERSION)
+        .unwrap();
+    drop(store);
+
+    let server = GitCortexServer::new_with_mode(root, true).unwrap();
+    let (server_io, client_io) = tokio::io::duplex(65536);
+    let task = tokio::spawn(async move { server.serve(server_io).await.unwrap() });
+    let client = ().serve(client_io).await.unwrap();
+    let service = task.await.unwrap();
+
+    for (action, params, confirmed_keys, budget_bytes, at_least) in [
+        (
+            "get_subgraph",
+            json!({"seed_name": "Reader.peek"}),
+            ["evidence"].as_slice(),
+            3200,
+            6,
+        ),
+        (
+            "symbol_context",
+            json!({"name": "Reader.peek"}),
+            ["callers", "callees", "used_by"].as_slice(),
+            3200,
+            6,
+        ),
+        (
+            "find_callers",
+            json!({"function_name": "Reader.peek"}),
+            ["evidence"].as_slice(),
+            2400,
+            5,
+        ),
+        (
+            "pre_edit_impact",
+            json!({"function_name": "Reader.peek", "depth": 2}),
+            ["evidence"].as_slice(),
+            2400,
+            5,
+        ),
+    ] {
+        let arguments = json!({"action": action, "params": params});
+        let request = CallToolRequestParams::new("gcx")
+            .with_arguments(arguments.as_object().unwrap().clone());
+        let data = client.call_tool(request).await.unwrap();
+        let data = data.structured_content.expect("structured_content");
+
+        let len = |key: &str| data[key].as_array().map_or(0, Vec::len);
+        let shown = len("possible_matches");
+        assert!(shown >= at_least, "{action} shows {shown}: {data}");
+        let rows = data["possible_matches"].as_array().unwrap();
+        assert!(rows
+            .iter()
+            .all(|row| row["relation"] == "possible_called_by"));
+        let files: std::collections::HashSet<_> =
+            rows.iter().map(|row| row["file"].to_string()).collect();
+        assert_eq!(files.len(), shown, "{action}: one row per file first");
+
+        let coverage = &data["coverage"];
+        let confirmed: usize = confirmed_keys.iter().map(|key| len(key)).sum();
+        assert_eq!(coverage["returned"], confirmed, "{action}: {data}");
+        assert_eq!(coverage["truncated"], false, "{action}: {data}");
+        assert_eq!(data["evidence_complete"], false, "{action}: {data}");
+        assert!(data.to_string().len() <= budget_bytes, "{action}: {data}");
+    }
+    client.cancel().await.unwrap();
+    service.cancel().await.unwrap();
+}

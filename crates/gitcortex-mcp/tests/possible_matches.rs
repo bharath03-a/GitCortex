@@ -94,7 +94,7 @@ fn callers_show_possible_matches_apart_from_confirmed_ones() {
     assert!(r.answer.contains("14 possible"), "{}", r.answer);
     assert!(r.next_action.unwrap().contains("include_inferred"));
 
-    assert_eq!(r.possible_matches.len(), 5);
+    assert_eq!(r.possible_matches.len(), 10);
     assert!(r
         .possible_matches
         .iter()
@@ -160,7 +160,8 @@ fn every_surface_separates_confirmed_from_possible() {
         &sub.possible_matches,
         &callees.possible_matches,
     ] {
-        assert_eq!(rows.len(), 5, "{rows:?}");
+        // Three confirmed rows leave seven places.
+        assert_eq!(rows.len(), 7, "{rows:?}");
         assert!(rows
             .iter()
             .all(|m| m.relation == "possible_calls" && m.file == "pkg/noise.py"));
