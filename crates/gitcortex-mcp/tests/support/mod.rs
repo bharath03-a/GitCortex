@@ -2,6 +2,7 @@
 #![allow(dead_code)]
 use gitcortex_core::{graph::Node, store::GraphStore};
 use gitcortex_indexer::IncrementalIndexer;
+use gitcortex_mcp::mcp::unindexed;
 use gitcortex_store::{branch::storage_repo_id, kuzu::KuzuGraphStore};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -127,6 +128,7 @@ pub fn index_hook_path(repo: &TestRepo, store: &mut KuzuGraphStore, branch: &str
     assert!(!store.working_tree_dirty(branch).unwrap());
     let (diff, head) = IncrementalIndexer::new(repo.root())
         .unwrap()
+        .with_retries(unindexed::retries(store, branch).unwrap())
         .run_committed(sha.as_deref())
         .unwrap();
     if sha.is_none() {
@@ -137,6 +139,7 @@ pub fn index_hook_path(repo: &TestRepo, store: &mut KuzuGraphStore, branch: &str
     if !diff.is_empty() {
         store.set_working_tree_dirty(branch, true).unwrap();
         store.apply_diff(branch, &diff).unwrap();
+        unindexed::record(store, branch, &diff, sha.is_none()).unwrap();
         store.set_last_indexed_sha(branch, &head).unwrap();
         store.set_working_tree_dirty(branch, false).unwrap();
     } else {

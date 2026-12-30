@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use gitcortex_core::{schema::NodeKind, store::GraphStore};
-use gitcortex_mcp::mcp::{centrality, clustering, search, tour, wiki};
+use gitcortex_mcp::mcp::{centrality, clustering, search, tour, unindexed::lines, wiki};
 use gitcortex_store::kuzu::KuzuGraphStore;
 use serde_json::json;
 
@@ -41,15 +41,18 @@ pub fn run(cmd: QueryCmd) -> Result<()> {
         || ((index.state == "unverified" || outdated) && matches!(cmd, QueryCmd::FindUnused { .. }))
     {
         anyhow::bail!(
-            "index {state} on branch '{}': {}",
+            "index {state} on branch '{}': {}{}",
             index.branch,
-            index.next_action
+            index.next_action,
+            lines(&index.unindexed_files)
         );
     }
     if index.state != "ready" {
         eprintln!(
-            "index {state} on branch '{}': {}",
-            index.branch, index.next_action
+            "index {state} on branch '{}': {}{}",
+            index.branch,
+            index.next_action,
+            lines(&index.unindexed_files)
         );
     }
 
@@ -713,6 +716,7 @@ mod tests {
             indexed_revision: Some("227381db0ee83dfa4341f1e27ff9617c0f5ad992".to_owned()),
             working_tree_verified: state == "ready",
             reason: None,
+            unindexed_files: Vec::new(),
             next_action: "Verify source and tests; ignored, oversized, unsupported, and dynamic code can be absent from the static graph.".to_owned(),
             only_uncommitted_edits: false,
         }

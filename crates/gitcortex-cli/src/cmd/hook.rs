@@ -3,7 +3,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use gitcortex_core::store::GraphStore;
 use gitcortex_indexer::{IncrementalIndexer, INDEX_DERIVATION_VERSION};
-use gitcortex_mcp::mcp::branch_gc::{prune_stale_branches, GitKeepState};
+use gitcortex_mcp::mcp::{
+    branch_gc::{prune_stale_branches, GitKeepState},
+    unindexed,
+};
 use gitcortex_store::{branch as store_branch, kuzu::KuzuGraphStore, meta};
 
 use crate::cmd::{auto_compact, export, init::helpers::repo_root, serve_lock};
@@ -128,9 +131,13 @@ fn index_head(repo_root: &std::path::Path, branch_switch: bool) -> Result<()> {
         !gitcortex_mcp::mcp::ignore_rules::indexed_rules_match(repo_root, &branch, rules)
             .unwrap_or(false)
     });
-    let indexer = IncrementalIndexer::new(repo_root).context("failed to create indexer")?;
+    let retries = unindexed::retries(&store, &branch).ok();
+    let list_damaged = retries.is_none();
+    let indexer = IncrementalIndexer::new(repo_root)
+        .context("failed to create indexer")?
+        .with_retries(retries.unwrap_or_default());
     // The overlay may have replaced files outside the commit diff.
-    let from_scratch = dirty_overlay || rules_mismatch || last_sha.is_none();
+    let from_scratch = dirty_overlay || rules_mismatch || last_sha.is_none() || list_damaged;
 
     let (mut diff, head_sha) = indexer
         .run_committed(if from_scratch {
@@ -165,6 +172,7 @@ fn index_head(repo_root: &std::path::Path, branch_switch: bool) -> Result<()> {
         &branch,
         rules_before.as_ref(),
     )?;
+    unindexed::record(&mut store, &branch, &diff, from_scratch)?;
     store
         .set_last_indexed_sha(&branch, &head_sha)
         .context("failed to persist sha")?;
@@ -175,6 +183,9 @@ fn index_head(repo_root: &std::path::Path, branch_switch: bool) -> Result<()> {
     let elapsed = t0.elapsed().as_millis();
     if diff.is_empty() {
         eprintln!("gcx  [{branch}]  (no changes)  ({elapsed}ms)");
+        if let Some(missing) = unindexed::summary(&store, &branch)? {
+            eprintln!("gcx  {missing}");
+        }
         tracing::debug!(elapsed_ms = elapsed, "no changes");
         return Ok(());
     }
@@ -186,6 +197,10 @@ fn index_head(repo_root: &std::path::Path, branch_switch: bool) -> Result<()> {
     eprintln!(
         "gcx  [{branch}]  +{added_n} nodes  +{added_e} edges  -{removed} files  ({elapsed}ms)"
     );
+
+    if let Some(missing) = unindexed::summary(&store, &branch)? {
+        eprintln!("gcx  {missing}");
+    }
 
     tracing::info!(
         branch,

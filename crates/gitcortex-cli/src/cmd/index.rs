@@ -37,7 +37,7 @@ fn index_branch(root: &std::path::Path, branch: &str) -> Result<()> {
         .with_context(|| missing_branch_message(root, branch))?;
     let mut store = KuzuGraphStore::open(root).with_context(|| {
         format!(
-            "could not open the graph to index branch {branch} (a running MCP session can index it: call any tool with branch \"{branch}\")"
+            "could not open the graph to index branch {branch} (a running MCP session can index it: call any tool with branch \"{branch}\"; to try missing files again, close MCP sessions first)"
         )
     })?;
     let outcome = apply_tree_index(root, &mut store, branch, &sha)?;
@@ -53,6 +53,13 @@ fn index_branch(root: &std::path::Path, branch: &str) -> Result<()> {
             "Indexed {branch} at {}: {nodes} nodes, {edges} edges",
             outcome.sha
         );
+    }
+    print_missing(&store, branch)
+}
+
+fn print_missing(store: &KuzuGraphStore, key: &str) -> Result<()> {
+    if let Some(missing) = gitcortex_mcp::mcp::unindexed::summary(store, key)? {
+        eprintln!("{missing}");
     }
     Ok(())
 }
@@ -73,5 +80,5 @@ fn index_commit(root: &std::path::Path, rev: &str) -> Result<()> {
         ""
     };
     println!("Indexed commit {sha}{state}");
-    Ok(())
+    print_missing(&store, &sha)
 }

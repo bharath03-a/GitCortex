@@ -14,6 +14,7 @@ pub(crate) mod helpers;
 pub mod ignore_rules;
 pub mod impact;
 pub(crate) mod index_memo;
+pub mod inert;
 pub(crate) mod maintenance;
 
 pub(crate) mod params;
@@ -25,6 +26,7 @@ pub mod server;
 pub mod subgraph;
 pub mod tools;
 pub mod tour;
+pub mod unindexed;
 pub(crate) mod watcher;
 pub mod wiki;
 

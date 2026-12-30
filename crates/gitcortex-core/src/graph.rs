@@ -196,6 +196,15 @@ impl Edge {
 
 // ── Graph diff ────────────────────────────────────────────────────────────────
 
+/// A source in scope of the index whose content could not be indexed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnindexedFile {
+    pub path: PathBuf,
+    pub reason: String,
+    /// Whether another try can succeed although the file did not change.
+    pub retry: bool,
+}
+
 /// Incremental change set produced by the indexer after each commit.
 /// Applying a `GraphDiff` to the store brings the persisted graph up to date.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -205,6 +214,10 @@ pub struct GraphDiff {
     /// `None` records that the source was absent when the batch was read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_hashes: Vec<(PathBuf, Option<String>)>,
+    /// Sources this run had to leave out. They have no entry in
+    /// `source_hashes`, and their old nodes are removed like in a full rebuild.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unindexed_files: Vec<UnindexedFile>,
     pub added_nodes: Vec<Node>,
     /// Nodes with stable identity present in both snapshots but changed content
     /// or metadata. Values are the destination-snapshot versions.
@@ -242,7 +255,8 @@ pub struct GraphDiff {
 
 impl GraphDiff {
     pub fn is_empty(&self) -> bool {
-        self.added_nodes.is_empty()
+        self.unindexed_files.is_empty()
+            && self.added_nodes.is_empty()
             && self.modified_nodes.is_empty()
             && self.removed_node_ids.is_empty()
             && self.removed_files.is_empty()
@@ -263,6 +277,7 @@ impl GraphDiff {
     /// store write.
     pub fn merge(&mut self, other: GraphDiff) {
         self.source_hashes.extend(other.source_hashes);
+        self.unindexed_files.extend(other.unindexed_files);
         self.added_nodes.extend(other.added_nodes);
         self.modified_nodes.extend(other.modified_nodes);
         self.removed_node_ids.extend(other.removed_node_ids);

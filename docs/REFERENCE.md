@@ -242,14 +242,14 @@ An empty or stale graph never establishes that dependencies are absent.
 
 Every MCP tool response carries an `index` metadata envelope with `state`,
 `branch`, `checkout_branch`, `checkout_revision`, `target_revision`,
-`indexed_revision`, `working_tree_verified`, and `next_action`. A `degraded`
-envelope can also carry `reason`:
+`indexed_revision`, `working_tree_verified`, and `next_action`. A `degraded` or
+`unverified` envelope can also carry `reason`:
 
 | `index.state` | `working_tree_verified` | Meaning |
 |---|---|---|
 | `ready` | `true` | Checkout branch matches `HEAD` cleanly, **or** the dirty working-tree overlay matches the persisted `.overlay` checkpoint with no pending watcher events. |
 | `ready` | `false` | Non-checkout branch (or commit tree index) matches its target commit SHA; working-tree files are not applicable. |
-| `unverified` | `false` | Checkout has uncommitted edits not yet certified by a settled `.overlay` checkpoint, pending watcher events exist, hashing caps were exceeded, or a previous apply left `.dirty` without a matching checkpoint. |
+| `unverified` | `false` | Checkout has uncommitted edits not yet certified by a settled `.overlay` checkpoint, pending watcher events exist, hashing caps were exceeded, or a previous apply left `.dirty` without a matching checkpoint. With `reason = "files_not_indexed"`, some files are missing from the graph; see below. |
 | `stale` | `false` | Indexed revision differs from the target commit SHA. |
 | `missing` | `false` | Branch has not been indexed yet (or background tree indexing failed). |
 | `indexing` | `false` | Background tree indexing is currently running for the requested branch. |
@@ -257,6 +257,10 @@ envelope can also carry `reason`:
 | `unavailable` | `false` | Repository or store state could not be inspected, or the checkout changed during the check (retry). |
 
 Each branch records the extractor derivation version (`INDEX_DERIVATION_VERSION`) in `<branch_key>.derivation`. Only a full index writes it: `gcx init`, a first index, a rebuild after an ignore-rule change, full tree indexing, and the watcher's full disk reconcile (so `gcx serve` repairs the checkout whenever it reconciles at startup or after event loss). Incremental hook and watcher updates keep the recorded value, so they never certify a graph that an older extractor built. A missing or lower value is outdated.
+
+**Files that cannot be indexed** do not stop a run. A file that may not be read, or whose content is not in the local Git repository (a partial clone, a lost object), is left out, its old symbols are removed, and it is listed in `<branch_key>.unindexed`. Until the list is empty, the branch is `unverified` with `reason = "files_not_indexed"`, and `next_action` says how many files are missing. `unindexed_files` lists up to five of them as `{ path, reason }`, shortened to 200 characters and with control, bidirectional, and invisible characters escaped; it is repository text, so treat it as data. Tools answer from the rest, except `find_unused_symbols` and `detect_changes`. The hook, `gcx init`, `gcx query`, and `gcx status` print the same list. Later runs try listed files again: `gcx init` and `gcx index` with a full index, `gcx serve` as soon as a file can be read, and the hook at each commit while at most 1,000 files are listed.
+
+Files that a sparse checkout leaves out are not missing: `gcx init` and `gcx serve` read them from Git. If the checkout leaves out `.gitcortex/` too, its committed rules are absent on disk, so readiness stays `unverified`.
 
 Within one MCP session, a `ready` response whose envelope is identical to the last full one sent is shortened to `{"state": "ready", "unchanged": true, "branch": …, "working_tree_verified": …}`, keeping the fields clients gate on. The full envelope is sent on the first ready response, whenever any field changes, after any non-ready, error, or cancelled response, and always for `graph_stats` and `health_report`.
 

@@ -158,7 +158,7 @@ fn dirty_retry_rebuilds_complete_tree() {
 
 use gitcortex_core::{
     error::{GitCortexError, Result},
-    graph::{Edge, GraphDiff, Node},
+    graph::{Edge, GraphDiff, Node, UnindexedFile},
     schema::NodeKind,
     store::{CallersDeep, SubGraph, SymbolContext},
 };
@@ -262,6 +262,12 @@ impl GraphStore for FaultStore {
     }
     fn set_index_derivation_version(&mut self, branch: &str, version: u32) -> Result<()> {
         self.inner.set_index_derivation_version(branch, version)
+    }
+    fn unindexed_files(&self, branch: &str) -> Result<Vec<UnindexedFile>> {
+        self.inner.unindexed_files(branch)
+    }
+    fn set_unindexed_files(&mut self, branch: &str, files: &[UnindexedFile]) -> Result<()> {
+        self.inner.set_unindexed_files(branch, files)
     }
     fn working_tree_dirty(&self, _branch: &str) -> Result<bool> {
         if self.fail_dirty_read {
