@@ -53,7 +53,7 @@ brew install bharath03-a/tap/gitcortex
 
 ### Cargo (source)
 
-> **`cargo install gitcortex` does not build for 0.7.5, 0.8.0 and 0.8.1.** It is fixed from 0.8.3. Until then use Homebrew or npm.
+> **`cargo install gitcortex` does not build for 0.7.5, 0.8.0 and 0.8.1.** It is fixed from 0.8.3. For those versions use Homebrew or npm.
 
 ```bash
 cargo install gitcortex
@@ -255,7 +255,7 @@ Every MCP tool response carries an `index` metadata envelope with `state`,
 | `stale` | `false` | Indexed revision differs from the target commit SHA. |
 | `missing` | `false` | Branch has not been indexed yet (or background tree indexing failed). |
 | `indexing` | `false` | Background tree indexing is currently running for the requested branch. |
-| `degraded` | `false` | Live file watcher is unhealthy or reconciling after an error (no `reason`), **or** `reason = "index_derivation_outdated"`: the graph was built by an older extractor, as every store from gcx 0.8.1 or earlier was, and can hold wrong edges. Run `gcx init` on the checkout; a non-checkout branch is rebuilt by a background tree job (or `gcx index --branch`). Reported after `unavailable`, `missing`, and `stale` (a stale graph is refused even when outdated), and before `unverified`. Unlike other `degraded` states, tools still answer, as for `unverified`: responses carry `evidence_complete: false` and a `warning`, and `find_unused_symbols` and `detect_changes` are refused. `gcx query` prints the warning to stderr and answers; `gcx status` exits 3 and `gcx doctor` reports it. |
+| `degraded` | `false` | Live file watcher is unhealthy or reconciling after an error (no `reason`), **or** `reason = "index_derivation_outdated"`: the graph was built by an older extractor, as every store from gcx 0.8.1 or earlier was, and can hold wrong edges. Run `gcx init` on the checkout; a non-checkout branch is rebuilt by a background tree job (or `gcx index --branch`). Reported after `unavailable`, `missing`, and `stale` (a stale graph is refused even when outdated), and before `unverified`. Unlike other `degraded` states, tools still answer, as for `unverified`: responses carry `evidence_complete: false` and a `warning`, and `find_unused_symbols`, `detect_changes`, `blast_radius`, `review_cross_branch`, and scoped `gcx export` and `gcx viz` without `--allow-stale` are refused. `gcx query` prints the warning to stderr and answers, except `find-unused`, which is refused; `gcx status` exits 3 and `gcx doctor` reports it. |
 | `unavailable` | `false` | Repository or store state could not be inspected, or the checkout changed during the check (retry). |
 
 Each branch records the extractor derivation version (`INDEX_DERIVATION_VERSION`) in `<branch_key>.derivation`. Only a full index writes it: `gcx init`, a first index, a rebuild after an ignore-rule change, full tree indexing, and the watcher's full disk reconcile (so `gcx serve` repairs the checkout whenever it reconciles at startup or after event loss). Incremental hook and watcher updates keep the recorded value, so they never certify a graph that an older extractor built. A missing or lower value is outdated.
@@ -649,7 +649,7 @@ unauthorized input; `3` a snapshot is not indexed (with `--format json` the
 
 **Output (`state = "not_ready"`):** `missing` lists the unindexed commits,
 `index.{base,head_a,head_b}` carries each snapshot's readiness (`missing`,
-`stale`, `unverified`, `unavailable`), and `next_action` says to stop active
+`stale`, `degraded`, `unverified`, `unavailable`), and `next_action` says to stop active
 sessions, index them from the CLI, then rerun the CLI review or reconnect and
 retry the MCP tool. The `next_action` of each snapshot that is not ready points
 to those steps.
@@ -685,7 +685,7 @@ gcx viz [OPTIONS]
 | `--port <PORT>` | `5678` | HTTP port for `web` mode (if occupied, `gcx viz` reports the port and suggests `gcx viz --port <free-port>`) |
 | `--allow-stale` | false | Visualise a graph that would otherwise be refused (warns on stderr; `web` also records the state in its API) |
 
-**Readiness:** `gcx viz` refuses a graph that is `missing`, `stale`, `unverified`, or `unavailable`, and names the recovery command. There is one exception: when uncommitted source edits are the only difference from `HEAD`, `web` mode opens with a warning that says whether the graph includes them. If anything else is also wrong, or a check cannot be completed, the refusal stands. Static formats are always refused unless the graph is `ready`, because the files outlive the session. For `gcx viz`, `ready` means the graph matches `HEAD`.
+**Readiness:** `gcx viz` refuses a graph that is `missing`, `stale`, `degraded`, `unverified`, or `unavailable`, and names the recovery command. There is one exception: when uncommitted source edits are the only difference from `HEAD`, `web` mode opens with a warning that says whether the graph includes them. If anything else is also wrong, or a check cannot be completed, the refusal stands. Static formats are always refused unless the graph is `ready`, because the files outlive the session. For `gcx viz`, `ready` means the graph matches `HEAD`.
 
 `gcx serve` indexes uncommitted edits. While those exact edits are still in the working tree, `web` mode opens with a warning that the graph includes them, and static formats are refused. If the files have changed since, or `gcx init` indexed the edits, the graph can match neither `HEAD` nor the working tree, so `gcx viz` refuses it. Commit or revert the edits and run `gcx init`, or pass `--allow-stale`.
 
