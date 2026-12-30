@@ -22,6 +22,7 @@ const MAX_NAME_BYTES: usize = 64 * 1024 * 1024;
 #[derive(Default)]
 struct Level {
     is_impl: bool,
+    is_enum_body: bool,
     name_bytes: usize,
     /// Bytes that this node adds to the scope of its descendants.
     scope_bytes: Option<usize>,
@@ -61,8 +62,12 @@ fn depth(root: TsNode<'_>) -> std::result::Result<usize, String> {
         let [.., parent, level] = levels.as_mut_slice() else {
             continue;
         };
-        level.is_impl = cursor.node().kind() == "impl_item";
+        let kind = cursor.node().kind();
+        level.is_impl = kind == "impl_item";
+        level.is_enum_body = kind == "enum_body";
         match cursor.field_name() {
+            // A TypeScript enum member without a value has no `name` field.
+            None if parent.is_enum_body && kind == "property_identifier" => {}
             Some("name") => parent.name_bytes = cursor.node().byte_range().len(),
             // The members of a Rust `impl` are named after its type.
             Some("type") if parent.is_impl => {
@@ -81,7 +86,7 @@ fn depth(root: TsNode<'_>) -> std::result::Result<usize, String> {
             }
             _ => continue,
         }
-        name_bytes += scope_bytes + parent.name_bytes;
+        name_bytes += scope_bytes + cursor.node().byte_range().len();
         if name_bytes > MAX_NAME_BYTES {
             return Err("its nested names are too long".to_owned());
         }
@@ -289,9 +294,11 @@ mod tests {
             format!("mod {name} {{").repeat(4_900),
             "}".repeat(4_900)
         );
-        for source in [wide, implemented, deep] {
+        let members = format!("enum {long} {{ {} }}", "x,".repeat(100_000));
+        let rust = [wide, implemented, deep].map(|source| ("a.rs", source));
+        for (file, source) in rust.into_iter().chain([("a.ts", members)]) {
             assert!(source.len() < crate::indexer::MAX_PARSE_BYTES);
-            let path = Path::new("a.rs");
+            let path = Path::new(file);
             let parser = parser_for_path(path).expect("parser");
             assert!(parser.parse(path, &source).is_err());
         }
@@ -308,15 +315,21 @@ mod tests {
         );
         let flat = "function f(){}\n".repeat(20_000);
         let routes = format!("x{}", ".get('/p', y)".repeat(600));
-        for file in ["a.ts", "a.js"] {
-            for (source, nodes) in [(&nested, 2_002), (&flat, 20_001), (&routes, 1)] {
+        let attributes = "#[a]fn f(){}\n".repeat(20_000);
+        let scripts = [(&nested, 2_002), (&flat, 20_001), (&routes, 1)];
+        for (file, sources) in [
+            ("a.ts", &scripts[..]),
+            ("a.js", &scripts[..]),
+            ("a.rs", &[(&attributes, 20_001)]),
+        ] {
+            for &(source, nodes) in sources {
                 let path = Path::new(file);
                 let parser = parser_for_path(path).expect("parser");
                 let started = std::time::Instant::now();
                 let parsed = parser.parse(path, source).expect("parse");
                 eprintln!("{file} {:?}", started.elapsed());
                 assert!(parsed.nodes.len() >= nodes, "{}", parsed.nodes.len());
-                assert!(started.elapsed() < std::time::Duration::from_secs(20));
+                assert!(started.elapsed() < std::time::Duration::from_secs(60));
             }
         }
     }

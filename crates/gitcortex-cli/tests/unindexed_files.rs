@@ -11,7 +11,11 @@ fn write(f: &Fixture, rel: &str, text: &str) {
 }
 
 fn commit(f: &Fixture, message: &str) {
-    f.git(&["add", "--sparse", "-A"]);
+    commit_only(f, "-A", message);
+}
+
+fn commit_only(f: &Fixture, added: &str, message: &str) {
+    f.git(&["add", "--sparse", added]);
     f.git(&[
         "-c",
         "user.name=Test",
@@ -65,10 +69,10 @@ fn init_in_a_sparse_checkout_indexes_what_is_not_checked_out() {
 fn a_blob_missing_from_git_does_not_stop_later_commits() {
     let f = Fixture::new();
     f.init();
-    write(&f, "gone.rs", "pub fn gone() { greet(); }\n");
+    write(&f, "part/gone.rs", "pub fn gone() { greet(); }\n");
     write(&f, "first.rs", "pub fn first() {}\n");
     commit(&f, "with gone");
-    let blob = f.git(&["rev-parse", "HEAD:gone.rs"]);
+    let blob = f.git(&["rev-parse", "HEAD:part/gone.rs"]);
     let object = f
         .repo
         .path()
@@ -89,14 +93,15 @@ fn a_blob_missing_from_git_does_not_stop_later_commits() {
     assert!(!unused.status.success(), "{}", message(&unused));
 
     write(&f, "second.rs", "pub fn second() {}\n");
-    commit(&f, "second");
+    commit_only(&f, "second.rs", "second");
+    assert!(!object.exists());
     let second = hook(&f);
     assert!(second.contains("-2 files"), "{second}");
     assert!(lookup(&f, "second").contains("second.rs"));
 
     std::fs::rename(&aside, &object).unwrap();
     write(&f, "third.rs", "pub fn third() {}\n");
-    commit(&f, "third");
+    commit_only(&f, "third.rs", "third");
     hook(&f);
     let names = ["gone", "greet", "first", "second", "third"];
     let caught_up = answers(&f, &names);
@@ -110,34 +115,93 @@ fn a_blob_missing_from_git_does_not_stop_later_commits() {
     assert_eq!(caught_up, answers(&f, &names));
 }
 
-#[test]
-fn indexing_another_branch_names_a_missing_file_and_tries_it_again() {
-    let f = Fixture::new();
-    f.init();
-    f.git(&["checkout", "-b", "other"]);
-    write(&f, "gone.rs", "pub fn gone() {}\n");
-    commit(&f, "with gone");
-    let blob = f.git(&["rev-parse", "HEAD:gone.rs"]);
-    f.git(&["checkout", "main"]);
+/// Index `args` while the blobs of `count` files are missing from Git, bring
+/// them back, run the `advised` command, and return what it prints.
+fn follow_advice(f: &Fixture, count: usize, args: &[&str], advised: &[&str]) -> String {
     let objects = f.repo.path().join(".git/objects");
-    let object = objects.join(&blob[..2]).join(&blob[2..]);
     let aside = f.data.path().join("aside");
-    std::fs::rename(&object, &aside).unwrap();
-    let index = || {
-        let out = f.run(&["index", "--branch", "other"]);
-        assert!(out.status.success(), "{}", message(&out));
-        message(&out)
+    std::fs::create_dir_all(&aside).unwrap();
+    let blobs: Vec<String> = f
+        .git(&["ls-tree", "-r", "other"])
+        .lines()
+        .filter(|line| line.contains("gone_"))
+        .map(|line| line.split_whitespace().nth(2).unwrap().to_owned())
+        .collect();
+    assert_eq!(blobs.len(), count);
+    let object = |blob: &str| objects.join(&blob[..2]).join(&blob[2..]);
+    for blob in &blobs {
+        std::fs::rename(object(blob), aside.join(blob)).unwrap();
+    }
+    let out = f.run(args);
+    assert!(out.status.success(), "{}", message(&out));
+    let advice = message(&out);
+    assert!(advice.contains("missing from the graph"), "{advice}");
+    let named = if advised[0] == "index" {
+        advised[1]
+    } else {
+        "gcx init"
     };
-    let first = index();
-    assert!(first.contains("gone.rs"), "{first}");
-    assert!(first.contains("gcx index --branch"), "{first}");
+    assert!(advice.contains(named), "{advice}");
 
-    std::fs::rename(&aside, &object).unwrap();
-    let second = index();
-    assert!(!second.contains("gone.rs"), "{second}");
-    let found = message(&f.run(&["query", "lookup-symbol", "gone", "--branch", "other"]));
-    assert!(found.contains("gone.rs"), "{found}");
-    assert!(!found.contains("unverified"), "{found}");
+    for blob in &blobs {
+        std::fs::rename(aside.join(blob), object(blob)).unwrap();
+    }
+    let out = f.run(advised);
+    assert!(out.status.success(), "{}", message(&out));
+    message(&out)
+}
+
+/// `count` files on the branch `other`, whose commit is returned.
+fn other_branch(f: &Fixture, count: usize) -> String {
+    f.init();
+    // Keeps every blob in a file of its own.
+    f.git(&["config", "maintenance.auto", "false"]);
+    f.git(&["checkout", "-b", "other"]);
+    for n in 0..count {
+        write(
+            f,
+            &format!("gone_{n}.rs"),
+            &format!("pub fn gone_{n}() {{}}\n"),
+        );
+    }
+    commit(f, "files");
+    f.git(&["rev-parse", "HEAD"])
+}
+
+#[test]
+fn the_advice_completes_the_checked_out_branch() {
+    for count in [1, 1_001] {
+        let f = Fixture::new();
+        other_branch(&f, count);
+        let done = follow_advice(&f, count, &["hook"], &["init", "--editor", "none"]);
+        assert!(!done.contains("missing from the graph"), "{count}: {done}");
+        let found = lookup(&f, "gone_0");
+        assert!(found.contains("gone_0.rs"), "{found}");
+        assert!(!found.contains("unverified"), "{found}");
+    }
+}
+
+#[test]
+fn the_advice_completes_another_branch_and_a_commit() {
+    // More files than an incremental run tries again.
+    for count in [1, 1_001] {
+        for by_commit in [false, true] {
+            let f = Fixture::new();
+            let sha = other_branch(&f, count);
+            f.git(&["checkout", "main"]);
+            let command = if by_commit {
+                ["index", "--commit", sha.as_str()]
+            } else {
+                ["index", "--branch", "other"]
+            };
+            let done = follow_advice(&f, count, &command, &command);
+            assert!(!done.contains("missing from the graph"), "{count}: {done}");
+            let out = f.run(&["query", "lookup-symbol", "gone_0", "--branch", command[2]]);
+            let found = message(&out);
+            assert!(found.contains("gone_0.rs"), "{found}");
+            assert!(!found.contains("unverified"), "{found}");
+        }
+    }
 }
 
 #[test]

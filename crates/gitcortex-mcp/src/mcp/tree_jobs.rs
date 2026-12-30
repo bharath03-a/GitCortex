@@ -137,7 +137,11 @@ fn begin_tree_apply(
     let same_rules = previous
         .as_deref()
         .is_some_and(|sha| indexed_under_committed_rules(root, key, sha).unwrap_or(false));
-    let retries = super::unindexed::retries(store, key).ok();
+    // An explicit run covers every file again: an incremental one gives up on a
+    // long list of missing files.
+    let retries = super::unindexed::retries(store, key)
+        .ok()
+        .filter(|files| !allow_recovery || files.is_empty());
     let baseline = previous
         .clone()
         .filter(|_| !interrupted && !dirty && current && same_rules && retries.is_some());

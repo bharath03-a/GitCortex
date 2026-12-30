@@ -37,7 +37,7 @@ fn index_branch(root: &std::path::Path, branch: &str) -> Result<()> {
         .with_context(|| missing_branch_message(root, branch))?;
     let mut store = KuzuGraphStore::open(root).with_context(|| {
         format!(
-            "could not open the graph to index branch {branch} (a running MCP session can index it: call any tool with branch \"{branch}\")"
+            "could not open the graph to index branch {branch} (a running MCP session can index it: call any tool with branch \"{branch}\"; to try missing files again, close MCP sessions first)"
         )
     })?;
     let outcome = apply_tree_index(root, &mut store, branch, &sha)?;

@@ -267,35 +267,14 @@ impl<'src> FileVisitor<'src> {
     /// `node` as siblings. Returns simple attribute names like `"derive"`,
     /// `"tokio::main"`, `"test"`.
     fn collect_attributes(&self, node: TsNode<'_>) -> Vec<String> {
-        let mut attrs = Vec::new();
-        let mut cursor = node.walk();
         // Attributes are not children of the item node in tree-sitter-rust;
         // they are preceding named siblings at the same level.
-        // Walk the parent's children to find attribute_item nodes that
-        // immediately precede this node.
-        let Some(parent) = node.parent() else {
-            return attrs;
-        };
-        let mut found = false;
-        let mut pending: Vec<String> = Vec::new();
-        for sibling in parent.named_children(&mut cursor) {
-            if sibling.id() == node.id() {
-                found = true;
-                break;
-            }
-            if sibling.kind() == "attribute_item" {
-                if let Some(attr_name) = self.extract_attribute_name(sibling) {
-                    pending.push(attr_name);
-                }
-            } else {
-                // Non-attribute sibling resets the run of attributes preceding
-                // this node (attributes must be contiguous just before the item).
-                pending.clear();
-            }
-        }
-        if found {
-            attrs.extend(pending);
-        }
+        let mut attrs: Vec<String> =
+            std::iter::successors(node.prev_named_sibling(), TsNode::prev_named_sibling)
+                .take_while(|sibling| sibling.kind() == "attribute_item")
+                .filter_map(|sibling| self.extract_attribute_name(sibling))
+                .collect();
+        attrs.reverse();
         attrs
     }
 
