@@ -33,6 +33,8 @@ pub struct AnswerQueryParams {
     pub question: String,
     /// Optional call-graph traversal depth for caller/callee/impact questions.
     pub depth: Option<u8>,
+    /// Also return name-only (inferred) relations. Default false.
+    pub include_inferred: Option<bool>,
     pub branch: Option<String>,
 }
 

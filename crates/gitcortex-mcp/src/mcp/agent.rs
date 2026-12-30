@@ -17,6 +17,7 @@ use serde::Serialize;
 
 use super::{
     helpers::{confidence_rank, is_test_file, sig_line},
+    possible::{self, next_trim, PossibleMatch, Trim},
     search::SearchHit,
 };
 
@@ -92,6 +93,9 @@ pub struct AgentCallersResponse {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub candidates: Vec<SymbolCandidate>,
     pub evidence: Vec<CallerEvidence>,
+    /// Hidden name-only matches: unverified and in no count above.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub possible_matches: Vec<PossibleMatch>,
     pub coverage: Coverage,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_action: Option<String>,
@@ -137,6 +141,9 @@ pub struct AgentSubgraphResponse {
     pub candidates: Vec<SymbolCandidate>,
     pub relation_counts: std::collections::BTreeMap<String, usize>,
     pub evidence: Vec<RelationEvidence>,
+    /// Hidden name-only matches: unverified and in no count above.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub possible_matches: Vec<PossibleMatch>,
     pub coverage: NeighborhoodCoverage,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_action: Option<String>,
@@ -378,6 +385,7 @@ pub fn find_callers<S: GraphStore + ?Sized>(
                 symbol: None,
                 candidates,
                 evidence: Vec::new(),
+                possible_matches: Vec::new(),
                 coverage: Coverage {
                     total: 0,
                     returned: 0,
@@ -401,6 +409,7 @@ pub fn find_callers<S: GraphStore + ?Sized>(
                 symbol: None,
                 candidates,
                 evidence: Vec::new(),
+                possible_matches: Vec::new(),
                 coverage: Coverage {
                     total: 0,
                     returned: 0,
@@ -419,10 +428,11 @@ pub fn find_callers<S: GraphStore + ?Sized>(
     let mut frontier = vec![target.id.as_str()];
     let mut hop_pairs: Vec<Vec<(Node, EdgeConfidence)>> = Vec::new();
     let mut mix = ConfidenceMix::default();
-    let mut omitted: HashSet<String> = HashSet::new();
+    let mut omitted: Vec<(Node, u8)> = Vec::new();
 
-    for _ in 1..=depth {
+    for hop in 1..=depth {
         let mut pairs = Vec::new();
+        let mut hop_omitted = Vec::new();
         for target_id in &frontier {
             pairs.extend(store.find_callers_by_id_with_confidence(branch, target_id)?);
         }
@@ -431,9 +441,10 @@ pub fn find_callers<S: GraphStore + ?Sized>(
             &mut pairs,
             &mut best,
             &mut visited,
-            &mut omitted,
+            &mut hop_omitted,
             options.include_inferred,
         );
+        omitted.extend(hop_omitted.into_iter().map(|node| (node, hop)));
         hop_pairs.push(pairs);
         if frontier.is_empty() {
             break;
@@ -458,7 +469,8 @@ pub fn find_callers<S: GraphStore + ?Sized>(
     }
 
     let total = evidence.len();
-    mix.inferred_omitted = omitted.iter().filter(|id| !best.contains_key(*id)).count();
+    let hidden = still_hidden(omitted, &best);
+    mix.inferred_omitted = hidden.len();
     // Hidden name-only callers still count toward risk: they are unverified,
     // not absent, and a LOW band built only from the visible set would mislead.
     let (_, risk_level) = weighted_risk_band(
@@ -472,14 +484,15 @@ pub fn find_callers<S: GraphStore + ?Sized>(
 
     let omitted_count = mix.inferred_omitted;
     let omitted_note = omitted_note(omitted_count);
+    let confirmed = confirmed_word(omitted_count);
     let answer = if total == 0 {
         format!(
-            "No callers found for '{}' ({}).{omitted_note}",
+            "No {confirmed}callers found for '{}' ({}).{omitted_note}",
             target.name, target.qualified_name
         )
     } else {
         format!(
-            "{total} caller(s) within {depth} hop(s) of '{}' — change risk {risk_level}.{omitted_note}",
+            "{total} {confirmed}caller(s) within {depth} hop(s) of '{}' — change risk {risk_level}.{omitted_note}",
             target.qualified_name
         )
     };
@@ -494,6 +507,7 @@ pub fn find_callers<S: GraphStore + ?Sized>(
         symbol: Some(target_summary),
         candidates: Vec::new(),
         evidence,
+        possible_matches: possible::from_hops("called_by", hidden, &target_file),
         coverage: Coverage {
             total,
             returned: 0,
@@ -545,6 +559,7 @@ pub fn get_subgraph<S: GraphStore + ?Sized>(
                 candidates: candidate_head(nodes, 5),
                 relation_counts: Default::default(),
                 evidence: Vec::new(),
+                possible_matches: Vec::new(),
                 coverage: NeighborhoodCoverage {
                     graph_nodes: 0,
                     graph_edges: 0,
@@ -571,6 +586,7 @@ pub fn get_subgraph<S: GraphStore + ?Sized>(
                 candidates: candidate_head(nodes, 5),
                 relation_counts: Default::default(),
                 evidence: Vec::new(),
+                possible_matches: Vec::new(),
                 coverage: NeighborhoodCoverage {
                     graph_nodes: 0,
                     graph_edges: 0,
@@ -591,12 +607,7 @@ pub fn get_subgraph<S: GraphStore + ?Sized>(
     } else {
         store.verified_subgraph_by_id(branch, &target_id, depth, direction)?
     };
-    let by_id: HashMap<String, &Node> = graph
-        .nodes
-        .iter()
-        .filter(|node| is_code_node(node))
-        .map(|node| (node.id.as_str(), node))
-        .collect();
+    let by_id = code_nodes(&graph.nodes);
     let mut evidence = Vec::new();
     let mut seen = HashSet::new();
     let mut counts = std::collections::BTreeMap::new();
@@ -653,15 +664,33 @@ pub fn get_subgraph<S: GraphStore + ?Sized>(
         .map(|(relation, count)| format!("{relation}={count}"))
         .collect::<Vec<_>>()
         .join(", ");
+    let possible_matches = if inferred_omitted > 0 {
+        let direct =
+            store.get_neighborhood_by_id(branch, &target_id, direction, i64::MAX as usize)?;
+        possible::from_edges(
+            &target,
+            &direct.edges,
+            &code_nodes(&direct.nodes),
+            direction,
+        )
+    } else {
+        Vec::new()
+    };
     let omitted_note = omitted_note(inferred_omitted);
+    let confirmed = confirmed_word(inferred_omitted);
     let answer = if count_summary.is_empty() {
         format!(
-            "'{}' has no direct relationships in the selected direction.{omitted_note}",
+            "'{}' has no {confirmed}direct relationships in the selected direction.{omitted_note}",
             target.qualified_name
         )
     } else {
         format!(
-            "Direct relationships for '{}': {count_summary}.{omitted_note}",
+            "{} for '{}': {count_summary}.{omitted_note}",
+            if inferred_omitted > 0 {
+                "Confirmed direct relationships"
+            } else {
+                "Direct relationships"
+            },
             target.qualified_name
         )
     };
@@ -677,6 +706,7 @@ pub fn get_subgraph<S: GraphStore + ?Sized>(
         candidates: Vec::new(),
         relation_counts: counts,
         evidence,
+        possible_matches,
         coverage: NeighborhoodCoverage {
             graph_nodes: by_id.len(),
             graph_edges: graph.edges.len(),
@@ -707,6 +737,9 @@ pub struct AgentSymbolContextResponse {
     pub callers: Vec<RelationEvidence>,
     pub callees: Vec<RelationEvidence>,
     pub used_by: Vec<RelationEvidence>,
+    /// Hidden name-only matches: unverified and in no count above.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub possible_matches: Vec<PossibleMatch>,
     pub coverage: Coverage,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_action: Option<String>,
@@ -747,6 +780,7 @@ pub fn symbol_context<S: GraphStore + ?Sized>(
                 callers: Vec::new(),
                 callees: Vec::new(),
                 used_by: Vec::new(),
+                possible_matches: Vec::new(),
                 coverage: Coverage {
                     total: 0,
                     returned: 0,
@@ -770,6 +804,7 @@ pub fn symbol_context<S: GraphStore + ?Sized>(
                 callers: Vec::new(),
                 callees: Vec::new(),
                 used_by: Vec::new(),
+                possible_matches: Vec::new(),
                 coverage: Coverage {
                     total: 0,
                     returned: 0,
@@ -782,12 +817,7 @@ pub fn symbol_context<S: GraphStore + ?Sized>(
     };
 
     let graph = store.get_subgraph_by_id(branch, &target.id.as_str(), 1, "both")?;
-    let by_id: HashMap<String, &Node> = graph
-        .nodes
-        .iter()
-        .filter(|node| is_code_node(node))
-        .map(|node| (node.id.as_str(), node))
-        .collect();
+    let by_id = code_nodes(&graph.nodes);
     let target_id = target.id.as_str();
 
     let mut callers = Vec::new();
@@ -847,6 +877,21 @@ pub fn symbol_context<S: GraphStore + ?Sized>(
         });
     }
     mix.inferred_omitted = omitted_keys.difference(&seen).count();
+    let possible_matches = if mix.inferred_omitted > 0 {
+        let related: Vec<_> = graph
+            .edges
+            .iter()
+            .filter(|edge| match edge.kind {
+                EdgeKind::Calls => true,
+                EdgeKind::Uses => edge.dst.as_str() == target_id && edge.src != edge.dst,
+                _ => false,
+            })
+            .cloned()
+            .collect();
+        possible::from_edges(&target, &related, &by_id, "both")
+    } else {
+        Vec::new()
+    };
     let target_file = target.file.display().to_string();
     for bucket in [&mut callers, &mut callees, &mut used_by] {
         diversify_relation_evidence(bucket, &target_file);
@@ -856,8 +901,9 @@ pub fn symbol_context<S: GraphStore + ?Sized>(
     for bucket in [&mut callers, &mut callees, &mut used_by] {
         bucket.truncate(options.limit);
     }
+    let confirmed = confirmed_word(mix.inferred_omitted);
     let answer = format!(
-        "'{}' has {} caller(s), {} callee(s), {} usage site(s).{}",
+        "'{}' has {} {confirmed}caller(s), {} {confirmed}callee(s), {} {confirmed}usage site(s).{}",
         target.qualified_name,
         callers.len(),
         callees.len(),
@@ -876,6 +922,7 @@ pub fn symbol_context<S: GraphStore + ?Sized>(
         callers,
         callees,
         used_by,
+        possible_matches,
         coverage: Coverage {
             total,
             returned: 0,
@@ -970,12 +1017,7 @@ pub fn select_symbol<S: GraphStore + ?Sized>(
     };
     let target_id = target.id.as_str();
     let graph = store.get_subgraph_by_id(branch, &target_id, 1, "both")?;
-    let by_id: HashMap<String, &Node> = graph
-        .nodes
-        .iter()
-        .filter(|node| is_code_node(node))
-        .map(|node| (node.id.as_str(), node))
-        .collect();
+    let by_id = code_nodes(&graph.nodes);
     let mut inferred_omitted = 0;
     let mut neighbors = |kind: EdgeKind, incoming: bool| -> Vec<Node> {
         let mut pairs: Vec<(Node, EdgeConfidence)> = graph
@@ -993,7 +1035,7 @@ pub fn select_symbol<S: GraphStore + ?Sized>(
             })
             .collect();
         let mut best = HashMap::new();
-        let mut omitted = HashSet::new();
+        let mut omitted = Vec::new();
         collect_hop(
             &target_id,
             &mut pairs,
@@ -1002,7 +1044,8 @@ pub fn select_symbol<S: GraphStore + ?Sized>(
             &mut omitted,
             include_inferred,
         );
-        inferred_omitted += omitted.iter().filter(|id| !best.contains_key(*id)).count();
+        let omitted = omitted.into_iter().map(|node| (node, 1)).collect();
+        inferred_omitted += still_hidden(omitted, &best).len();
         pairs.into_iter().map(|(node, _)| node).collect()
     };
     let callers = neighbors(EdgeKind::Calls, true);
@@ -1022,7 +1065,7 @@ pub fn select_symbol<S: GraphStore + ?Sized>(
 /// The edge line is a call site in the caller's file, so it only pairs with
 /// an incoming row; an outgoing row names the callee's file and must use the
 /// callee's own definition line.
-fn relation_line(direction: &str, edge_line: Option<u32>, other: &Node) -> u32 {
+pub(super) fn relation_line(direction: &str, edge_line: Option<u32>, other: &Node) -> u32 {
     match direction {
         "in" => edge_line.unwrap_or(other.span.start_line),
         _ => other.span.start_line,
@@ -1059,6 +1102,9 @@ pub struct AgentCalleesResponse {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub candidates: Vec<SymbolCandidate>,
     pub hops: Vec<CalleeHop>,
+    /// Hidden name-only matches: unverified and in no count above.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub possible_matches: Vec<PossibleMatch>,
     pub coverage: Coverage,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_action: Option<String>,
@@ -1084,6 +1130,7 @@ pub fn find_callees<S: GraphStore + ?Sized>(
         symbol: None,
         candidates,
         hops: Vec::new(),
+        possible_matches: Vec::new(),
         coverage: Coverage {
             total: 0,
             returned: 0,
@@ -1117,12 +1164,13 @@ pub fn find_callees<S: GraphStore + ?Sized>(
 
     let mut best: HashMap<String, EdgeConfidence> = HashMap::new();
     let mut visited: HashSet<String> = HashSet::from([target.id.as_str()]);
-    let mut omitted: HashSet<String> = HashSet::new();
+    let mut omitted: Vec<(Node, u8)> = Vec::new();
     let mut frontier = vec![target.id.as_str()];
     let mut mix = ConfidenceMix::default();
     let mut hops: Vec<Vec<(Node, EdgeConfidence)>> = Vec::new();
-    for _ in 0..depth {
+    for hop in 1..=depth {
         let mut pairs = Vec::new();
+        let mut hop_omitted = Vec::new();
         for id in &frontier {
             pairs.extend(store.find_callees_by_id_with_confidence(branch, id)?);
         }
@@ -1131,16 +1179,18 @@ pub fn find_callees<S: GraphStore + ?Sized>(
             &mut pairs,
             &mut best,
             &mut visited,
-            &mut omitted,
+            &mut hop_omitted,
             options.include_inferred,
         );
+        omitted.extend(hop_omitted.into_iter().map(|node| (node, hop)));
         hops.push(pairs);
         if frontier.is_empty() {
             break;
         }
     }
     retain_strongest(&mut hops, &best);
-    mix.inferred_omitted = omitted.iter().filter(|id| !best.contains_key(*id)).count();
+    let hidden = still_hidden(omitted, &best);
+    mix.inferred_omitted = hidden.len();
 
     let total: usize = hops.iter().map(Vec::len).sum();
     // Verified rows across all hops claim the budget before any inferred row.
@@ -1192,10 +1242,12 @@ pub fn find_callees<S: GraphStore + ?Sized>(
         .collect();
     let returned: usize = hops.iter().map(|h| h.callees.len()).sum();
     let next_action = omitted_next_action(mix.inferred_omitted);
+    let target_file = target.file.display().to_string();
     Ok(AgentCalleesResponse {
         status: AgentStatus::Ok,
         answer: format!(
-            "{total} callee(s) within {depth} hop(s) of '{}'.{}",
+            "{total} {}callee(s) within {depth} hop(s) of '{}'.{}",
+            confirmed_word(mix.inferred_omitted),
             target.qualified_name,
             omitted_note(mix.inferred_omitted)
         ),
@@ -1205,6 +1257,7 @@ pub fn find_callees<S: GraphStore + ?Sized>(
         symbol: Some(to_candidate(&target)),
         candidates: Vec::new(),
         hops,
+        possible_matches: possible::from_hops("calls", hidden, &target_file),
         coverage: Coverage {
             total,
             returned,
@@ -1223,19 +1276,27 @@ pub(super) fn ambiguity_next_action(tool: &str) -> String {
 
 pub(super) fn omitted_next_action(omitted: usize) -> Option<String> {
     (omitted > 0).then(|| {
-        "Repeat with include_inferred=true to see unverified name-only edges; do not treat the visible set as complete."
-            .to_owned()
+        "Verify name-only matches in source; include_inferred=true includes them all.".to_owned()
     })
 }
 
-/// Sentence appended to an answer that was rewritten for an unverified tree,
+/// Marks counts as confirmed-only while name-only matches are hidden.
+fn confirmed_word(omitted: usize) -> &'static str {
+    if omitted > 0 {
+        "confirmed "
+    } else {
+        ""
+    }
+}
+
+/// Sentence appended to an answer, also one rewritten for an unverified tree,
 /// so hidden name-only edges are never silently dropped from the message.
 pub fn omitted_note(omitted: usize) -> String {
     if omitted == 0 {
         String::new()
     } else {
         format!(
-            " {omitted} name-only (inferred) edge(s) omitted; pass include_inferred to see them."
+            " {omitted} possible match(es) by name only, unverified; include_inferred adds them."
         )
     }
 }
@@ -1267,6 +1328,9 @@ pub struct AgentTracePathResponse {
     /// A traversal bound stopped the search: `found: false` is then
     /// "not found within the bound", not "no path".
     pub truncated: bool,
+    /// No path was found, and name-only edges were not followed.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub inferred_excluded: bool,
     pub hops: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub candidates: Vec<SymbolCandidate>,
@@ -1296,6 +1360,7 @@ pub fn trace_path<S: GraphStore + ?Sized>(
                 branch: branch.to_owned(),
                 found: !path.is_empty(),
                 truncated: false,
+                inferred_excluded: false,
                 hops: path.len().saturating_sub(1),
                 candidates,
                 path,
@@ -1349,6 +1414,7 @@ pub fn trace_path<S: GraphStore + ?Sized>(
             ),
         );
         response.truncated = true;
+        response.inferred_excluded = !options.include_inferred;
         return Ok(response);
     }
     let path = outcome.path;
@@ -1374,13 +1440,9 @@ pub fn trace_path<S: GraphStore + ?Sized>(
                 ),
             )
         };
-        return Ok(respond(
-            AgentStatus::Ok,
-            answer,
-            Vec::new(),
-            Vec::new(),
-            next,
-        ));
+        let mut response = respond(AgentStatus::Ok, answer, Vec::new(), Vec::new(), next);
+        response.inferred_excluded = !options.include_inferred;
+        return Ok(response);
     }
 
     let steps: Vec<PathStep> = path
@@ -1582,22 +1644,22 @@ fn apply_symbol_context_budget(response: &mut AgentSymbolContextResponse, budget
         {
             break;
         }
-        if response.body.take().is_some() {
-            continue;
-        }
-        if !response.used_by.is_empty() {
-            response.used_by.pop();
-        } else if !response.callees.is_empty() {
-            response.callees.pop();
-        } else if !response.callers.is_empty() {
-            response.callers.pop();
-        } else {
-            break;
+        match next_trim(
+            response.coverage.returned,
+            response.body.is_some(),
+            response.possible_matches.len(),
+        ) {
+            Trim::Possible => drop(response.possible_matches.pop()),
+            Trim::Body => response.body = None,
+            Trim::Confirmed if !response.used_by.is_empty() => drop(response.used_by.pop()),
+            Trim::Confirmed if !response.callees.is_empty() => drop(response.callees.pop()),
+            Trim::Confirmed => drop(response.callers.pop()),
+            Trim::Nothing => break,
         }
     }
 }
 
-fn relation_label(kind: &EdgeKind, direction: &str) -> &'static str {
+pub(super) fn relation_label(kind: &EdgeKind, direction: &str) -> &'static str {
     match (kind, direction) {
         (EdgeKind::Calls, "out") => "calls",
         (EdgeKind::Calls, _) => "called_by",
@@ -1617,7 +1679,7 @@ fn relation_label(kind: &EdgeKind, direction: &str) -> &'static str {
     }
 }
 
-fn relation_rank(relation: &str) -> u8 {
+pub(super) fn relation_rank(relation: &str) -> u8 {
     match relation {
         "called_by" | "calls" => 0,
         "used_by" | "uses" => 1,
@@ -1711,6 +1773,14 @@ fn is_code_node(node: &Node) -> bool {
     node.kind.is_code()
 }
 
+fn code_nodes(nodes: &[Node]) -> HashMap<String, &Node> {
+    nodes
+        .iter()
+        .filter(|node| is_code_node(node))
+        .map(|node| (node.id.as_str(), node))
+        .collect()
+}
+
 fn dedup_nodes(nodes: &mut Vec<Node>) {
     let mut seen = HashSet::new();
     nodes.retain(|node| seen.insert(node.id.as_str()));
@@ -1751,7 +1821,7 @@ fn collect_hop(
     pairs: &mut Vec<(Node, EdgeConfidence)>,
     best: &mut HashMap<String, EdgeConfidence>,
     visited: &mut HashSet<String>,
-    omitted: &mut HashSet<String>,
+    omitted: &mut Vec<Node>,
     include_inferred: bool,
 ) -> Vec<String> {
     pairs.sort_by(rank_callers);
@@ -1762,7 +1832,7 @@ fn collect_hop(
             return false;
         }
         if *confidence == EdgeConfidence::Inferred && !include_inferred {
-            omitted.insert(id);
+            omitted.push(node.clone());
             return false;
         }
         if best
@@ -1778,6 +1848,21 @@ fn collect_hop(
         true
     });
     next
+}
+
+/// Nodes seen only through hidden name-only edges, once each at their nearest hop.
+fn still_hidden(
+    omitted: Vec<(Node, u8)>,
+    best: &HashMap<String, EdgeConfidence>,
+) -> Vec<(Node, u8)> {
+    let mut seen = HashSet::new();
+    omitted
+        .into_iter()
+        .filter(|(node, _)| {
+            let id = node.id.as_str();
+            !best.contains_key(&id) && seen.insert(id)
+        })
+        .collect()
 }
 
 /// Drops earlier name-only rows whose node later gained a verified edge.
@@ -2002,11 +2087,6 @@ pub fn enforce_envelope_budget(
     if fits_byte_budget(data, budget_bytes, trailing_bytes) {
         return;
     }
-    // An inlined body is a convenience; it goes before any evidence does.
-    if data.remove("body").is_some() && fits_byte_budget(data, budget_bytes, trailing_bytes) {
-        return;
-    }
-
     let is_search = data.get("evidence").and_then(|v| v.as_array()).is_some()
         && data.get("coverage").and_then(|c| c.get("offset")).is_some();
 
@@ -2114,12 +2194,9 @@ pub fn enforce_envelope_budget(
                 cov.insert("returned".to_owned(), serde_json::json!(returned));
                 cov.insert("truncated".to_owned(), serde_json::json!(returned < total));
             }
-            if fits_byte_budget(data, budget_bytes, trailing_bytes) || returned == 0 {
-                return;
-            }
-            if let Some(ev) = data.get_mut("evidence").and_then(|v| v.as_array_mut()) {
-                ev.pop();
-            } else {
+            if fits_byte_budget(data, budget_bytes, trailing_bytes)
+                || !trim_envelope(data, returned, &["evidence"])
+            {
                 return;
             }
         }
@@ -2152,29 +2229,39 @@ pub fn enforce_envelope_budget(
                 cov.insert("returned".to_owned(), serde_json::json!(returned));
                 cov.insert("truncated".to_owned(), serde_json::json!(returned < total));
             }
-            if fits_byte_budget(data, budget_bytes, trailing_bytes) || returned == 0 {
-                return;
-            }
-            let popped = if used_by_len > 0 {
-                data.get_mut("used_by")
-                    .and_then(|v| v.as_array_mut())
-                    .and_then(Vec::pop)
-                    .is_some()
-            } else if callees_len > 0 {
-                data.get_mut("callees")
-                    .and_then(|v| v.as_array_mut())
-                    .and_then(Vec::pop)
-                    .is_some()
-            } else {
-                data.get_mut("callers")
-                    .and_then(|v| v.as_array_mut())
-                    .and_then(Vec::pop)
-                    .is_some()
-            };
-            if !popped {
+            if fits_byte_budget(data, budget_bytes, trailing_bytes)
+                || !trim_envelope(data, returned, &["used_by", "callees", "callers"])
+            {
                 return;
             }
         }
+    }
+}
+
+/// Drops one item from an over-budget envelope; confirmed rows go from the
+/// first non-empty list in `confirmed_keys`. Returns false when nothing is left.
+fn trim_envelope(
+    data: &mut serde_json::Map<String, serde_json::Value>,
+    confirmed: usize,
+    confirmed_keys: &[&str],
+) -> bool {
+    let possible = data
+        .get("possible_matches")
+        .and_then(|v| v.as_array())
+        .map_or(0, Vec::len);
+    let has_body = data.contains_key("body");
+    let mut pop = |key: &str| {
+        data.get_mut(key)
+            .and_then(|v| v.as_array_mut())
+            .and_then(Vec::pop)
+            .is_some()
+    };
+    match next_trim(confirmed, has_body, possible) {
+        Trim::Possible if possible == 1 => data.remove("possible_matches").is_some(),
+        Trim::Possible => pop("possible_matches"),
+        Trim::Body => data.remove("body").is_some(),
+        Trim::Confirmed => confirmed_keys.iter().any(|key| pop(key)),
+        Trim::Nothing => false,
     }
 }
 
@@ -2187,11 +2274,15 @@ fn apply_subgraph_budget(response: &mut AgentSubgraphResponse, budget_tokens: us
         if fits_byte_budget(response, budget_bytes, 0) {
             break;
         }
-        if response.body.take().is_some() {
-            continue;
-        }
-        if response.evidence.pop().is_none() {
-            break;
+        match next_trim(
+            response.evidence.len(),
+            response.body.is_some(),
+            response.possible_matches.len(),
+        ) {
+            Trim::Possible => drop(response.possible_matches.pop()),
+            Trim::Body => response.body = None,
+            Trim::Confirmed => drop(response.evidence.pop()),
+            Trim::Nothing => break,
         }
     }
 }
@@ -2201,10 +2292,18 @@ fn apply_budget(response: &mut AgentCallersResponse, budget_tokens: usize) {
     loop {
         response.coverage.returned = response.evidence.len();
         response.coverage.truncated = response.coverage.returned < response.coverage.total;
-        if fits_byte_budget(response, budget_bytes, 0) || response.evidence.is_empty() {
+        if fits_byte_budget(response, budget_bytes, 0) {
             break;
         }
-        response.evidence.pop();
+        match next_trim(
+            response.evidence.len(),
+            false,
+            response.possible_matches.len(),
+        ) {
+            Trim::Possible => drop(response.possible_matches.pop()),
+            Trim::Confirmed => drop(response.evidence.pop()),
+            Trim::Body | Trim::Nothing => break,
+        }
     }
 }
 
@@ -2237,6 +2336,7 @@ mod tests {
             callers: (0..3).map(relation).collect(),
             callees: Vec::new(),
             used_by: Vec::new(),
+            possible_matches: Vec::new(),
             coverage: Coverage {
                 total: 3,
                 returned: 0,
@@ -2427,6 +2527,7 @@ mod tests {
                 visibility: "pub".to_owned(),
             }),
             candidates: Vec::new(),
+            possible_matches: Vec::new(),
             evidence: (0..25)
                 .map(|i| CallerEvidence {
                     hop: 1,
@@ -2495,6 +2596,7 @@ mod tests {
                 ("contains".to_owned(), 19),
                 ("used_by".to_owned(), 2),
             ]),
+            possible_matches: Vec::new(),
             evidence: (0..12)
                 .map(|i| RelationEvidence {
                     relation: if i == 0 { "used_by" } else { "contains" }.to_owned(),
@@ -2572,6 +2674,7 @@ mod tests {
                     is_test: false,
                 })
                 .collect(),
+            possible_matches: Vec::new(),
             used_by: (0..5)
                 .map(|i| RelationEvidence {
                     relation: "used_by".to_owned(),
@@ -2836,5 +2939,38 @@ mod tests {
                 "tests/queries/tests.py",
             ]
         );
+    }
+
+    #[test]
+    fn envelope_budget_keeps_confirmed_rows_over_possible_ones() {
+        let row = |i: usize| serde_json::json!({"qualified_name": format!("m::f{i}"), "pad": "x".repeat(120)});
+        let rows = |n: usize| (0..n).map(row).collect::<Vec<_>>();
+        let trimmed = |confirmed: usize, possible: usize| {
+            let mut data = serde_json::json!({
+                "body": "x".repeat(200),
+                "evidence": rows(confirmed),
+                "possible_matches": rows(possible),
+                "coverage": {"total": confirmed},
+            });
+            let object = data.as_object_mut().unwrap();
+            enforce_envelope_budget(object, MIN_BUDGET_TOKENS, 0);
+            assert!(fits_byte_budget(object, MIN_BUDGET_TOKENS * 4, 0));
+            let len = |key: &str| object[key].as_array().unwrap().len();
+            (len("evidence"), len("possible_matches"))
+        };
+        assert_eq!(trimmed(2, 5), (2, 5));
+        assert_eq!(trimmed(5, 5), (5, 3));
+        assert_eq!(trimmed(20, 5), (6, 3));
+        assert_eq!(trimmed(0, 20).0, 0);
+        assert!(trimmed(0, 20).1 > 3);
+
+        let mut data = serde_json::json!({
+            "evidence": [],
+            "possible_matches": [{"pad": "x".repeat(2000)}],
+            "coverage": {"total": 0},
+        });
+        let object = data.as_object_mut().unwrap();
+        enforce_envelope_budget(object, MIN_BUDGET_TOKENS, 0);
+        assert!(!object.contains_key("possible_matches"), "{object:?}");
     }
 }

@@ -20,7 +20,7 @@ More precise answers for same-name symbols, fewer silent gaps in the graph, safe
 
 Answers that change:
 
-- **Name-only (inferred) edges are hidden by default** in callers, pre-edit impact, callees, `symbol_context`, `get_subgraph`, `trace-path`, `wiki` and the viz symbol views, so symbols reachable only through them are absent. Restore them with `include_inferred` (MCP and the viz HTTP API) or `--include-inferred` (CLI).
+- **Name-only matches are no longer counted as callers, callees or relations:** in callers, pre-edit impact, callees, `symbol_context` and `get_subgraph`, up to five appear separately in `possible_matches`, `evidence_complete` is `false` while any are hidden, and `include_inferred` (CLI: `--include-inferred`) returns them as rows. `trace-path`, `wiki` and the viz symbol views leave them out without listing them; the same option, `include_inferred` in the viz HTTP API, includes them.
 - **Ambiguous short names return candidates** instead of a merged or arbitrary answer. Pass a qualified name or node ID.
 - **`detect_changes` and `find_unused_symbols` answer differently:** deleted symbols are now reported and uncertain dead code is no longer listed. There is no option for the old result.
 
@@ -30,6 +30,7 @@ If `gcx` refuses a graph as possibly missing rows, run `gcx clean && gcx init`. 
 
 ### Changed
 - **Smaller MCP responses:** the readiness index block is sent in full only when it changes (#205); compact search hits carry signature, doc line and span (#208); `symbol_context` and `get_subgraph` inline the body of small targets (#209), never a body the indexer may have truncated.
+- **Hidden name-only matches are listed as possible matches:** callers, pre-edit impact, callees, `symbol_context` and `get_subgraph` add a separate `possible_matches` list with up to five unverified name matches, never among the confirmed rows or counts, and report `evidence_complete: false` while matches are hidden. `trace-path` marks an answer without a path as `inferred_excluded` when name-only calls were not followed, and `answer_query` accepts `include_inferred` (GCX-148).
 - **The graph store stays small by itself:** hooks, `gcx init`, `gcx index`, and the daemon at startup compact the graph once it reaches about three times its compacted size. The commit that triggers it takes a few seconds longer. Small writes now stay in the WAL until it reaches 1 MB, which slows file growth.
 - **`gcx storage compact --if-needed`** needs 16 MiB of savings instead of 32 MiB and no longer waits 24 hours after a successful compaction.
 - **Cheaper freshness checks:** an MCP call no longer starts `git` about seven times to check that the graph is current. On httpx the check fell from about 50 ms to 5 ms per call. HEAD and the working tree are still read from disk before and after every query (GCX-10).
