@@ -84,6 +84,8 @@ class TaskResult:
     mrr: float | None = None
     precision_at_5: float | None = None
     file_recall: float | None = None
+    possible_count: int | None = None
+    passes_only_via_possible: bool = False
 
 
 def run(command: list[str], cwd: Path | None = None, timeout: int = 900) -> subprocess.CompletedProcess[str]:
@@ -394,6 +396,17 @@ class LegacyRetrievalAdapter(RetrievalAdapter):
         )
 
 
+def count_possible(payload: dict[str, Any]) -> int:
+    """Possible matches that are labelled as such in an answer that says it is incomplete."""
+    rows = payload.get("possible_matches")
+    if payload.get("evidence_complete") is not False or not isinstance(rows, list):
+        return 0
+    return sum(
+        isinstance(row, dict) and str(row.get("relation", "")).startswith("possible_")
+        for row in rows
+    )
+
+
 def score_task(
     task: Task,
     command: list[str],
@@ -408,6 +421,7 @@ def score_task(
     forbidden_found = [needle for needle in task.forbidden if needle in stdout]
     contract_status: str | None = None
     evidence_count: int | None = None
+    possible_count: int | None = None
     parse_valid = True
     ranked: list[Any] = []
     if require_contract and task.action in {"search", "callers", "subgraph"} and returncode == 0:
@@ -416,6 +430,7 @@ def score_task(
             contract_status = payload.get("status")
             evidence = payload.get("evidence")
             evidence_count = len(evidence) if isinstance(evidence, list) else None
+            possible_count = count_possible(payload)
             parse_valid = contract_status == "ok" and isinstance(evidence, list)
             if isinstance(evidence, list):
                 ranked = evidence
@@ -434,7 +449,7 @@ def score_task(
         and not required_missing
         and not forbidden_found
         and payload_bytes <= task.max_bytes
-        and (evidence_count is None or evidence_count >= task.min_evidence)
+        and (evidence_count is None or evidence_count + (possible_count or 0) >= task.min_evidence)
     )
     return TaskResult(
         task_id=task.id,
@@ -458,6 +473,10 @@ def score_task(
         mrr=relevance.mrr if relevance else None,
         precision_at_5=relevance.precision_at_5 if relevance else None,
         file_recall=relevance.file_recall if relevance else None,
+        possible_count=possible_count,
+        passes_only_via_possible=(
+            valid and evidence_count is not None and evidence_count < task.min_evidence
+        ),
     )
 
 
@@ -501,6 +520,9 @@ def summarize(results: list[TaskResult]) -> dict[str, Any]:
         "tasks": len(results),
         "valid": len(valid),
         "invalid": len(results) - len(valid),
+        "possible_match_only_tasks": [
+            result.task_id for result in results if result.passes_only_via_possible
+        ],
         "quality_mean": round(statistics.mean(result.quality_score for result in results), 3),
         "payload_bytes_median": round(statistics.median(payloads)) if payloads else 0,
         "latency_ms_median": round(statistics.median(latencies)) if latencies else 0,

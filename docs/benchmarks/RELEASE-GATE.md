@@ -27,6 +27,24 @@ maintainer's approval and a spending cap.
 Each agent sample runs one task twice: a baseline arm without GitCortex and a
 `gcx` arm with exactly one GitCortex call.
 
+## Possible matches and `min_evidence`
+
+Since 2026-12-30 (approved by the maintainer, GCX-148), `min_evidence` in a
+retrieval task counts confirmed `evidence` rows plus `possible_matches` rows.
+A possible match counts only if its `relation` starts with `possible_` and the
+answer says `evidence_complete: false`. Required and forbidden strings, byte
+limits, contract status, ranking metrics and quality are unchanged.
+
+Why: gcx no longer presents name-only guesses as confirmed. v0.8.1 passed
+`ripgrep-callers-line-number` and `gson-callers-begin-array` with such guesses.
+
+`min_evidence` is enforced on `search`, `callers` and `subgraph` tasks only. The
+release report must state this rule and name the tasks that pass only because of
+it. The retrieval summary lists them in `possible_match_only_tasks`.
+
+That list does not show every task that depends on possible matches: `required`
+strings are matched against the whole answer, `possible_matches` included.
+
 ## Enforced by the script
 
 | Rule | Value |
@@ -157,5 +175,5 @@ lanes. It is not part of this release gate.
 
 Archive each candidate run under `docs/benchmarks/v<version>/` with a README and
 `provenance.json`. State the commit of this file that was in force, the script
-result, its `lower_samples`, the token ratios, every rerun and any accepted
-exception.
+result, its `lower_samples`, the retrieval `possible_match_only_tasks`, the
+token ratios, every rerun and any accepted exception.
