@@ -1088,15 +1088,36 @@ pub(crate) fn reconcile_disk(
     revision: &AtomicU64,
     snapshots: &mut HashMap<PathBuf, Option<String>>,
 ) -> anyhow::Result<()> {
-    let needs_full_run = {
+    let (interrupted, list_damaged) = {
         let store = store
             .lock()
             .map_err(|_| anyhow::anyhow!("store mutex poisoned"))?;
-        // Only a full run knows again which files are missing.
-        store.mutation_interrupted(branch)? || store.unindexed_files(branch).is_err()
+        (
+            store.mutation_interrupted(branch)?,
+            store.unindexed_files(branch).is_err(),
+        )
     };
-    if needs_full_run {
+    if interrupted || list_damaged {
+        // Only a full run knows again which files are missing.
         sync_commit(root, store, branch, head, true, snapshots)?;
+    }
+    if interrupted {
+        // The rebuild has just read every tracked file from disk.
+        let paths: Vec<_> = super::readiness::changed_sources(root)?
+            .into_iter()
+            .map(|path| root.join(path))
+            .collect();
+        return apply_disk_batch_inner(
+            root,
+            store,
+            branch,
+            head,
+            &paths,
+            revision,
+            snapshots,
+            BatchMode::Incremental,
+            None,
+        );
     }
     let (indexed, unindexed) = {
         let store = store

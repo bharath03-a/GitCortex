@@ -1002,3 +1002,24 @@ async fn a_query_repairs_an_interrupted_write_of_another_branch() {
     }
     live.client.cancel().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repair_includes_uncommitted_edits() {
+    let repo = seed_repo("clean");
+    repo.write("b.rs", "pub fn committed() {}\n");
+    repo.commit("b");
+    interrupt_write(&repo, "main");
+    repo.write("b.rs", "pub fn edited() {}\n");
+    repo.write("new.rs", "pub fn untracked() {}\n");
+    let live = Live::serve(repo, true).await;
+    for (name, found) in [
+        ("original", 1),
+        ("edited", 1),
+        ("untracked", 1),
+        ("committed", 0),
+    ] {
+        let data = live.wait_for(name, "repair", is_ready).await;
+        assert_eq!(items(&data).len(), found, "{name}: {data}");
+    }
+    live.client.cancel().await.unwrap();
+}
