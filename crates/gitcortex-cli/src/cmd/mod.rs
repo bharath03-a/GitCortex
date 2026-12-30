@@ -1,3 +1,4 @@
+pub mod auto_cleanup;
 pub mod auto_compact;
 pub mod blast_radius;
 pub mod clean;

@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     branch,
+    evidence::{self, Checkout, Doubt},
     lifecycle::{self, LIFECYCLE_DIR},
     meta::{self, BranchEntry, RepoMeta},
     swap::{self, SwapFiles, BACKUP_PREFIX, DISCARD_PREFIX},
@@ -211,10 +212,11 @@ pub fn data_dir_inventory(repo_id: &str) -> Result<DataDirInventory> {
 pub enum RepoStatus {
     /// `repo.json` exists and its `worktree_root` exists on disk.
     Active,
-    /// `repo.json` exists, `worktree_root` is gone, and its parent directory exists.
+    /// `repo.json` exists and `worktree_root` was deleted. The folder that held it
+    /// is still there, or was a temporary folder of the system.
     Orphaned,
-    /// `repo.json` exists, `worktree_root` is gone, and its parent directory is
-    /// also missing (e.g. an unmounted external volume). Never auto-pruned.
+    /// `repo.json` exists and `worktree_root` is gone, but perhaps only out of reach
+    /// (e.g. an unmounted external volume or a locked worktree). Never pruned.
     Unreachable,
     /// No `repo.json` (upgraded pre-metadata store or unrecognized directory).
     Unknown,
@@ -275,14 +277,17 @@ fn classify_repo_status(dir_name: &str, meta: Option<&RepoMeta>) -> RepoStatus {
     let Some(meta) = meta else {
         return RepoStatus::Unknown;
     };
-    match meta.worktree_root.try_exists() {
-        Ok(true) => return RepoStatus::Active,
-        Err(_) => return RepoStatus::Unreachable,
-        Ok(false) => {}
-    }
-    match meta.worktree_root.parent() {
-        Some(parent) if parent.exists() => RepoStatus::Orphaned,
-        _ => RepoStatus::Unreachable,
+    match evidence::checkout(meta) {
+        Checkout::Exists => RepoStatus::Active,
+        Checkout::Deleted => RepoStatus::Orphaned,
+        // Offered with a preview, so this does not have to be certain.
+        Checkout::Unproven(Doubt::NoRepository) => RepoStatus::Orphaned,
+        Checkout::Unproven(Doubt::NotRecorded | Doubt::OtherParent)
+            if evidence::probably_deleted(meta) =>
+        {
+            RepoStatus::Orphaned
+        }
+        Checkout::Unproven(_) => RepoStatus::Unreachable,
     }
 }
 
@@ -488,7 +493,7 @@ pub fn summarize_storage_roots(data_root: &Path, cache_root: &Path) -> Result<St
 /// Policy controlling which store entries [`plan_prune`] selects for removal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrunePolicy {
-    /// Remove stores whose `worktree_root` no longer exists while its parent does.
+    /// Remove [`RepoStatus::Orphaned`] stores.
     pub orphaned: bool,
     /// Remove historical `*.bak-*` dirs and leftover `graph.kuzu.pre-compact-*` payloads.
     pub backups: bool,

@@ -17,12 +17,17 @@ pub(crate) const LIFECYCLE_DIR: &str = ".lifecycle";
 /// Empty if the lock file cannot be opened, for example on a full disk. Only
 /// `serve.lock` protects the store then, as with gcx before 0.8.3.
 pub(crate) struct LifecycleLock {
-    _file: Option<File>,
+    file: Option<File>,
 }
 
 impl LifecycleLock {
     pub fn try_shared(root: &Path, store: &str) -> Result<Option<Self>> {
         Self::try_lock(root, store, fs2::FileExt::try_lock_shared)
+    }
+
+    /// Whether the lock is real. Without its file it keeps nobody out.
+    pub fn is_held(&self) -> bool {
+        self.file.is_some()
     }
 
     pub fn try_exclusive(root: &Path, store: &str) -> Result<Option<Self>> {
@@ -38,11 +43,11 @@ impl LifecycleLock {
             Ok(file) => file,
             Err(err) => {
                 tracing::debug!(%err, store, "no lifecycle lock; using serve.lock alone");
-                return Ok(Some(Self { _file: None }));
+                return Ok(Some(Self { file: None }));
             }
         };
         match lock(&file) {
-            Ok(()) => Ok(Some(Self { _file: Some(file) })),
+            Ok(()) => Ok(Some(Self { file: Some(file) })),
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => Ok(None),
             Err(err) => Err(err.into()),
         }
@@ -58,6 +63,25 @@ fn open_lock_file(root: &Path, store: &str) -> io::Result<File> {
         .read(true)
         .write(true)
         .open(dir.join(format!("{store}.lock")))
+}
+
+/// One file for each store whose checkout the automatic cleanup found missing.
+pub(crate) fn missing_dir(root: &Path) -> PathBuf {
+    root.join(LIFECYCLE_DIR).join("missing")
+}
+
+pub(crate) fn missing_path(root: &Path, store: &str) -> PathBuf {
+    missing_dir(root).join(store)
+}
+
+/// Start the wait for removing `store` again. Best effort: the time of its last
+/// use also protects a store.
+pub(crate) fn forget_missing(root: &Path, store: &str) {
+    if let Err(error) = fs::remove_file(missing_path(root, store)) {
+        if error.kind() != io::ErrorKind::NotFound {
+            tracing::debug!(%error, store, "cannot reset the cleanup wait");
+        }
+    }
 }
 
 fn trash_dir(root: &Path) -> PathBuf {

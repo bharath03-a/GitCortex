@@ -20,7 +20,10 @@ use gitcortex_core::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{lifecycle::LifecycleLock, swap};
+use crate::{
+    lifecycle::{self, LifecycleLock},
+    swap,
+};
 
 /// Version of the repository storage identity scheme.
 ///
@@ -687,6 +690,9 @@ impl RepositoryLock {
             if attempt.is_some() && storage_repo_id(repo_root) != repo_id {
                 continue;
             }
+            if attempt.is_some() {
+                lifecycle::forget_missing(&data_root(), &repo_id);
+            }
             return Ok(attempt.map(|lock| Self {
                 lifecycle: Some(lifecycle),
                 ..lock
@@ -708,6 +714,12 @@ impl RepositoryLock {
             lifecycle: Some(lifecycle),
             ..lock
         }))
+    }
+
+    /// Whether this lock also keeps out openers that wait for `serve.lock` to be
+    /// created anew.
+    pub(crate) fn excludes_openers(&self) -> bool {
+        self.lifecycle.as_ref().is_some_and(LifecycleLock::is_held)
     }
 
     /// Let new openers in once the store is out of their way.
@@ -772,6 +784,22 @@ impl RepositoryLock {
         self.file.sync_data()?;
         Ok(())
     }
+}
+
+/// Whether a process holds the store in `dir`, without creating its lock file.
+/// If in doubt, one does.
+pub(crate) fn is_store_locked(dir: &Path) -> bool {
+    let path = dir.join("serve.lock");
+    if !swap::exists(&path) {
+        return false;
+    }
+    if !swap::is_regular_file(&path) {
+        return true;
+    }
+    let Ok(file) = File::open(path) else {
+        return true;
+    };
+    fs2::FileExt::try_lock_shared(&file).is_err()
 }
 
 pub fn repository_lock_owner(repo_root: &Path) -> String {

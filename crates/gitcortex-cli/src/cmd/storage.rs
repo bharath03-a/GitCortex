@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
-use clap::Subcommand;
+use clap::{Subcommand, ValueEnum};
 use gitcortex_mcp::mcp::branch_gc::{prune_stale_branches, GitKeepState};
 use gitcortex_store::{
     branch,
@@ -13,7 +13,10 @@ use gitcortex_store::{
     },
 };
 
-use crate::style::{header_style, hint_style, name_style, paint};
+use crate::{
+    cmd::auto_cleanup,
+    style::{header_style, hint_style, name_style, paint},
+};
 
 #[derive(Subcommand)]
 pub enum StorageCmd {
@@ -30,7 +33,8 @@ pub enum StorageCmd {
     Summary,
     /// Reclaim orphaned stores, historical backups, or stale unknown stores (dry-run by default).
     Prune {
-        /// Select stores whose repository directory was deleted (parent still exists).
+        /// Select stores whose repository directory was deleted, including those that
+        /// automatic cleanup removes later.
         #[arg(long)]
         orphaned: bool,
         /// Select historical `*.bak-*` dirs and leftover `graph.kuzu.pre-compact-*` payloads.
@@ -42,6 +46,14 @@ pub enum StorageCmd {
         /// Perform the deletions (without `--apply`, only prints the plan).
         #[arg(long)]
         apply: bool,
+    },
+    /// Show what automatic cleanup removes next, or switch it on or off.
+    ///
+    /// Once a day after a git hook, it removes stores whose checkout was deleted
+    /// and that have not been used for 7 days.
+    AutoCleanup {
+        #[arg(value_enum)]
+        switch: Option<Switch>,
     },
     /// Garbage-collect deleted branches and stale detached snapshots (dry-run by default).
     Gc {
@@ -61,6 +73,12 @@ pub enum StorageCmd {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Switch {
+    On,
+    Off,
+}
+
 pub fn run(cmd: StorageCmd) -> Result<()> {
     match cmd {
         StorageCmd::List { all, json } => run_list(all, json),
@@ -78,6 +96,7 @@ pub fn run(cmd: StorageCmd) -> Result<()> {
             unknown_older_than,
             apply,
         } => run_prune(orphaned, backups, unknown_older_than, apply),
+        StorageCmd::AutoCleanup { switch } => auto_cleanup::run(switch),
         StorageCmd::Gc { apply } => run_gc(apply),
         StorageCmd::Compact {
             if_needed: true, ..
@@ -200,14 +219,14 @@ fn run_prune(
         match empty_trash(&root) {
             Ok(0) => {}
             Ok(freed) => println!(
-                "Deleted {} left by an interrupted prune.",
+                "Deleted {} left by an interrupted removal.",
                 format_bytes(freed)
             ),
-            Err(error) => eprintln!("warning: cannot finish an interrupted prune: {error}"),
+            Err(error) => eprintln!("warning: cannot finish an interrupted removal: {error}"),
         }
     } else if trash > 0 {
         println!(
-            "{} left by an interrupted prune; `--apply` deletes it.",
+            "{} left by an interrupted removal; `--apply` deletes it.",
             format_bytes(trash)
         );
     }

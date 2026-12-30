@@ -78,6 +78,8 @@ fn create_store_with_meta(
             created_at: 100,
             last_opened_at: 100,
             checkout_parent: None,
+            temp_volume: None,
+            evidence_complete: false,
         },
     )
     .unwrap();

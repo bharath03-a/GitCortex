@@ -113,6 +113,9 @@ enum Commands {
         #[arg(long)]
         repo_root: std::path::PathBuf,
     },
+    /// Internal: remove stores of deleted checkouts, started by a hook once a day.
+    #[command(name = "__storage-cleanup", hide = true)]
+    StorageCleanup,
     /// One-shot query commands — useful for manual testing.
     #[command(subcommand, after_help = FIRST_ANSWER_HELP)]
     Query(QueryCmd),
@@ -420,6 +423,7 @@ fn main() {
         Commands::Hook { branch_switch } => cmd::hook::run(branch_switch),
         Commands::Serve { full } => cmd::serve::run(!full),
         Commands::ServeDaemon { repo_root } => cmd::serve::run_daemon(repo_root),
+        Commands::StorageCleanup => cmd::auto_cleanup::run_worker(),
         Commands::HookContext => cmd::hook_context::run(),
         Commands::Query(q) => cmd::query::run(q),
         Commands::Viz {

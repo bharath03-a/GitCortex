@@ -576,6 +576,7 @@ gcx storage list                        # current repository store size and bran
 gcx storage list --all                  # every store under the local data root (add --json for JSON)
 gcx storage prune                       # preview orphaned stores, backups, or stale unknown stores
 gcx storage prune --orphaned --backups --apply
+gcx storage auto-cleanup                # what the daily cleanup of deleted checkouts removes next (on/off to switch)
 gcx storage gc                          # preview deleted local branches & stale detached snapshots
 gcx storage gc --apply                  # drop eligible branch tables and sidecars
 gcx storage compact                     # preview graph.kuzu payload size

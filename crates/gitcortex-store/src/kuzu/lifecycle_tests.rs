@@ -183,6 +183,8 @@ fn orphan() -> (TempDir, PathBuf, PrunePlan) {
         created_at: 100,
         last_opened_at: 100,
         checkout_parent: None,
+        temp_volume: None,
+        evidence_complete: false,
     };
     write_repo_meta_in_dir(&dir, &meta).unwrap();
     let plan = plan_prune(root.path(), &PrunePolicy::default()).unwrap();
