@@ -142,7 +142,7 @@ class McpSession:
             self.process.stdin.close()
             self.process.wait(timeout=10)
         except (OSError, subprocess.TimeoutExpired):
-            pass
+            pass  # the group is killed below either way
         kill_group(self.process.pid)
 
     def _send(self, message: dict) -> None:
@@ -241,6 +241,18 @@ def _get(opener, url: str) -> str:
     return body
 
 
+def _first_get(opener, url: str, process: subprocess.Popen) -> str:
+    """The server announces itself just before it accepts connections."""
+    for _ in range(50):
+        if process.poll() is not None:
+            break
+        try:
+            return _get(opener, url)
+        except CheckFailed:
+            time.sleep(0.2)
+    return _get(opener, url)
+
+
 def check_viz(repo: Repo) -> str:
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
@@ -264,14 +276,7 @@ def check_viz(repo: Repo) -> str:
             if process.poll() is not None or time.monotonic() > deadline:
                 raise CheckFailed(f"gcx viz did not start: {tail(log.read_text())}")
             time.sleep(0.2)
-        for attempt in range(50):
-            try:
-                page = _get(opener, f"{base}/")
-                break
-            except CheckFailed:
-                if attempt == 49 or process.poll() is not None:
-                    raise
-                time.sleep(0.2)
+        page = _first_get(opener, f"{base}/", process)
         if "Viz frontend not built" in page:
             raise CheckFailed("gcx viz serves the placeholder page, not the frontend")
         pending, seen = html_assets(page), set()

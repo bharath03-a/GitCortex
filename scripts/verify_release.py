@@ -31,8 +31,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import release_journey as journey  # noqa: E402
 import release_sandbox as sandbox  # noqa: E402
-from release_sandbox import CheckFailed  # noqa: E402
 
+CheckFailed = sandbox.CheckFailed
 REPO = "bharath03-a/GitCortex"
 TAP_FORMULA = (
     "https://raw.githubusercontent.com/bharath03-a/homebrew-tap/HEAD/"
@@ -107,6 +107,8 @@ def verify_sha256(path: Path, expected: str) -> None:
 
 
 def safe_extract(archive: Path, destination: Path, symlinks: bool = False) -> None:
+    if not hasattr(tarfile, "data_filter"):
+        raise CheckFailed("this Python cannot extract safely; use 3.12 or newer")
     destination.mkdir(parents=True)
     with tarfile.open(archive) as handle:
         for member in handle.getmembers():
@@ -121,10 +123,7 @@ def safe_extract(archive: Path, destination: Path, symlinks: bool = False) -> No
                 )
             ):
                 raise CheckFailed(f"unsafe archive member: {member.name}")
-        if hasattr(tarfile, "data_filter"):
-            handle.extractall(destination, filter="data")
-        else:
-            handle.extractall(destination)
+        handle.extractall(destination, filter="data")
 
 
 def host_target() -> str:
