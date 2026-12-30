@@ -1101,8 +1101,9 @@ pub(crate) fn reconcile_disk(
         // Only a full run knows again which files are missing.
         sync_commit(root, store, branch, head, true, snapshots)?;
     }
-    if interrupted {
-        // The rebuild has just read every tracked file from disk.
+    let rules = super::ignore_rules::rules_hash(root)?;
+    if interrupted && super::ignore_rules::indexed_rules_match(root, branch, &rules)? {
+        // The rebuild has just read every tracked file under these rules.
         let paths: Vec<_> = super::readiness::changed_sources(root)?
             .into_iter()
             .map(|path| root.join(path))
@@ -1425,13 +1426,7 @@ pub(crate) fn sync_commit(
     if base.is_none() {
         store.set_index_derivation_version(branch, gitcortex_indexer::INDEX_DERIVATION_VERSION)?;
     }
-    if let Some(rules) = rules_before.as_ref() {
-        if super::ignore_rules::rules_hash(root).ok() == rules_before
-            && !super::ignore_rules::rules_modified(root, head).unwrap_or(true)
-        {
-            super::ignore_rules::persist_indexed_rules(root, branch, rules.as_deref())?;
-        }
-    }
+    super::ignore_rules::record_run_rules(root, branch, rules_before.as_ref())?;
     super::unindexed::record(&mut *store, branch, &diff, base.is_none())?;
     for file in diff.unindexed_files.iter().filter(|file| file.retry) {
         snapshots.remove(&file.path);
@@ -1626,6 +1621,43 @@ mod tests {
         assert_eq!(check(&mut store), None, "rules changed");
         std::fs::remove_file(&rules).expect("remove");
         assert_eq!(check(&mut store), None, "rules removed");
+    }
+
+    #[test]
+    fn rules_restored_during_a_repair_do_not_certify_its_graph() {
+        use crate::mcp::test_support::{commit_file, lock_stores, TempRepo};
+        let _guard = lock_stores();
+        let repo = TempRepo::init();
+        let root = repo.path();
+        std::fs::create_dir_all(root.join(".gitcortex")).expect("mkdir");
+        commit_file(root, ".gitcortex/ignore", "ignored.rs\n", "rules");
+        commit_file(root, "ignored.rs", "pub fn ignored() {}\n", "ignored");
+        let head = commit_file(root, "kept.rs", "pub fn kept() {}\n", "kept");
+        let mut store = KuzuGraphStore::open(root).expect("store");
+        let revision = AtomicU64::new(0);
+        assert!(clean_startup(root, &mut store, "main", &head, &revision).is_some());
+        let marker = gitcortex_store::branch::mutation_marker_path(store.repo_id(), "main");
+        std::fs::write(marker, "").expect("interrupt");
+
+        let store = Arc::new(Mutex::new(store));
+        let state = || {
+            let store = store.lock().expect("store");
+            let kept = store.lookup_symbol("main", "kept", false).expect("kept");
+            let state = super::super::readiness::inspect(root, &*store, "main").state;
+            (!kept.is_empty(), state)
+        };
+        let mut snapshots = HashMap::new();
+        let rules = root.join(".gitcortex/ignore");
+        std::fs::write(&rules, "kept.rs\n").expect("edit");
+        sync_commit(root, &store, "main", &head, true, &mut snapshots).expect("repair");
+        std::fs::write(&rules, "ignored.rs\n").expect("restore");
+        apply_disk_batch(root, &store, "main", &head, &[], &revision, &mut snapshots)
+            .expect("batch");
+        assert!(!state().0);
+        assert_ne!(state().1, "ready");
+
+        reconcile_disk(root, &store, "main", &head, &revision, &mut snapshots).expect("reconcile");
+        assert_eq!(state(), (true, "ready"));
     }
 
     #[test]

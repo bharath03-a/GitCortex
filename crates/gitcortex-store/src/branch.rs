@@ -1152,7 +1152,7 @@ pub const MAX_AUTOMATIC_REPAIRS: usize = 3;
 /// The interruption marker holds one byte for each repair that was started.
 pub(crate) fn claim_repair(repo_id: &str, branch: &str) -> Result<bool> {
     let path = mutation_marker_path(repo_id, branch);
-    let started = match fs::metadata(&path) {
+    let started = match fs::symlink_metadata(&path) {
         Ok(marker) => marker.len(),
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error.into()),
