@@ -1,5 +1,5 @@
 suite = "unforced-v1"
-version = 1
+version = 2
 # Repos and graph-task ground truth are inherited from the core suite so the
 # pinned commits and required evidence stay single-sourced.
 core_suite = "suite.toml"
@@ -31,14 +31,14 @@ kind = "graph"
 core = "requests-callers-send"
 
 [[tasks]]
-id = "ripgrep-impact-line-number"
+id = "ripgrep-impact-multi-line-with-matcher"
 kind = "graph"
-core = "ripgrep-impact-line-number"
+core = "ripgrep-impact-multi-line-with-matcher"
 
 [[tasks]]
-id = "ripgrep-callers-line-number"
+id = "ripgrep-callers-multi-line-with-matcher"
 kind = "graph"
-core = "ripgrep-callers-line-number"
+core = "ripgrep-callers-multi-line-with-matcher"
 
 [[tasks]]
 id = "hono-impact-compose"

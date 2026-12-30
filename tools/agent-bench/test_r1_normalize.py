@@ -160,13 +160,17 @@ class NormalizeTest(unittest.TestCase):
         self.assertEqual(code, 2)
 
 
+# The v0.8.0 trace was recorded against version 1 of the suite.
+SUITE_V1 = Path(__file__).resolve().parent / "fixtures/suite-core-retrieval-v1.toml"
+
+
 class RetrievalNormalizeTest(unittest.TestCase):
     def test_real_v080_baseline_against_itself_is_non_inferior(self) -> None:
         trace = Path(r1_normalize.ROOT / "docs/benchmarks/v0.8.0/det-35.jsonl")
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "out.json"
             code = r1_normalize.main(["retrieval", "--trace", str(trace), "--baseline-trace", str(trace), "--id", "r",
-                                      "--candidate-commit", COMMIT, "--out", str(out)])
+                                      "--candidate-commit", COMMIT, "--out", str(out), "--suite", str(SUITE_V1)])
             self.assertEqual(code, 0)
             result = json.loads(out.read_text())
         self.assertEqual(len(result["tasks"]), 35)
@@ -186,7 +190,8 @@ class RetrievalNormalizeTest(unittest.TestCase):
             trace.write_text("".join(json.dumps(row) + "\n" for row in head), encoding="utf-8")
             out = Path(tmp) / "out.json"
             code = r1_normalize.main(["retrieval", "--trace", str(trace), "--baseline-trace", str(source), "--id", "r",
-                                      "--candidate-commit", COMMIT, "--out", str(out), "--root", "/"])
+                                      "--candidate-commit", COMMIT, "--out", str(out), "--root", "/",
+                                      "--suite", str(SUITE_V1)])
             self.assertEqual(code, 0)
             result = json.loads(out.read_text())
         self.assertEqual(result["possible_match_only_tasks"], [marked["task_id"]])
