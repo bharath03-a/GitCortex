@@ -15,7 +15,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from release_sandbox import CheckFailed, Sandbox, kill_group, spawn, tail
+from release_sandbox import CheckFailed, Sandbox, exited, spawn, stop, tail
 
 HOOKS = ("post-commit", "post-merge", "post-rewrite", "post-checkout")
 INIT_TIMEOUT = 300
@@ -126,6 +126,14 @@ class McpSession:
         self.lines.put(None)
 
     def __enter__(self) -> "McpSession":
+        try:
+            self._handshake()
+        except BaseException:
+            self.__exit__()  # Python skips it when __enter__ raises
+            raise
+        return self
+
+    def _handshake(self) -> None:
         self.request(
             "initialize",
             {
@@ -135,15 +143,14 @@ class McpSession:
             },
         )
         self._send({"jsonrpc": "2.0", "method": "notifications/initialized"})
-        return self
 
     def __exit__(self, *_exc) -> None:
         try:
             self.process.stdin.close()
-            self.process.wait(timeout=10)
-        except (OSError, subprocess.TimeoutExpired):
+        except OSError:
             pass  # the group is killed below either way
-        kill_group(self.process.pid)
+        exited(self.process.pid, 10)
+        stop(self.process)
 
     def _send(self, message: dict) -> None:
         try:
@@ -244,7 +251,7 @@ def _get(opener, url: str) -> str:
 def _first_get(opener, url: str, process: subprocess.Popen) -> str:
     """The server announces itself just before it accepts connections."""
     for _ in range(50):
-        if process.poll() is not None:
+        if exited(process.pid):
             break
         try:
             return _get(opener, url)
@@ -273,7 +280,7 @@ def check_viz(repo: Repo) -> str:
         deadline = time.monotonic() + SERVER_TIMEOUT
         # The port could be taken by someone else: only trust our live process.
         while "listening" not in log.read_text() and "Viz →" not in log.read_text():
-            if process.poll() is not None or time.monotonic() > deadline:
+            if exited(process.pid) or time.monotonic() > deadline:
                 raise CheckFailed(f"gcx viz did not start: {tail(log.read_text())}")
             time.sleep(0.2)
         page = _first_get(opener, f"{base}/", process)
@@ -294,8 +301,7 @@ def check_viz(repo: Repo) -> str:
         if "src/lib.rs" not in context:
             raise CheckFailed(f"viz API does not know leaf_helper: {tail(context)}")
     finally:
-        kill_group(process.pid)
-        process.wait()
+        stop(process)
     return f"page, {len(seen)} assets and graph API served"
 
 
@@ -429,6 +435,9 @@ def upgrade_steps(
         repo = state["repo"]
         repo.write("src/lib.rs", LIB_V2)
         out = repo.commit("commit with the old hooks")
+        # The old hook swallows a crash; a half-done write leaves this marker.
+        if list(Path(sb.env["HOME"]).rglob("*.mutating")):
+            raise CheckFailed(f"the hook died while writing the graph: {tail(out)}")
         hook = repo.gcx("hook")
         if hook.code < 0 or "panicked" in out + hook.out:
             raise CheckFailed(
@@ -500,31 +509,31 @@ def interrupted_steps(sb: Sandbox) -> list[tuple[str, object]]:
         try:
             # `.mutating` exists exactly while gcx rewrites the graph tables.
             while not any(home.rglob("*.mutating")):
-                if process.poll() is not None or time.monotonic() > deadline:
+                if exited(process.pid) or time.monotonic() > deadline:
                     raise CheckFailed(
                         "could not interrupt: the re-index was never seen writing"
                     )
                 time.sleep(0.002)
         finally:
             # SIGKILL only: a following SIGTERM can win on a process busy in I/O.
-            kill_group(process.pid, (signal.SIGKILL,))
-            process.wait(timeout=30)
+            stop(process, (signal.SIGKILL,))
         if process.returncode != -signal.SIGKILL:
             raise CheckFailed(f"could not interrupt: the re-index exited with {process.returncode}")
+        if not any(home.rglob("*.mutating")):
+            raise CheckFailed("could not interrupt: the write had already ended")
         return "killed gcx hook while it was writing the graph"
 
     def fails_closed() -> str:
-        """A half-written graph must be refused or be complete, never partial."""
+        """Half-written tables must be refused, not answered from."""
         repo = state["repo"]
-        for index in (0, INTERRUPT_FILES - 1):
-            query = repo.gcx("query", "lookup-symbol", f"f_{index}_0")
-            if query.code != 0 and "gcx init" not in query.out:
-                raise CheckFailed(f"query fails without advice: {tail(query.out)}")
-            if query.code == 0 and f"src/m{index}.rs" not in query.out:
+        for args in (("status",), ("query", "lookup-symbol", "f_0_0")):
+            result = repo.gcx(*args)
+            if result.code == 0 or "interrupt" not in result.out.lower():
                 raise CheckFailed(
-                    f"query succeeds but lacks f_{index}_0: {tail(query.out)}"
+                    f"`gcx {args[0]}` does not refuse the interrupted graph "
+                    f"(exit {result.code}): {tail(result.out)}"
                 )
-        return "queries after the kill are complete or name gcx init"
+        return "status and query refuse the interrupted graph"
 
     def recovers() -> str:
         """Ordinary use only: a commit and an editor session, never `gcx init`."""

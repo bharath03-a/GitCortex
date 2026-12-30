@@ -382,7 +382,7 @@ def unregister_siblings(lock: str, names: set[str]) -> str:
 
 def export_head(source: Path, sb: sandbox.Sandbox) -> Path:
     """The committed tree plus the built viz bundle, outside the user's HOME."""
-    dirty = sb.run(["git", "status", "--porcelain"], source).require().out.strip()
+    dirty = sb.run(["git", "--no-optional-locks", "status", "--porcelain"], source).require().out.strip()
     if dirty:
         raise CheckFailed(
             f"commit or stash first; a tag would not hold: {sandbox.tail(dirty)}"

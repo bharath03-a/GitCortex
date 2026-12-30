@@ -4,6 +4,7 @@ import os
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -108,6 +109,26 @@ class SandboxTests(unittest.TestCase):
             sb.use_gcx(binary)
             link = Path(sb.env["HOME"], ".cargo/bin/gcx")
             self.assertEqual(link.resolve(), binary.resolve())
+
+    def test_stragglers_die_and_the_exit_code_is_kept(self):
+        with tempfile.TemporaryDirectory() as root:
+            result = sandbox.run(
+                ["sh", "-c", "sleep 30 & echo $!; exit 7"],
+                Path(root),
+                dict(os.environ),
+                timeout=20,
+            )
+        self.assertEqual(result.code, 7)
+        with self.assertRaises(ProcessLookupError):
+            for _ in range(100):
+                os.kill(int(result.out), 0)
+                time.sleep(0.05)
+
+    def test_nothing_starts_after_cleanup(self):
+        self.addCleanup(sandbox._shutting_down.clear)
+        sandbox.kill_all()
+        with self.assertRaisesRegex(sandbox.CheckFailed, "shutting down"):
+            sandbox.run(["true"], Path.cwd(), dict(os.environ))
 
     def test_timeout_fails_and_kills_the_process_group(self):
         with tempfile.TemporaryDirectory() as root:

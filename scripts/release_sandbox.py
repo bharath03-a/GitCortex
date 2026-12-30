@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import os
+import select
 import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
@@ -36,6 +38,7 @@ OUTPUT_TAIL = 600
 _live_groups: set[int] = set()
 # Reentrant: the signal handler may interrupt the thread that holds it.
 _groups_lock = threading.RLock()
+_shutting_down = threading.Event()
 
 
 class CheckFailed(Exception):
@@ -63,22 +66,67 @@ def kill_group(pgid: int, signals=(signal.SIGTERM, signal.SIGKILL)) -> None:
 
 
 def kill_all() -> None:
+    """Final cleanup: no process can be started or reaped while it signals."""
     with _groups_lock:
-        groups = list(_live_groups)
-    for pgid in groups:
-        kill_group(pgid)
+        _shutting_down.set()
+        for pgid in list(_live_groups):
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass  # already gone
+        _live_groups.clear()
 
 
 def spawn(argv: list[str], cwd: Path, env: dict[str, str], **pipes) -> subprocess.Popen:
-    try:
-        process = subprocess.Popen(
-            argv, cwd=cwd, env=env, start_new_session=True, text=True, **pipes
-        )
-    except OSError as error:
-        raise CheckFailed(f"cannot start {argv[0]}: {error}") from error
     with _groups_lock:
+        if _shutting_down.is_set():
+            raise CheckFailed("the harness is shutting down")
+        try:
+            process = subprocess.Popen(
+                argv, cwd=cwd, env=env, start_new_session=True, text=True, **pipes
+            )
+        except OSError as error:
+            raise CheckFailed(f"cannot start {argv[0]}: {error}") from error
         _live_groups.add(process.pid)
     return process
+
+
+def exited(pid: int, timeout: float = 0) -> bool:
+    """Wait for a child to exit without reaping it.
+
+    An unreaped leader keeps its PID and process group reserved, so the group
+    can still be signalled without reaching a process someone else started.
+    """
+    if hasattr(os, "waitid"):
+        end = time.monotonic() + timeout
+        flags = os.WEXITED | os.WNOWAIT | os.WNOHANG
+        while not os.waitid(os.P_PID, pid, flags):
+            if time.monotonic() >= end:
+                return False
+            time.sleep(0.01)
+        return True
+    queue = select.kqueue()
+    event = select.kevent(
+        pid,
+        filter=select.KQ_FILTER_PROC,
+        flags=select.KQ_EV_ADD,
+        fflags=select.KQ_NOTE_EXIT,
+    )
+    try:
+        return bool(queue.control([event], 1, timeout))
+    except ProcessLookupError:
+        return True  # already exited
+    finally:
+        queue.close()
+
+
+def stop(process: subprocess.Popen, signals=(signal.SIGTERM, signal.SIGKILL)) -> None:
+    """Kill the group of a not yet reaped child, then reap it."""
+    kill_group(process.pid, signals)
+    try:
+        process.wait(timeout=30)
+    except subprocess.TimeoutExpired as error:
+        raise CheckFailed(f"process {process.pid} survived SIGKILL") from error
 
 
 @dataclass(frozen=True)
@@ -98,25 +146,24 @@ def run(
     argv: list[str], cwd: Path, env: dict[str, str], timeout: float = DEFAULT_TIMEOUT
 ) -> Result:
     """Run to completion with a timeout; stdout and stderr are combined."""
-    process = spawn(
-        argv,
-        cwd,
-        env,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        errors="replace",
-    )
-    try:
-        out, _ = process.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired as error:
-        kill_group(process.pid)
-        process.communicate()
-        raise CheckFailed(
-            f"`{' '.join(argv[:3])}` timed out after {timeout}s"
-        ) from error
-    kill_group(process.pid)
-    return Result(argv, process.returncode, out)
+    # A file, not a pipe: a straggler holding it open cannot block the read.
+    with tempfile.TemporaryFile("w+", errors="replace") as output:
+        process = spawn(
+            argv,
+            cwd,
+            env,
+            stdin=subprocess.DEVNULL,
+            stdout=output,
+            stderr=subprocess.STDOUT,
+        )
+        try:
+            finished = exited(process.pid, timeout)
+        finally:
+            stop(process)
+        if not finished:
+            raise CheckFailed(f"`{' '.join(argv[:3])}` timed out after {timeout}s")
+        output.seek(0)
+        return Result(argv, process.returncode, output.read())
 
 
 # ── sandbox ──────────────────────────────────────────────────────────────────
