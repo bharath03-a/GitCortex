@@ -94,13 +94,13 @@ class ReleaseGateTests(unittest.TestCase):
             d["tasks"][0]["quality_non_inferior"] = all(non_inferior)
         self.mutate(lane, change)
 
-    def test_one_noisy_native_sample_passes_when_lane_mean_holds(self):
+    def test_gains_in_other_rounds_do_not_pay_for_a_large_loss(self):
         self.scores(2, [1.0, 0.5, 1.0], [0.5, 1.0, 0.5], [True, False, True])
-        self.assertEqual(self.check(), [])
+        self.assert_only_the_cap(self.check(), "0.1667")
 
-    def test_native_lane_mean_below_baseline_fails(self):
+    def test_native_lane_loss_far_above_the_cap_fails(self):
         self.scores(2, [1.0, 0.5, 0.5], [1.0, 1.0, 0.5], [True, False, True])
-        self.assertTrue(any("mean gcx quality" in e for e in self.check()))
+        self.assertTrue(any("gross quality loss" in e for e in self.check()))
 
     def test_native_task_regressed_in_every_round_fails(self):
         self.scores(1, [0.9, 0.9, 0.9], [1.0, 1.0, 1.0], [False, False, False])
@@ -136,11 +136,85 @@ class ReleaseGateTests(unittest.TestCase):
         self.assertTrue(any("/task:" in e and "mean gcx quality" in e for e in errors), errors)
 
     def test_majority_of_rounds_regressed_with_one_tie_fails(self):
-        # Task mean stays within QUALITY_MARGIN; only the per-round majority catches it.
+        # The lane mean holds and the task is above the floor; only the per-round majority catches it.
         self.native_tasks(2, [([0.54, 0.54, 1.0], [0.6, 0.6, 1.0]), self.GAIN, self.GAIN])
         errors = self.check()
         self.assertTrue(any("/task:" in e and "majority" in e for e in errors), errors)
-        self.assertFalse(any("mean gcx quality" in e for e in errors), errors)
+        self.assertFalse(any("gross quality loss" in e or "mean gcx" in e for e in errors), errors)
+
+    TIED = ([1.0, 1.0, 1.0], [1.0, 1.0, 1.0])
+    ONE_LOSS = ([0.5, 1.0, 1.0], [1.0, 1.0, 1.0])
+
+    def test_one_lower_sample_passes_when_the_lane_holds(self):
+        self.native_tasks(2, [self.ONE_LOSS] + [self.TIED] * 8)  # lane drop 0.5/27 = 0.019
+        self.assertEqual(self.check(), [])
+
+    def assert_only_the_cap(self, errors, loss):
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn(f"claude-code-mcp-candidate: gcx gross quality loss {loss} per sample above the cap 0.02", errors[0])
+
+    def test_four_half_losses_in_105_samples_pass(self):
+        self.native_tasks(2, [self.ONE_LOSS] * 4 + [self.TIED] * 31)
+        self.assertEqual(self.check(), [])
+
+    def test_five_half_losses_in_105_samples_fail(self):
+        self.native_tasks(2, [self.ONE_LOSS] * 5 + [self.TIED] * 30)
+        self.assert_only_the_cap(self.check(), "0.0238")
+
+    def test_gains_elsewhere_do_not_pay_for_a_missed_round_in_17_tasks(self):
+        missed_round = ([0.0, 1.0, 1.0], [1.0, 1.0, 1.0])
+        self.native_tasks(2, [missed_round] * 17 + [self.GAIN] * 18)  # gcx mean 0.838, baseline 0.486
+        self.assert_only_the_cap(self.check(), "0.1619")
+
+    def test_lane_loss_exactly_at_the_cap_passes(self):
+        self.scores(2, [0.94, 1.0, 1.0], [1.0, 1.0, 1.0], [False, True, True])
+        self.assertEqual(self.check(), [])
+
+    def test_two_of_three_lower_rounds_fail_even_when_the_lane_holds(self):
+        self.native_tasks(2, [([0.999, 0.999, 1.0], [1.0, 1.0, 1.0]), self.GAIN])
+        errors = self.check()
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("/task: gcx not below baseline in only 1/3 rounds", errors[0])
+
+    def test_every_lower_native_sample_is_listed(self):
+        self.scores(1, [0.5, 1.0, 1.0], [1.0, 1.0, 0.5], [False, True, True])
+        self.scores(2, [1.0, 1.0, 0.999], [1.0, 1.0, 1.0], [True, True, False])
+        outcome = gate.outcome(self.root, self.manifest, ["kept"])
+        self.assertEqual(outcome["ready"], False)
+        self.assertEqual(outcome["errors"], ["kept"])
+        self.assertEqual(outcome["lower_samples"], [
+            {"result_id": "codex-graph-cli-candidate", "task_id": "task", "round": 1, "gcx": 0.5, "baseline": 1.0},
+            {"result_id": "claude-code-mcp-candidate", "task_id": "task", "round": 3, "gcx": 0.999, "baseline": 1.0}])
+
+    def test_only_native_lanes_are_listed_and_listing_does_not_fail_the_gate(self):
+        self.scores(2, [0.97, 1.0, 1.0], [1.0, 0.5, 1.0], [False, True, True])
+        self.scores(3, [0.5, 1.0, 1.0], [1.0, 1.0, 1.0], [False, True, True])
+        outcome = gate.outcome(self.root, self.manifest, self.check())
+        self.assertTrue(outcome["ready"], outcome["errors"])
+        self.assertEqual([s["result_id"] for s in outcome["lower_samples"]], ["claude-code-mcp-candidate"])
+
+    def test_listing_reads_each_result_once_and_only_checksummed_files_inside_the_root(self):
+        self.scores(2, [0.5, 1.0, 1.0], [1.0, 1.0, 1.0], [False, True, True])
+        entry = self.manifest["results"][2]
+        self.manifest["results"].append(dict(entry))
+        self.assertEqual(len(gate.lower_samples(self.root, self.manifest)), 1)
+        self.manifest["results"] = [dict(entry, sha256="f" * 64)]
+        self.assertEqual(gate.lower_samples(self.root, self.manifest), [])
+        inner = self.root / "inner"
+        inner.mkdir()
+        self.manifest["results"] = [dict(entry, path="../" + entry["path"])]  # real file, matching checksum
+        self.assertEqual(gate.lower_samples(inner, self.manifest), [])
+
+    def test_listing_skips_an_id_already_used_by_a_non_native_result(self):
+        self.scores(2, [0.5, 1.0, 1.0], [1.0, 1.0, 1.0], [False, True, True])
+        self.mutate(0, lambda d: d.update(id="claude-code-mcp-candidate"))
+        self.assertEqual(gate.lower_samples(self.root, self.manifest), [])
+
+    def test_listing_lower_samples_survives_broken_evidence(self):
+        self.mutate(1, lambda d: d.update(tasks=[None, {"id": "task", "samples": [None, {"round": 1}]}]))
+        (self.root / self.manifest["results"][2]["path"]).unlink()
+        self.assertEqual(gate.outcome(self.root, self.manifest, [])["lower_samples"], [])
+        self.assertEqual(gate.outcome(self.root, {"results": None}, [])["lower_samples"], [])
 
     def test_flag_disagreeing_with_scores_fails(self):
         self.scores(2, [1.0, 1.0, 1.0], [0.5, 1.0, 1.0], [False, True, True])
@@ -156,7 +230,7 @@ class ReleaseGateTests(unittest.TestCase):
                 self.assertTrue(any("[0, 1]" in e for e in errors), errors)
 
     def test_healthy_multi_task_native_lane_passes(self):
-        self.native_tasks(2, [([1.0, 0.5, 1.0], [1.0, 1.0, 0.5]), ([0.97, 1.0, 1.0], [1.0, 1.0, 1.0]), self.GAIN])
+        self.native_tasks(2, [([1.0, 0.95, 1.0], [1.0, 1.0, 0.5]), ([0.97, 1.0, 1.0], [1.0, 1.0, 1.0]), self.GAIN])
         self.assertEqual(self.check(), [])
 
     def test_native_samples_without_scores_fail_closed(self):
@@ -415,17 +489,14 @@ class NormalizedNativeLaneTests(unittest.TestCase):
             self.assertIn(fragment, error)
 
     def test_one_sample_slightly_below_baseline_passes(self):
-        self.assertEqual(self.check([9, 10, 10], [10, 10, 9]), [])
+        self.assertEqual(self.check([9, 10, 10, 10, 10, 10], [10, 10, 9, 10, 10, 10]), [])
 
-    def test_lane_mean_still_has_no_margin(self):
-        self.assert_only(self.check([9, 10, 10], [10, 10, 10]), "candidate: mean gcx quality")
-
-    def test_per_task_regression_beyond_margin_fails(self):
-        self.assert_only(self.check([7, 10, 10], [10, 10, 9]),
-                         "/task: mean gcx quality", "candidate: mean gcx quality")
+    def test_gross_loss_above_the_cap_fails(self):
+        self.assert_only(self.check([9, 10, 10], [10, 10, 9]), "candidate: gcx gross quality loss 0.0333")
 
     def test_loss_in_majority_of_rounds_fails(self):
-        self.assert_only(self.check([9, 9, 10], [10, 10, 8]), "strict majority")
+        self.assert_only(self.check([9, 9, 10], [10, 10, 8]), "not below baseline in only 1/3 rounds",
+                         "candidate: gcx gross quality loss 0.0667")
 
     def test_errored_arm_fails(self):
         for arm in ["gcx_arm", "baseline_arm"]:
@@ -462,13 +533,8 @@ class NormalizedNativeLaneTests(unittest.TestCase):
 
     def test_claim_cannot_cite_a_task_with_a_lower_sample(self):
         self.fixture.manifest["claims"] = [{"id": "claim", "result_id": "claude-code-mcp-candidate", "task_ids": ["task"]}]
-        self.assert_only(self.check([9, 10, 10], [10, 10, 9]), "claim claim: matching result")
+        self.assert_only(self.check([9, 10, 10, 10, 10, 10], [10, 10, 9, 10, 10, 10]), "claim claim: matching result")
         self.assertEqual(self.check([10, 10, 10], [10, 10, 9]), [])
-
-    def test_lone_loss_on_a_two_item_task_exceeds_the_margin(self):
-        # suite.toml tasks have 1 or 2 required items: the smallest loss moves a 3-round task mean by 0.167.
-        self.assert_only(self.check([5, 10, 10], [10, 10, 10]),
-                         "/task: mean gcx quality", "candidate: mean gcx quality")
 
 
 if __name__ == "__main__":
