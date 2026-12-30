@@ -271,6 +271,21 @@ mod tests {
     use crate::mcp::tools::GitCortexServer;
 
     #[test]
+    fn only_a_hint_about_hidden_matches_is_redundant() {
+        let redundant = |state: &str, hidden: usize| {
+            let mut data = serde_json::json!({
+                "coverage": {"confidence_mix": {"inferred_omitted": hidden}},
+                "index": {"state": state},
+                "next_action": "Verify name-only matches in source.",
+            });
+            hint_is_redundant(data.as_object_mut().unwrap())
+        };
+        assert!(redundant("ready", 3) && redundant("unverified", 3));
+        assert!(!redundant("ready", 0));
+        assert!(!redundant("degraded", 3) && !redundant("stale", 3));
+    }
+
+    #[test]
     fn initialize_returns_bounded_instructions() {
         for compact in [true, false] {
             let instructions = run_async(|repo| async move {

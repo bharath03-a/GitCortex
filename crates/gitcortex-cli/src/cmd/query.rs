@@ -432,9 +432,25 @@ pub fn run(cmd: QueryCmd) -> Result<()> {
 
 /// Printed by `println!` after the payload.
 const NEWLINE_BYTES: usize = 1;
-/// Field that only MCP answers carry. Leaving room for it (and so for the
-/// newline) lists the same possible matches here as over MCP.
+/// Field that the first MCP answer of a session has and the CLI does not.
 const MCP_ONLY_BYTES: usize = r#","graph_generation":0"#.len();
+
+/// Leaves room for `MCP_ONLY_BYTES`, so that the possible matches are the ones
+/// an MCP answer lists, unless that would cost a confirmed row.
+fn enforce_cli_budget(data: &mut serde_json::Map<String, serde_json::Value>, budget: usize) {
+    use gitcortex_mcp::mcp::agent::enforce_envelope_budget;
+    let as_mcp = data.contains_key("possible_matches").then(|| {
+        let mut copy = data.clone();
+        enforce_envelope_budget(&mut copy, budget, MCP_ONLY_BYTES);
+        copy
+    });
+    enforce_envelope_budget(data, budget, NEWLINE_BYTES);
+    if let Some(copy) = as_mcp {
+        if copy["coverage"]["returned"] == data["coverage"]["returned"] {
+            *data = copy;
+        }
+    }
+}
 
 fn format_indexed_json(
     mut data: serde_json::Value,
@@ -447,12 +463,7 @@ fn format_indexed_json(
             index.state == "ready" && !gitcortex_mcp::mcp::guidance::hides_inferred(object);
         object.insert("evidence_complete".to_owned(), json!(complete));
         if let Some(budget) = budget_tokens {
-            let framing = if object.contains_key("possible_matches") {
-                MCP_ONLY_BYTES
-            } else {
-                NEWLINE_BYTES
-            };
-            gitcortex_mcp::mcp::agent::enforce_envelope_budget(object, budget, framing);
+            enforce_cli_budget(object, budget);
         }
     }
     data.to_string()
@@ -787,6 +798,39 @@ mod tests {
                 cli["possible_matches"], mcp["possible_matches"],
                 "pad={pad}"
             );
+        }
+    }
+
+    #[test]
+    fn room_for_mcp_fields_never_costs_a_confirmed_row() {
+        const BUDGET_TOKENS: usize = 600;
+        let index = sample_index("ready");
+        let rows = |n: usize| -> Vec<_> {
+            (0..n)
+                .map(|i| json!({"relation": "called_by", "qualified_name": format!("m::f{i}"), "file": "src/adapters/collections.rs", "line": i}))
+                .collect()
+        };
+        for (confirmed, possible) in [(5, 5), (20, 5)] {
+            for pad in 0..150 {
+                let raw = json!({
+                    "answer": "x".repeat(1100 + pad),
+                    "evidence": rows(confirmed),
+                    "possible_matches": rows(possible),
+                    "coverage": {"total": confirmed, "confidence_mix": {"inferred_omitted": possible}},
+                });
+                let mut newline_only = raw.as_object().unwrap().clone();
+                newline_only.insert("index".to_owned(), json!(index));
+                newline_only.insert("evidence_complete".to_owned(), json!(false));
+                gitcortex_mcp::mcp::agent::enforce_envelope_budget(
+                    &mut newline_only,
+                    BUDGET_TOKENS,
+                    NEWLINE_BYTES,
+                );
+                let cli = format_indexed_json(raw, &index, Some(BUDGET_TOKENS));
+                assert!(cli.len() < BUDGET_TOKENS * 4);
+                let cli: serde_json::Value = serde_json::from_str(&cli).unwrap();
+                assert_eq!(cli["evidence"], newline_only["evidence"], "pad={pad}");
+            }
         }
     }
 
