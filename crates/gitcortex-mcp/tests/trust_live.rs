@@ -954,3 +954,51 @@ async fn a_file_is_named_while_it_cannot_be_read_and_indexed_afterwards() {
     assert!(found["index"]["reason"].is_null(), "{found}");
     live.client.cancel().await.unwrap();
 }
+
+/// Leaves `branch` as a writer killed between its delete and its insert does.
+fn interrupt_write(repo: &TestRepo, branch: &str) {
+    let mut store = KuzuGraphStore::open(repo.root()).unwrap();
+    let removal = gitcortex_core::graph::GraphDiff {
+        removed_files: vec!["a.rs".into()],
+        ..Default::default()
+    };
+    store.set_working_tree_dirty(branch, true).unwrap();
+    store.apply_diff(branch, &removal).unwrap();
+    let marker = gitcortex_store::branch::mutation_marker_path(store.repo_id(), branch);
+    std::fs::File::create(marker).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_daemon_start_repairs_an_interrupted_write() {
+    let repo = seed_repo("clean");
+    interrupt_write(&repo, "main");
+    let live = Live::serve(repo, true).await;
+    let data = live.wait_ready().await;
+    assert_eq!(items(&data).len(), 1, "{data}");
+    live.client.cancel().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_query_repairs_an_interrupted_write_of_another_branch() {
+    let repo = seed_repo("tree");
+    let mut store = KuzuGraphStore::open(repo.root()).unwrap();
+    let sha = repo.git(&["rev-parse", "feat/x"]);
+    gitcortex_mcp::mcp::tree_jobs::apply_tree_index(repo.root(), &mut store, "feat/x", &sha)
+        .unwrap();
+    drop(store);
+    interrupt_write(&repo, "feat/x");
+    let live = Live::serve(repo, true).await;
+    live.wait_ready().await;
+    let params = json!({"name": "feature_only", "branch": "feat/x"});
+    let deadline = tokio::time::Instant::now() + DEADLINE;
+    loop {
+        let data = live.call("lookup_symbol", params.clone()).await;
+        if is_ready(&data) {
+            assert_eq!(items(&data).len(), 1, "{data}");
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{data}");
+        tokio::time::sleep(POLL).await;
+    }
+    live.client.cancel().await.unwrap();
+}

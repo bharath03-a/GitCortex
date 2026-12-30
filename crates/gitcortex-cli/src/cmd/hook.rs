@@ -112,7 +112,7 @@ fn index_head(repo_root: &std::path::Path, branch_switch: bool) -> Result<()> {
         .then(|| due_branch_gc_inventory(repo_root))
         .flatten();
     let mut store = KuzuGraphStore::open(repo_root).context("failed to open graph store")?;
-    store.check_graph_readable(&branch)?;
+    let interrupted = store.mutation_interrupted(&branch)?;
 
     if branch_switch {
         maybe_run_daily_branch_gc(repo_root, &mut store, gc_inventory.as_ref());
@@ -137,7 +137,8 @@ fn index_head(repo_root: &std::path::Path, branch_switch: bool) -> Result<()> {
         .context("failed to create indexer")?
         .with_retries(retries.unwrap_or_default());
     // The overlay may have replaced files outside the commit diff.
-    let from_scratch = dirty_overlay || rules_mismatch || last_sha.is_none() || list_damaged;
+    let from_scratch =
+        interrupted || dirty_overlay || rules_mismatch || last_sha.is_none() || list_damaged;
 
     let (mut diff, head_sha) = indexer
         .run_committed(if from_scratch {
@@ -146,7 +147,7 @@ fn index_head(repo_root: &std::path::Path, branch_switch: bool) -> Result<()> {
             last_sha.as_deref()
         })
         .context("incremental index failed")?;
-    if from_scratch {
+    if from_scratch && !interrupted {
         diff.removed_files.extend(
             store
                 .list_all_nodes(&branch)?
@@ -158,7 +159,12 @@ fn index_head(repo_root: &std::path::Path, branch_switch: bool) -> Result<()> {
 
     gitcortex_mcp::mcp::readiness::remove_overlay_checkpoint(repo_root, &branch)?;
     store.bump_mutation_epoch(&branch)?;
-    if !diff.is_empty() {
+    if interrupted {
+        store.set_working_tree_dirty(&branch, true)?;
+        store
+            .rebuild_interrupted_graph(&branch, &diff)
+            .context("rebuild interrupted index")?;
+    } else if !diff.is_empty() {
         store.set_working_tree_dirty(&branch, true)?;
         store
             .apply_diff(&branch, &diff)
@@ -176,7 +182,7 @@ fn index_head(repo_root: &std::path::Path, branch_switch: bool) -> Result<()> {
     store
         .set_last_indexed_sha(&branch, &head_sha)
         .context("failed to persist sha")?;
-    if !rules_settled || dirty_overlay || !diff.is_empty() {
+    if !rules_settled || dirty_overlay || interrupted || !diff.is_empty() {
         store.set_working_tree_dirty(&branch, !rules_settled)?;
     }
 

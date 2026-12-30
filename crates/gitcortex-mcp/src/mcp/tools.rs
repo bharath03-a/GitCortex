@@ -314,7 +314,9 @@ impl GitCortexServer {
         let mut state = super::readiness::inspect_commit(store, branch, &sha);
         let outdated = super::derivation::is_outdated(&state);
         // Indexing the same commit again would miss the same files.
-        if (!matches!(state.state, "missing" | "stale" | "unverified") && !outdated)
+        if (!matches!(state.state, "missing" | "stale" | "unverified")
+            && !outdated
+            && state.reason != Some("interrupted_mutation"))
             || super::unindexed::is_incomplete(&state)
         {
             return state;

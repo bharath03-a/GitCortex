@@ -21,6 +21,8 @@ const MAX_BATCH_MS: u64 = 2_000;
 const MAX_PENDING: usize = 4096;
 const MIN_IDLE_PROBE: Duration = Duration::from_secs(2);
 const MAX_IDLE_PROBE: Duration = Duration::from_secs(8);
+/// A failed repair rebuilds everything again, so it must not run on every tick.
+const REPAIR_RETRY: Duration = Duration::from_secs(60);
 const RESTART_DELAY: Duration = Duration::from_secs(5);
 
 type EventHandler = Box<dyn FnMut(notify::Result<Event>) + Send>;
@@ -539,6 +541,7 @@ async fn run_watcher(
     let mut last_probe = Instant::now();
     let mut probe_period = MIN_IDLE_PROBE;
     let mut last_head_probe = Instant::now();
+    let mut repair_after: Option<Instant> = None;
     // `.gitcortex/ignore` hash the graph was last reconciled under; events in
     // `.gitcortex/` are not delivered, so rule edits are detected by polling.
     let mut applied_rules: Option<RulesHash> = None;
@@ -640,6 +643,7 @@ async fn run_watcher(
                 if store_arc.is_poisoned() { return; }
                 // One shot, so an elapsed deadline cannot spin the loop.
                 if wakeup.is_some_and(|at| at <= Instant::now()) { wakeup = None; }
+                if repair_after.is_some_and(|at| Instant::now() < at) { continue; }
                 let healthy_idle = previous_scope.is_some() && pending.is_empty()
                     && first_event.is_none() && !unhealthy.load(Ordering::Acquire)
                     && !events_pending.load(Ordering::Acquire) && !rescan.load(Ordering::Acquire);
@@ -764,6 +768,8 @@ async fn run_watcher(
                         unhealthy.store(needs_rescan, Ordering::Release);
                     }
                     Err(error) => {
+                        let interrupted = store_arc.lock().is_ok_and(|store| store.mutation_interrupted(&current).unwrap_or(true));
+                        repair_after = interrupted.then(|| Instant::now() + REPAIR_RETRY);
                         branch_cache.invalidate();
                         rescan.store(true, Ordering::Release);
                         events_pending.store(true, Ordering::Release);
@@ -1088,13 +1094,14 @@ pub(crate) fn reconcile_disk(
     revision: &AtomicU64,
     snapshots: &mut HashMap<PathBuf, Option<String>>,
 ) -> anyhow::Result<()> {
-    let list_damaged = store
-        .lock()
-        .map_err(|_| anyhow::anyhow!("store mutex poisoned"))?
-        .unindexed_files(branch)
-        .is_err();
-    if list_damaged {
+    let needs_full_run = {
+        let store = store
+            .lock()
+            .map_err(|_| anyhow::anyhow!("store mutex poisoned"))?;
         // Only a full run knows again which files are missing.
+        store.mutation_interrupted(branch)? || store.unindexed_files(branch).is_err()
+    };
+    if needs_full_run {
         sync_commit(root, store, branch, head, true, snapshots)?;
     }
     let (indexed, unindexed) = {
@@ -1368,18 +1375,18 @@ pub(crate) fn sync_commit(
     let mut store = store
         .lock()
         .map_err(|_| anyhow::anyhow!("store mutex poisoned"))?;
-    store.check_graph_readable(branch)?;
+    let interrupted = store.mutation_interrupted(branch)?;
     let last = store.last_indexed_sha(branch)?;
     let rules_mismatch = rules_before.as_ref().is_none_or(|rules| {
         !super::ignore_rules::indexed_rules_match(root, branch, rules).unwrap_or(false)
     });
     let retries = super::unindexed::retries(&*store, branch).ok();
-    let from_scratch = rules_mismatch || retries.is_none();
+    let from_scratch = interrupted || rules_mismatch || retries.is_none();
     let base = if from_scratch { None } else { last.as_deref() };
     let (mut diff, indexed_head) = IncrementalIndexer::new(root)?
         .with_retries(retries.unwrap_or_default())
         .run(base)?;
-    if from_scratch {
+    if from_scratch && !interrupted {
         diff.removed_files.extend(
             store
                 .list_all_nodes(branch)?
@@ -1395,7 +1402,11 @@ pub(crate) fn sync_commit(
     super::readiness::remove_overlay_checkpoint(root, branch)?;
     store.bump_mutation_epoch(branch)?;
     store.set_working_tree_dirty(branch, true)?;
-    store.apply_diff(branch, &diff)?;
+    if interrupted {
+        store.rebuild_interrupted_graph(branch, &diff)?;
+    } else {
+        store.apply_diff(branch, &diff)?;
+    }
     if base.is_none() {
         store.set_index_derivation_version(branch, gitcortex_indexer::INDEX_DERIVATION_VERSION)?;
     }

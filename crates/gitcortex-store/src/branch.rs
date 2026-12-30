@@ -1100,7 +1100,7 @@ pub fn interrupted_mutation_action(branch: &str) -> String {
     let recovery = if key_kind(branch) == BranchKind::Commit {
         format!("Run gcx index --commit {branch} to rebuild this snapshot.")
     } else {
-        "Run gcx init on the affected checkout to rebuild the index.".to_owned()
+        "A running MCP server or the next commit on this branch repairs it. To repair it now, run gcx init on the affected checkout.".to_owned()
     };
     format!("A graph mutation was interrupted. {recovery}")
 }
