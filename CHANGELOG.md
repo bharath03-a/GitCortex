@@ -19,6 +19,7 @@ are tag dates.
 - **`gcx status` reports stores without a recorded checkout:** it prints their count, their size, and the command that previews their removal.
 
 ### Fixed
+- **Deeply nested code no longer crashes indexing:** a source file with thousands of nested blocks, parentheses, or chained calls overflowed the stack and ended `gcx` or the MCP daemon. Up to 2,000 syntax levels and 100 nested named scopes are now indexed; a deeper file is left out, and answers name it as missing. Files with thousands of functions side by side or in nested blocks also parse much faster (GCX-8).
 - **One unreadable file no longer stops indexing:** `gcx init` failed in a sparse checkout or on a file without read permission, and a Git object missing from the repository made every later hook fail. Such files are now left out, and each answer says which ones are missing (`unverified`, `files_not_indexed`) until they are indexed. Files outside a sparse checkout are read from Git (GCX-8).
 - **Starting the MCP daemon no longer rebuilds a graph that is up to date:** with the untracked `.gitcortex/ignore` that `gcx init` writes, every daemon start indexed the whole repository again. It now reuses a graph that was built under the same rules (GCX-8).
 - **A symlinked or large `.gitcortex/ignore` no longer re-indexes everything on each commit:** rules behind a symlink or over 256 KiB could not be compared with the indexed ones, so every hook run indexed all files again and readiness stayed `unverified`. If the rules cannot be read at all, the hook now says so (GCX-8).

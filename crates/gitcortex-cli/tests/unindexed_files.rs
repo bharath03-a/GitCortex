@@ -197,3 +197,30 @@ fn init_leaves_out_a_file_it_may_not_read_until_it_can() {
     assert!(found.contains("locked.rs"), "{found}");
     assert!(!found.contains("unverified"), "{found}");
 }
+
+#[test]
+fn a_too_deeply_nested_file_is_named_and_the_rest_is_indexed() {
+    let f = Fixture::new();
+    let deep = format!("{}{}", "mod m {".repeat(30_000), "}".repeat(30_000));
+    write(&f, "deep.rs", &deep);
+    commit(&f, "deep");
+    let out = hook(&f);
+    assert!(out.contains("deep.rs") && out.contains("nested"), "{out}");
+    let found = lookup(&f, "greet");
+    assert!(found.contains("sample.rs"), "{found}");
+    assert!(found.contains("files_not_indexed"), "{found}");
+
+    // Its content is known, so it is neither parsed nor reported as new again.
+    write(&f, "next.rs", "pub fn next() {}\n");
+    commit(&f, "next");
+    let out = hook(&f);
+    assert!(out.contains("-1 files"), "{out}");
+    assert!(out.contains("deep.rs"), "{out}");
+
+    write(&f, "deep.rs", "pub fn shallow() {}\n");
+    commit(&f, "shallow");
+    hook(&f);
+    let found = lookup(&f, "shallow");
+    assert!(found.contains("deep.rs"), "{found}");
+    assert!(!found.contains("unverified"), "{found}");
+}

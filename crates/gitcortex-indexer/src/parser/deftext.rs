@@ -93,16 +93,9 @@ fn truncate_to_char_boundary(s: &str, max_bytes: usize) -> &str {
 /// Recognises tree-sitter comment kinds across the supported languages:
 /// `line_comment`, `block_comment` (Rust), `comment` (everything else).
 fn preceding_doc_comment(source: &[u8], ts_node: TsNode<'_>) -> Option<String> {
-    let parent = ts_node.parent()?;
-    let mut cursor = parent.walk();
-    let siblings: Vec<TsNode<'_>> = parent.named_children(&mut cursor).collect();
-    let pos = siblings.iter().position(|n| n.id() == ts_node.id())?;
-    if pos == 0 {
-        return None;
-    }
-
     let mut comments: Vec<&str> = Vec::new();
-    for sib in siblings[..pos].iter().rev() {
+    // `TreeCursor::goto_previous_sibling` stops early among over 256 siblings.
+    for sib in std::iter::successors(ts_node.prev_named_sibling(), TsNode::prev_named_sibling) {
         let kind = sib.kind();
         if kind == "line_comment" || kind == "block_comment" || kind == "comment" {
             let text = sib.utf8_text(source).unwrap_or("");
@@ -175,6 +168,20 @@ fn is_doc_style(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_doc_comment_of_many_lines_is_complete() {
+        let docs = "/// Line\n".repeat(600);
+        let source = format!("use a;\n{docs}fn f() {{}}\n");
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .expect("language");
+        let tree = parser.parse(&source, None).expect("tree");
+        let function = tree.root_node().child(601).expect("function");
+        let doc = preceding_doc_comment(source.as_bytes(), function).expect("doc");
+        assert_eq!(doc.matches("Line").count(), 600);
+    }
 
     #[test]
     fn signature_stops_at_brace() {

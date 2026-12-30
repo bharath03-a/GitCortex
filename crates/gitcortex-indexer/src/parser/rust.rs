@@ -11,7 +11,7 @@ use gitcortex_core::{
 };
 use tree_sitter::{Node as TsNode, Parser};
 
-use super::{capture_definition, LanguageParser, ParseResult};
+use super::{capture_definition, nesting::with_stack, LanguageParser, ParseResult};
 
 // ── Public parser ─────────────────────────────────────────────────────────────
 
@@ -54,31 +54,33 @@ impl LanguageParser for RustParser {
                 message: "tree-sitter returned no parse tree".into(),
             })?;
 
-        let mut visitor = FileVisitor::new(path, source);
-        let root_scope = visitor.file_scope.clone();
-        // Pass 1 — pre-allocate NodeIds for all named items so forward
-        // references (impl blocks, call sites) can resolve correctly.
-        visitor.collect_names(tree.root_node(), &root_scope);
-        // Pass 2 — collect use declarations before walking function bodies so
-        // imported calls carry their module qualifiers.
-        visitor.collect_imports(tree.root_node());
-        visitor.current_imports =
-            visitor.collect_scope_imports(tree.root_node(), &root_scope, None);
-        visitor.mod_scope = root_scope.clone();
-        // Pass 3 — full walk: create nodes and edges.
-        visitor.visit_items(tree.root_node(), &root_scope, None);
+        with_stack(path, tree.root_node(), || {
+            let mut visitor = FileVisitor::new(path, source);
+            let root_scope = visitor.file_scope.clone();
+            // Pass 1 — pre-allocate NodeIds for all named items so forward
+            // references (impl blocks, call sites) can resolve correctly.
+            visitor.collect_names(tree.root_node(), &root_scope);
+            // Pass 2 — collect use declarations before walking function bodies so
+            // imported calls carry their module qualifiers.
+            visitor.collect_imports(tree.root_node());
+            visitor.current_imports =
+                visitor.collect_scope_imports(tree.root_node(), &root_scope, None);
+            visitor.mod_scope = root_scope.clone();
+            // Pass 3 — full walk: create nodes and edges.
+            visitor.visit_items(tree.root_node(), &root_scope, None);
 
-        Ok(ParseResult {
-            nodes: visitor.nodes,
-            edges: visitor.edges,
-            deferred_calls: visitor.deferred_calls,
-            deferred_uses: visitor.deferred_uses,
-            deferred_implements: visitor.deferred_implements,
-            deferred_imports: visitor.deferred_imports,
-            deferred_inherits: Vec::new(),
-            deferred_throws: Vec::new(),
-            deferred_annotated: visitor.deferred_annotated,
-            deferred_doc_refs: Vec::new(),
+            ParseResult {
+                nodes: visitor.nodes,
+                edges: visitor.edges,
+                deferred_calls: visitor.deferred_calls,
+                deferred_uses: visitor.deferred_uses,
+                deferred_implements: visitor.deferred_implements,
+                deferred_imports: visitor.deferred_imports,
+                deferred_inherits: Vec::new(),
+                deferred_throws: Vec::new(),
+                deferred_annotated: visitor.deferred_annotated,
+                deferred_doc_refs: Vec::new(),
+            }
         })
     }
 }
