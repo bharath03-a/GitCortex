@@ -13,7 +13,10 @@ use super::{
     helpers::is_test_file,
 };
 
-pub(super) const POSSIBLE_LIMIT: usize = 5;
+/// Rows listed whatever the number of confirmed ones.
+const POSSIBLE_LIMIT: usize = 5;
+/// A short confirmed list is topped up with possible rows to this many in all.
+const COMBINED_TARGET: usize = 10;
 /// Rows that stay while a confirmed list longer than `CONFIRMED_FLOOR` is
 /// trimmed to the budget.
 const POSSIBLE_RESERVED: usize = 3;
@@ -51,12 +54,13 @@ pub(super) fn from_hops(
     relation: &str,
     hidden: Vec<(Node, u8)>,
     target_file: &str,
+    confirmed: usize,
 ) -> Vec<PossibleMatch> {
     let rows = hidden
         .iter()
         .map(|(node, hop)| PossibleMatch::new(relation, node, node.span.start_line, *hop))
         .collect();
-    rank(rows, target_file)
+    rank(rows, target_file, confirmed)
 }
 
 /// Rows for the hidden direct edges of `target`. A pair that also has a
@@ -66,6 +70,7 @@ pub(super) fn from_edges(
     edges: &[Edge],
     by_id: &HashMap<String, &Node>,
     direction: &str,
+    confirmed: usize,
 ) -> Vec<PossibleMatch> {
     let target_id = target.id.as_str();
     let direct = |edge: &Edge| {
@@ -102,12 +107,12 @@ pub(super) fn from_edges(
             rows.push(PossibleMatch::new(relation, node, line, 1));
         }
     }
-    rank(rows, &target.file.display().to_string())
+    rank(rows, &target.file.display().to_string(), confirmed)
 }
 
 /// Nearest first, production before tests, other files before the target's
 /// own; every file gets one row before any file gets a second.
-fn rank(mut rows: Vec<PossibleMatch>, target_file: &str) -> Vec<PossibleMatch> {
+fn rank(mut rows: Vec<PossibleMatch>, target_file: &str, confirmed: usize) -> Vec<PossibleMatch> {
     rows.sort_by_cached_key(|row| {
         (
             row.hop,
@@ -129,7 +134,7 @@ fn rank(mut rows: Vec<PossibleMatch>, target_file: &str) -> Vec<PossibleMatch> {
         })
         .collect();
     ranked.sort_by_key(|(nth, row)| (row.hop, row.is_test, row.file == target_file, *nth));
-    ranked.truncate(POSSIBLE_LIMIT);
+    ranked.truncate(POSSIBLE_LIMIT.max(COMBINED_TARGET.saturating_sub(confirmed)));
     ranked.into_iter().map(|(_, row)| row).collect()
 }
 
@@ -141,14 +146,18 @@ pub(super) enum Trim {
     Nothing,
 }
 
-/// What to drop next from an over-budget answer. Only a long confirmed list
-/// makes room for a few possible matches; a short one is never cut for them.
+/// What to drop next from an over-budget answer. The body goes first: it can be
+/// read from the file, a dropped row cannot. Only a long confirmed list makes
+/// room for a few possible matches; a short one is never cut for them.
 pub(super) fn next_trim(confirmed: usize, has_body: bool, possible: usize) -> Trim {
-    if possible > POSSIBLE_RESERVED {
-        Trim::Possible
-    } else if has_body {
+    let kept = if confirmed > CONFIRMED_FLOOR {
+        POSSIBLE_RESERVED
+    } else {
+        0
+    };
+    if has_body {
         Trim::Body
-    } else if possible > 0 && confirmed <= CONFIRMED_FLOOR {
+    } else if possible > kept {
         Trim::Possible
     } else if confirmed > 0 {
         Trim::Confirmed
@@ -182,7 +191,7 @@ mod tests {
             row("b.rs", "b1", 1, false),
             row("c.rs", "far", 2, false),
         ];
-        let names: Vec<_> = rank(rows, "own.rs")
+        let names: Vec<_> = rank(rows, "own.rs", 5)
             .into_iter()
             .map(|r| r.qualified_name)
             .collect();
@@ -190,9 +199,19 @@ mod tests {
     }
 
     #[test]
+    fn only_a_short_confirmed_list_is_topped_up() {
+        let shown = |confirmed: usize| {
+            let rows = (0..20).map(|i| row(&format!("f{i}.rs"), "f", 1, false));
+            rank(rows.collect(), "own.rs", confirmed).len()
+        };
+        assert_eq!([0, 3, 5, 6, 40].map(shown), [10, 7, 5, 5, 5]);
+    }
+
+    #[test]
     fn trimming_never_cuts_a_short_confirmed_list_for_possible_rows() {
-        assert_eq!(next_trim(10, true, 5), Trim::Possible);
-        assert_eq!(next_trim(10, true, 3), Trim::Body);
+        assert_eq!(next_trim(10, true, 5), Trim::Body);
+        assert_eq!(next_trim(0, true, 0), Trim::Body);
+        assert_eq!(next_trim(10, false, 5), Trim::Possible);
         assert_eq!(next_trim(10, false, 3), Trim::Confirmed);
         assert_eq!(next_trim(5, false, 3), Trim::Possible);
         assert_eq!(next_trim(2, false, 1), Trim::Possible);

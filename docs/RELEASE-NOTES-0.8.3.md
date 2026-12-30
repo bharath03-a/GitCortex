@@ -8,8 +8,8 @@ the benchmark section is settled. Date and tag: to be set at tagging.
 - **`cargo install gitcortex` is fixed.** Versions 0.7.5, 0.8.0 and 0.8.1, the
   ones we checked, could not build from crates.io.
 - **Answers are stricter.** A match by name alone is no longer counted as a
-  caller or callee; a few are listed apart as possible matches, and you can ask
-  for all of them. An ambiguous name gets you a list to choose from.
+  caller or callee; up to ten are listed apart as possible matches, and you can
+  ask for all of them. An ambiguous name gets you a list to choose from.
 - **The graph stays trustworthy.** An unreadable file no longer stops indexing,
   a half-written graph is refused and then repaired by itself, and each graph
   store is compacted automatically.
