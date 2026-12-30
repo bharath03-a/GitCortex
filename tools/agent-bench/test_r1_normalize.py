@@ -173,6 +173,23 @@ class RetrievalNormalizeTest(unittest.TestCase):
         self.assertTrue(result["relevance_non_inferior"])
         self.assertTrue(all(task["quality_non_inferior"] for task in result["tasks"]))
         self.assertEqual(result["rounds"], 1)
+        # The old trace predates the possible-match fields.
+        self.assertEqual(result["possible_match_only_tasks"], [])
+
+    def test_names_tasks_that_pass_only_via_possible_matches(self) -> None:
+        source = Path(r1_normalize.ROOT / "docs/benchmarks/v0.8.0/det-35.jsonl")
+        rows = [json.loads(line) for line in source.read_text(encoding="utf-8").splitlines()]
+        marked = next(row for row in rows if row["type"] == "task")
+        head = [{**row, "passes_only_via_possible": True} if row is marked else row for row in rows]
+        with tempfile.TemporaryDirectory() as tmp:
+            trace = Path(tmp) / "head.jsonl"
+            trace.write_text("".join(json.dumps(row) + "\n" for row in head), encoding="utf-8")
+            out = Path(tmp) / "out.json"
+            code = r1_normalize.main(["retrieval", "--trace", str(trace), "--baseline-trace", str(source), "--id", "r",
+                                      "--candidate-commit", COMMIT, "--out", str(out), "--root", "/"])
+            self.assertEqual(code, 0)
+            result = json.loads(out.read_text())
+        self.assertEqual(result["possible_match_only_tasks"], [marked["task_id"]])
 
 
 if __name__ == "__main__":

@@ -129,6 +129,7 @@ def normalize_retrieval(args: argparse.Namespace) -> dict[str, Any]:
         "baseline": {"label": baseline_meta.get("label"), "gcx_version": baseline_meta.get("gcx_version"),
                      "gcx_sha256": baseline_meta.get("gcx_sha256")},
         "tasks": normalized,
+        "possible_match_only_tasks": [task.id for task in tasks if rows_by_task[task.id].get("passes_only_via_possible")],
         "relevance_non_inferior": bool(comparison["relevance_non_inferior"]),
         "aggregate": {key: comparison[key] for key in comparison if key not in {"comparisons", "left", "right"}},
         "artifacts": artifacts([args.trace[0], args.baseline_trace, *args.artifact], args.root),

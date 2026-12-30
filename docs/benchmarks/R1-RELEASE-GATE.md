@@ -74,7 +74,8 @@ results apart from earlier `codex-graph-cli` numbers.
 
 The examples abbreviate the full task list. Every result must account for the
 exact pinned suite's task IDs and repository commits, with one sample per task
-per round. Native-client (`codex-graph-cli`, `claude-code-mcp`, or a declared
+per round. Retrieval summaries also carry `possible_match_only_tasks`
+([RELEASE-GATE.md](RELEASE-GATE.md)). Native-client (`codex-graph-cli`, `claude-code-mcp`, or a declared
 `agy-mcp` substitute) and competitor lanes require at least three rounds (at
 most 100 are accepted). Retrieval
 requires one complete deterministic run, valid tasks, non-inferior evidence,
