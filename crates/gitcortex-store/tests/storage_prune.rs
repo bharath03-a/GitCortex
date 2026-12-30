@@ -17,7 +17,8 @@ use gitcortex_store::{
     branch::{self, IDENTITY_VERSION},
     kuzu::KuzuGraphStore,
     meta::{write_repo_meta_in_dir, RepoMeta, META_FORMAT_VERSION},
-    usage::{apply_prune, plan_prune, PrunePolicy},
+    unrecorded::{Policy, Why, UNUSED_DAYS},
+    usage::{apply_prune, plan_prune, PrunePlan, PrunePolicy},
 };
 use tempfile::TempDir;
 
@@ -56,6 +57,14 @@ impl Drop for StoreRootGuard {
             Some(v) => std::env::set_var("GCX_STORE_PATH", v),
             None => std::env::remove_var("GCX_STORE_PATH"),
         }
+    }
+}
+
+/// No checkout was found.
+fn unused_for(days: u32) -> gitcortex_store::unrecorded::Policy {
+    gitcortex_store::unrecorded::Policy {
+        unused_days: days,
+        checkouts: Default::default(),
     }
 }
 
@@ -130,7 +139,7 @@ fn apply_removes_orphaned_only() {
     let policy = PrunePolicy {
         orphaned: true,
         backups: false,
-        unknown_older_than_days: None,
+        unrecorded: None,
     };
     let plan = plan_prune(guard.root(), &policy).expect("plan");
     assert_eq!(plan.items.len(), 1);
@@ -157,7 +166,7 @@ fn backup_dirs_need_the_backups_flag() {
         &PrunePolicy {
             orphaned: true,
             backups: false,
-            unknown_older_than_days: None,
+            unrecorded: None,
         },
     )
     .unwrap();
@@ -281,7 +290,7 @@ fn prune_rechecks_live_database_before_deleting_recovery_files() {
 const BACKUPS_ONLY: PrunePolicy = PrunePolicy {
     orphaned: false,
     backups: true,
-    unknown_older_than_days: None,
+    unrecorded: None,
 };
 
 fn add_symbol(repo: &Path, symbol: &str) -> KuzuGraphStore {
@@ -456,10 +465,10 @@ fn unknown_dirs_not_pruned_without_flag() {
 }
 
 #[test]
-fn unknown_older_than_uses_graph_mtime() {
+fn only_unused_unrecorded_stores_are_pruned() {
     let guard = StoreRootGuard::new();
-    let old_dir = guard.root().join("unknown-old");
-    let fresh_dir = guard.root().join("unknown-fresh");
+    let old_dir = guard.root().join("00000000000000a1");
+    let fresh_dir = guard.root().join("00000000000000a2");
     fs::create_dir_all(&old_dir).unwrap();
     fs::create_dir_all(&fresh_dir).unwrap();
 
@@ -479,12 +488,12 @@ fn unknown_older_than_uses_graph_mtime() {
         &PrunePolicy {
             orphaned: false,
             backups: false,
-            unknown_older_than_days: Some(30),
+            unrecorded: Some(unused_for(30)),
         },
     )
     .unwrap();
     assert_eq!(plan.items.len(), 1);
-    assert_eq!(plan.items[0].0.repo_id, "unknown-old");
+    assert_eq!(plan.items[0].0.repo_id, "00000000000000a1");
 
     let report = apply_prune(&plan).unwrap();
     assert_eq!(report.removed, b"old-unknown-graph".len() as u64);
@@ -542,7 +551,7 @@ fn unreachable_never_pruned() {
         &PrunePolicy {
             orphaned: true,
             backups: true,
-            unknown_older_than_days: Some(0),
+            unrecorded: Some(unused_for(0)),
         },
     )
     .unwrap();
@@ -582,11 +591,11 @@ fn revived_worktree_and_replaced_backup_survive_stale_plan() {
 #[test]
 fn unknown_directory_without_graph_is_never_a_store_candidate() {
     let guard = StoreRootGuard::new();
-    let dir = guard.root().join("unrecognized");
+    let dir = guard.root().join("00000000000000a3");
     fs::create_dir(&dir).unwrap();
     fs::write(dir.join("sentinel"), []).unwrap();
     let policy = PrunePolicy {
-        unknown_older_than_days: Some(0),
+        unrecorded: Some(unused_for(0)),
         ..PrunePolicy::default()
     };
     assert!(plan_prune(guard.root(), &policy).unwrap().items.is_empty());
@@ -595,7 +604,7 @@ fn unknown_directory_without_graph_is_never_a_store_candidate() {
 #[test]
 fn changed_unknown_graph_survives_old_plan() {
     let guard = StoreRootGuard::new();
-    let dir = guard.root().join("unrecognized");
+    let dir = guard.root().join("00000000000000a3");
     fs::create_dir(&dir).unwrap();
     let graph = dir.join("graph.kuzu");
     fs::write(&graph, b"old").unwrap();
@@ -604,7 +613,7 @@ fn changed_unknown_graph_survives_old_plan() {
         .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(123456))
         .unwrap();
     let policy = PrunePolicy {
-        unknown_older_than_days: Some(30),
+        unrecorded: Some(unused_for(30)),
         ..PrunePolicy::default()
     };
     let plan = plan_prune(guard.root(), &policy).unwrap();
@@ -612,4 +621,134 @@ fn changed_unknown_graph_survives_old_plan() {
     fs::write(&graph, b"new").unwrap();
     assert_eq!(apply_prune(&plan).unwrap().removed, 0);
     assert_eq!(fs::read(graph).unwrap(), b"new");
+}
+
+fn unrecorded_store(root: &Path, name: &str, days_old: u64) -> PathBuf {
+    let dir = root.join(name);
+    fs::create_dir(&dir).unwrap();
+    for file in ["graph.kuzu", "schema_version", "main.sha"] {
+        fs::write(dir.join(file), b"old").unwrap();
+        set_days_old(&dir.join(file), days_old);
+    }
+    dir
+}
+
+fn set_days_old(file: &Path, days: u64) {
+    let time = SystemTime::now() - Duration::from_secs(days * 86_400);
+    let file = File::options().write(true).open(file).unwrap();
+    file.set_modified(time).unwrap();
+}
+
+fn unrecorded_only(policy: Policy) -> PrunePolicy {
+    PrunePolicy {
+        orphaned: false,
+        backups: false,
+        unrecorded: Some(policy),
+    }
+}
+
+fn why(plan: &PrunePlan, dir: &Path) -> Option<Why> {
+    let kept = plan.kept_unrecorded.iter();
+    kept.clone()
+        .find(|kept| kept.store.dir == dir)
+        .map(|kept| kept.why.clone())
+}
+
+#[test]
+fn an_unrecorded_store_of_an_existing_checkout_is_kept() {
+    let guard = StoreRootGuard::new();
+    let root = guard.root();
+    let home = tempfile::tempdir().unwrap();
+    let checkout = fs::canonicalize(home.path()).unwrap().join("work/repo");
+    fs::create_dir_all(&checkout).unwrap();
+    let wanted = unrecorded_store(root, &gitcortex_store::branch::repo_id(&checkout), 400);
+    let gone = unrecorded_store(root, "00000000000000b1", 400);
+
+    let folders = [home.path().to_path_buf()];
+    let policy = Policy::search(root, UNUSED_DAYS, &folders).unwrap();
+    let plan = plan_prune(root, &unrecorded_only(policy)).unwrap();
+    assert_eq!(why(&plan, &wanted), Some(Why::Checkout(checkout)));
+    assert_eq!(plan.items.len(), 1);
+    apply_prune(&plan).unwrap();
+    assert!(wanted.join("graph.kuzu").exists());
+    assert!(!gone.exists());
+}
+
+#[test]
+fn an_unrecorded_store_in_doubt_is_kept() {
+    let guard = StoreRootGuard::new();
+    let root = guard.root();
+    let recent = unrecorded_store(root, "00000000000000c1", 400);
+    // Queries change no graph, but every open writes the name of its process.
+    fs::write(recent.join("serve.lock"), "serve pid=1").unwrap();
+    let odd_file = unrecorded_store(root, "00000000000000c2", 400);
+    fs::write(odd_file.join("notes.txt"), "mine").unwrap();
+    let odd_name = unrecorded_store(root, "my-store", 400);
+    let future = unrecorded_store(root, "00000000000000c3", 400);
+    let next_year = SystemTime::now() + Duration::from_secs(365 * 86_400);
+    File::open(future.join("graph.kuzu"))
+        .unwrap()
+        .set_modified(next_year)
+        .unwrap();
+    let held = unrecorded_store(root, "00000000000000c4", 400);
+    let lock = File::create(held.join("serve.lock")).unwrap();
+    lock.try_lock_exclusive().unwrap();
+    let damaged = unrecorded_store(root, "00000000000000c5", 400);
+    fs::write(damaged.join("repo.json"), "{").unwrap();
+    set_days_old(&damaged.join("repo.json"), 400);
+
+    let plan = plan_prune(root, &unrecorded_only(unused_for(30))).unwrap();
+    assert!(plan.items.is_empty(), "{:?}", plan.items);
+    assert_eq!(why(&plan, &recent), Some(Why::UsedRecently));
+    assert_eq!(why(&plan, &odd_file), Some(Why::NotRecognized));
+    assert_eq!(why(&plan, &odd_name), Some(Why::NotRecognized));
+    assert_eq!(why(&plan, &future), Some(Why::UsedRecently));
+    assert_eq!(why(&plan, &held), Some(Why::InUse));
+    assert_eq!(why(&plan, &damaged), None);
+
+    let default = plan_prune(root, &PrunePolicy::default()).unwrap();
+    assert!(default.items.is_empty() && default.kept_unrecorded.is_empty());
+}
+
+#[test]
+fn an_unrecorded_store_used_after_the_preview_is_kept() {
+    let guard = StoreRootGuard::new();
+    let root = guard.root();
+    let dirs = ["d1", "d2", "d3", "d4"]
+        .map(|end| unrecorded_store(root, &format!("00000000000000{end}"), 400));
+    let plan = plan_prune(root, &unrecorded_only(unused_for(30))).unwrap();
+    assert_eq!(plan.items.len(), 4);
+
+    let lock = File::create(dirs[0].join("serve.lock")).unwrap();
+    lock.try_lock_exclusive().unwrap();
+    fs::write(dirs[1].join("serve.lock"), "query pid=1").unwrap();
+    fs::write(dirs[2].join("repo.json"), "{}").unwrap();
+    let report = apply_prune(&plan).unwrap();
+    assert_eq!(report.skipped_locked, [dirs[0].clone()]);
+    assert_eq!(report.skipped_changed, [dirs[1].clone(), dirs[2].clone()]);
+    assert_eq!(dirs.map(|dir| dir.exists()), [true, true, true, false]);
+}
+
+#[test]
+fn a_store_that_the_user_names_is_kept() {
+    let guard = StoreRootGuard::new();
+    let root = guard.root();
+    let named = unrecorded_store(root, "00000000000000e1", 400);
+    let by_path = unrecorded_store(root, "00000000000000e2", 400);
+    let other = unrecorded_store(root, "00000000000000e3", 400);
+    let plan = || plan_prune(root, &unrecorded_only(unused_for(30))).unwrap();
+    let all = plan();
+
+    for typo in ["00000000000000e", "", "/"] {
+        assert!(plan().keeping(&[PathBuf::from(typo)]).is_err(), "{typo}");
+    }
+    let keep = [PathBuf::from("00000000000000e1"), by_path.join("")];
+    let plan = plan().keeping(&keep).unwrap();
+    assert_eq!(plan.items.len(), 1);
+    assert_eq!(plan.bytes, all.bytes / 3);
+    assert_eq!(why(&plan, &named), Some(Why::Asked));
+    // Naming a store that is kept anyway is not an error.
+    let plan = plan.keeping(&keep).unwrap();
+    apply_prune(&plan).unwrap();
+    assert!(named.exists() && by_path.exists() && !other.exists());
 }

@@ -179,7 +179,7 @@ fn record_missing(root: &Path, store: &str, now: u64) -> Result<Missing> {
     Ok(missing)
 }
 
-fn is_store_name(name: &str) -> bool {
+pub(crate) fn is_store_name(name: &str) -> bool {
     name.len() == 16 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
@@ -471,6 +471,7 @@ fn remove(root: &Path, store: &str, now: u64) -> Result<()> {
     };
     if !lock.excludes_openers()
         || is_off(root)
+        || unavailable(root).is_some()
         || fate(&dir, &meta, missing, now) != Fate::Removable
     {
         return Ok(());

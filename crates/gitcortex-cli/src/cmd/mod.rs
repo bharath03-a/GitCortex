@@ -15,6 +15,7 @@ pub mod serve_lock;
 pub mod serve_start;
 pub mod status;
 pub mod storage;
+pub mod unrecorded;
 pub mod update;
 pub mod viz;
 

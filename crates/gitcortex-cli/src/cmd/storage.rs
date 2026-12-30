@@ -7,6 +7,7 @@ use gitcortex_store::{
     branch,
     kuzu::{CompactReport, KuzuGraphStore, ReclaimOutcome, ReclaimSkip},
     lifecycle::{empty_trash, trash_bytes},
+    unrecorded::UNUSED_DAYS,
     usage::{
         apply_prune, inspect_repo_dir, plan_prune, scan_store_root, PrunePolicy, RepoStatus,
         RepoUsage,
@@ -14,7 +15,7 @@ use gitcortex_store::{
 };
 
 use crate::{
-    cmd::auto_cleanup,
+    cmd::{auto_cleanup, unrecorded},
     style::{header_style, hint_style, name_style, paint},
 };
 
@@ -40,9 +41,20 @@ pub enum StorageCmd {
         /// Select historical `*.bak-*` dirs and leftover `graph.kuzu.pre-compact-*` payloads.
         #[arg(long)]
         backups: bool,
-        /// Select metadata-less `unknown` stores whose `graph.kuzu` is older than DAYS days.
-        #[arg(long, value_name = "DAYS")]
+        /// Select stores that do not record their checkout, if no checkout was found for
+        /// them and they were not used for 30 days.
+        #[arg(long, group = "unrecorded_stores")]
+        unrecorded: bool,
+        /// Like `--unrecorded`, for stores that were not used for DAYS days.
+        #[arg(long, value_name = "DAYS", group = "unrecorded_stores")]
         unknown_older_than: Option<u32>,
+        /// Look for checkouts in this folder too, for example on another drive.
+        /// Can be repeated.
+        #[arg(long, value_name = "FOLDER", requires = "unrecorded_stores")]
+        search: Vec<PathBuf>,
+        /// Keep this store, given by its name or path in the list. Can be repeated.
+        #[arg(long, value_name = "STORE")]
+        keep: Vec<PathBuf>,
         /// Perform the deletions (without `--apply`, only prints the plan).
         #[arg(long)]
         apply: bool,
@@ -93,9 +105,15 @@ pub fn run(cmd: StorageCmd) -> Result<()> {
         StorageCmd::Prune {
             orphaned,
             backups,
+            unrecorded,
             unknown_older_than,
+            search,
+            keep,
             apply,
-        } => run_prune(orphaned, backups, unknown_older_than, apply),
+        } => {
+            let unused_days = unknown_older_than.or(unrecorded.then_some(UNUSED_DAYS));
+            run_prune(orphaned, backups, unused_days, &search, &keep, apply)
+        }
         StorageCmd::AutoCleanup { switch } => auto_cleanup::run(switch),
         StorageCmd::Gc { apply } => run_gc(apply),
         StorageCmd::Compact {
@@ -200,20 +218,25 @@ fn run_list(all: bool, json: bool) -> Result<()> {
 fn run_prune(
     orphaned: bool,
     backups: bool,
-    unknown_older_than: Option<u32>,
+    unused_days: Option<u32>,
+    search: &[PathBuf],
+    keep: &[PathBuf],
     apply: bool,
 ) -> Result<()> {
-    let policy = if !orphaned && !backups && unknown_older_than.is_none() {
+    let root = branch::data_root();
+    let policy = if !orphaned && !backups && unused_days.is_none() {
         PrunePolicy::default()
     } else {
         PrunePolicy {
             orphaned,
             backups,
-            unknown_older_than_days: unknown_older_than,
+            unrecorded: unused_days
+                .map(|days| unrecorded::search(&root, days, search))
+                .transpose()?,
         }
     };
 
-    let root = branch::data_root();
+    let plan = plan_prune(&root, &policy)?.keeping(keep)?;
     let trash = trash_bytes(&root);
     if apply {
         match empty_trash(&root) {
@@ -231,7 +254,9 @@ fn run_prune(
         );
     }
 
-    let plan = plan_prune(&root, &policy)?;
+    if let Some(policy) = &policy.unrecorded {
+        unrecorded::print_kept(&plan, policy);
+    }
     if plan.items.is_empty() {
         println!(
             "{}",
@@ -245,10 +270,15 @@ fn run_prune(
 
     for (usage, reason) in &plan.items {
         println!(
-            "{}  {:>9}  {}",
+            "{}  {:>9}  {}{}",
             paint(header_style(), &format!("{reason:<18}")),
             paint(name_style(), &format_bytes(usage.bytes)),
             usage.dir.display(),
+            if usage.status == RepoStatus::Unknown {
+                unrecorded::details(&usage.dir)
+            } else {
+                String::new()
+            },
         );
     }
 

@@ -340,10 +340,18 @@ fn prune_finishes_a_discarded_backup() {
     fx.assert_holds(&["a"]);
 }
 
+/// No checkout was found.
+fn unused_for(days: u32) -> gitcortex_store::unrecorded::Policy {
+    gitcortex_store::unrecorded::Policy {
+        unused_days: days,
+        checkouts: Default::default(),
+    }
+}
+
 #[test]
 fn unknown_store_with_a_recent_wal_is_not_old() {
     let fx = Fixture::new();
-    let dir = fx.root.path().join("unrecognized");
+    let dir = fx.root.path().join("00000000000000aa");
     fs::create_dir(&dir).unwrap();
     let old = SystemTime::now() - Duration::from_secs(45 * 86_400);
     let write = |name: &str, modified: Option<SystemTime>| {
@@ -359,7 +367,7 @@ fn unknown_store_with_a_recent_wal_is_not_old() {
     let policy = PrunePolicy {
         orphaned: false,
         backups: false,
-        unknown_older_than_days: Some(30),
+        unrecorded: Some(unused_for(30)),
     };
     write("graph.kuzu", Some(old));
     write("graph.kuzu.wal", Some(old));
