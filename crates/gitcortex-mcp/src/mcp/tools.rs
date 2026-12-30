@@ -498,13 +498,13 @@ impl GitCortexServer {
             PlannedAction::FindCallers => self.find_callers(Parameters(FindCallersParams {
                 function_name: symbol,
                 depth: p.depth,
-                include_inferred: None,
+                include_inferred: p.include_inferred,
                 branch: p.branch,
             })),
             PlannedAction::FindCallees => self.find_callees(Parameters(FindCalleesParams {
                 function_name: symbol,
                 depth: p.depth,
-                include_inferred: None,
+                include_inferred: p.include_inferred,
                 branch: p.branch,
             })),
             PlannedAction::LookupSymbol => self.lookup_symbol(Parameters(LookupSymbolParams {
@@ -515,7 +515,7 @@ impl GitCortexServer {
             PlannedAction::PreEditImpact => self.pre_edit_impact(Parameters(FindCallersParams {
                 function_name: symbol,
                 depth: p.depth,
-                include_inferred: None,
+                include_inferred: p.include_inferred,
                 branch: p.branch,
             })),
             PlannedAction::FindTypeUsages => {
@@ -526,7 +526,7 @@ impl GitCortexServer {
             }
             PlannedAction::SymbolContext => self.symbol_context(Parameters(SymbolContextParams {
                 name: symbol,
-                include_inferred: None,
+                include_inferred: p.include_inferred,
                 branch: p.branch,
             })),
             PlannedAction::FindImplementors => {
@@ -594,7 +594,7 @@ impl GitCortexServer {
         return qualified candidates without traversal. Evidence is confidence-ranked, \
         production-before-test, globally budgeted, and includes total coverage. depth=1 \
         (default) is direct; depth=2..5 adds ranked transitive callers. Name-only (inferred) \
-        callers are hidden unless include_inferred=true; coverage.confidence_mix.inferred_omitted counts them."
+        callers are not confirmed: a few are in possible_matches, include_inferred=true includes all."
     )]
     fn find_callers(&self, Parameters(p): Parameters<FindCallersParams>) -> CallToolResult {
         let branch = self.resolve_branch(p.branch.as_deref());
@@ -629,8 +629,8 @@ impl GitCortexServer {
         plus a risk_level (LOW/MEDIUM/HIGH/CRITICAL) based on caller count. Use the result to decide \
         how carefully to make the change and who else is affected before writing the edit. \
         Ambiguous short names return qualified candidates without traversal. depth=1 (default) is \
-        direct callers; depth=2..5 adds ranked transitive callers. Name-only (inferred) callers are hidden \
-        unless include_inferred=true, but still raise risk_level; check inferred_omitted."
+        direct callers; depth=2..5 adds ranked transitive callers. Name-only (inferred) callers are not \
+        confirmed but raise risk_level: a few are in possible_matches, include_inferred=true includes all."
     )]
     fn pre_edit_impact(&self, Parameters(p): Parameters<FindCallersParams>) -> CallToolResult {
         let branch = self.resolve_branch(p.branch.as_deref());
@@ -661,7 +661,7 @@ impl GitCortexServer {
     #[tool(
         description = "Use when you need a symbol's definition, callers, callees, and type users in one call. Get bounded context for a symbol in one call: where it's defined, \
         what calls it (callers), what it calls (callees), and which code references it as a type. \
-        Use this instead of chaining lookup_symbol + find_callers separately. Name-only (inferred) edges are hidden unless include_inferred=true."
+        Use this instead of chaining lookup_symbol + find_callers separately. Name-only (inferred) edges are not confirmed: a few are in possible_matches, include_inferred=true includes all."
     )]
     fn symbol_context(&self, Parameters(p): Parameters<SymbolContextParams>) -> CallToolResult {
         let branch = self.resolve_branch(p.branch.as_deref());
@@ -1056,7 +1056,7 @@ impl GitCortexServer {
     #[tool(
         description = "Use when you need what a function calls (downstream). Find all functions/methods that the named function calls. \
         Inverse of find_callers — traces forward (downstream). Use depth=1..5 to walk multiple hops. \
-        Returns callees grouped by hop distance, verified edges first; name-only (inferred) callees are hidden unless include_inferred=true. \
+        Returns callees grouped by hop distance, verified edges first; name-only (inferred) callees are not confirmed: a few are in possible_matches, include_inferred=true includes all. \
         Ambiguous names return candidates (use a qualified_name or node id)."
     )]
     fn find_callees(&self, Parameters(p): Parameters<FindCalleesParams>) -> CallToolResult {
@@ -1441,8 +1441,8 @@ impl GitCortexServer {
         short names return qualified candidates without traversal. Evidence is ranked into \
         callers/callees/type/import relation buckets with total coverage counts; raw graph \
         arrays are intentionally omitted. Direction='out' downstream, 'in' upstream, or \
-        'both' (default); depth defaults to 1. Name-only (inferred) edges are neither shown nor \
-        traversed unless include_inferred=true. ONE successful call is sufficient."
+        'both' (default); depth defaults to 1. Name-only (inferred) edges are not confirmed: \
+        a few direct ones are in possible_matches, include_inferred=true traverses all. ONE successful call is sufficient."
     )]
     fn get_subgraph(&self, Parameters(p): Parameters<GetSubgraphParams>) -> CallToolResult {
         let branch = self.resolve_branch(p.branch.as_deref());
@@ -1900,6 +1900,7 @@ impl GitCortexServer {
                     .get("depth")
                     .and_then(|v| v.as_u64())
                     .map(|n| n as u8),
+                include_inferred: p.params.get("include_inferred").and_then(|v| v.as_bool()),
                 branch: branch_val,
             })),
             "lookup_symbol" => self.lookup_symbol(Parameters(LookupSymbolParams {
@@ -2460,6 +2461,9 @@ impl GitCortexServer {
                 data.insert("answer".to_owned(), json!(format!("{answer}{note}")));
             }
         }
+        if super::guidance::hides_inferred(&data) {
+            data.insert("evidence_complete".to_owned(), json!(false));
+        }
         let effective_state = if unverified {
             "unverified"
         } else {
@@ -2737,6 +2741,7 @@ mod contract_tests {
         let result = server.answer_query(Parameters(AnswerQueryParams {
             question: "Who calls callee?".to_owned(),
             depth: None,
+            include_inferred: None,
             branch: Some("main".to_owned()),
         }));
         let output = result.structured_content.expect("structured answer");
@@ -2746,6 +2751,7 @@ mod contract_tests {
         let definition = server.answer_query(Parameters(AnswerQueryParams {
             question: "Where is crate::callee defined?".to_owned(),
             depth: None,
+            include_inferred: None,
             branch: Some("main".to_owned()),
         }));
         let output = definition
@@ -2757,6 +2763,7 @@ mod contract_tests {
         let callees = server.answer_query(Parameters(AnswerQueryParams {
             question: "What does crate::caller call?".to_owned(),
             depth: None,
+            include_inferred: None,
             branch: Some("main".to_owned()),
         }));
         let output = callees.structured_content.expect("qualified callees");
@@ -2769,6 +2776,7 @@ mod contract_tests {
         let implementors = server.answer_query(Parameters(AnswerQueryParams {
             question: "What implements crate::Repository?".to_owned(),
             depth: None,
+            include_inferred: None,
             branch: Some("main".to_owned()),
         }));
         let output = implementors
@@ -2780,6 +2788,7 @@ mod contract_tests {
         let usages = server.answer_query(Parameters(AnswerQueryParams {
             question: "Where is the type crate::User used?".to_owned(),
             depth: None,
+            include_inferred: None,
             branch: Some("main".to_owned()),
         }));
         let output = usages.structured_content.expect("qualified type usages");
@@ -2789,6 +2798,7 @@ mod contract_tests {
         let rejected = server.answer_query(Parameters(AnswerQueryParams {
             question: "MATCH (n) DETACH DELETE n".to_owned(),
             depth: None,
+            include_inferred: None,
             branch: Some("main".to_owned()),
         }));
         let output = rejected.structured_content.expect("clarification plan");

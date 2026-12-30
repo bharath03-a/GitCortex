@@ -332,15 +332,16 @@ gcx query lookup-symbol run --branch feat/auth
 #### gcx query find-callers
 
 ```
-gcx query find-callers <NAME> [--depth <1-5>] [--limit <N>] [--budget-tokens <N>] [--format <text|agent-json>] [--branch <BRANCH>]
+gcx query find-callers <NAME> [--depth <1-5>] [--limit <N>] [--budget-tokens <N>] [--include-inferred] [--format <text|agent-json>] [--branch <BRANCH>]
 ```
 
-Find callers of a function. `--depth 1` (default) returns direct callers; higher values walk multiple hops.
+Find callers of a function. `--depth 1` (default) returns direct callers; higher values walk multiple hops. Without `--include-inferred`, name-only callers are shown as [possible matches](#possible-matches).
 
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--depth` | `1` | Hops to walk up the call graph (`1`–`5`) |
 | `--limit` | `25` | Maximum caller rows returned |
+| `--include-inferred` | off | Also return and traverse name-only (inferred) callers |
 | `--budget-tokens` | `600` | Global response budget used by `agent-json` output |
 | `--format` | `text` | `text` (human-readable) or `agent-json` |
 
@@ -353,10 +354,10 @@ gcx query find-callers apply_diff --format agent-json --limit 10
 #### gcx query find-callees
 
 ```
-gcx query find-callees <NAME> [--depth <1-5>] [--branch <BRANCH>]
+gcx query find-callees <NAME> [--depth <1-5>] [--include-inferred] [--branch <BRANCH>]
 ```
 
-Find all functions that `<NAME>` calls, tracing forward through the call graph.
+Find all functions that `<NAME>` calls, tracing forward through the call graph. Without `--include-inferred`, name-only callees are shown as [possible matches](#possible-matches).
 
 ```bash
 gcx query find-callees handle_request --depth 2
@@ -378,15 +379,16 @@ gcx query list-definitions src/handlers/user.ts --branch main
 #### gcx query symbol-context
 
 ```
-gcx query symbol-context <NAME> [--limit <N>] [--budget-tokens <N>] [--format <text|agent-json>] [--branch <BRANCH>]
+gcx query symbol-context <NAME> [--limit <N>] [--budget-tokens <N>] [--include-inferred] [--format <text|agent-json>] [--branch <BRANCH>]
 ```
 
-360° view: definition location + callers + callees + type usages. On an ambiguous short name, returns qualified candidates instead of relations.
+360° view: definition location + callers + callees + type usages. On an ambiguous short name, returns qualified candidates instead of relations. Without `--include-inferred`, name-only relations are shown as [possible matches](#possible-matches).
 
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--limit` | `25` | Max callers/callees/used_by rows returned per relation |
 | `--budget-tokens` | `800` | Global response budget used by `agent-json` output |
+| `--include-inferred` | off | Also return name-only (inferred) relations |
 | `--format` | `text` | `text` (human-readable) or `agent-json` (structured, for AI clients) |
 
 ```bash
@@ -410,10 +412,10 @@ gcx query find-implementors Serializable --branch main
 #### gcx query trace-path
 
 ```
-gcx query trace-path <FROM> <TO> [--format <text|agent-json>] [--branch <BRANCH>]
+gcx query trace-path <FROM> <TO> [--include-inferred] [--format <text|agent-json>] [--branch <BRANCH>]
 ```
 
-Find the shortest call path between two functions (up to 6 hops).
+Find the shortest call path between two functions (up to 6 hops). Name-only calls are followed only with `--include-inferred`.
 
 ```bash
 gcx query trace-path main apply_diff
@@ -1164,6 +1166,22 @@ Find all nodes matching a name.
 
 ---
 
+#### Possible matches
+
+Some links are only a shared name: `x.go()` may or may not call `Target.go`. `find_callers`, `pre_edit_impact`, `find_callees`, `symbol_context` and `get_subgraph` (in `gcx query`: `find-callers`, `find-callees`, `symbol-context`, `get-subgraph`) keep these out of the confirmed rows and counts. They still raise `risk_level`, at a lower weight than confirmed callers.
+
+While such matches are hidden, a response has:
+
+| Field | Description |
+|-------|-------------|
+| `possible_matches` | Up to 5 unverified rows: `relation` (`possible_called_by`, `possible_calls`, …), `qualified_name`, `file`, `line`, `hop`, and `is_test` for tests. Nearest first, production code before tests, spread over files. Fewer rows, or none, when the token budget is tight; a confirmed list longer than 5 rows can lose rows so that 3 of these stay |
+| `coverage.confidence_mix.inferred_omitted` | How many name-only matches are hidden. For `get_subgraph` this also counts edges further from the symbol than the direct ones listed |
+| `evidence_complete` | `false` |
+
+Check a possible match in source before relying on it. `include_inferred=true` (CLI: `--include-inferred`) returns them as rows with `confidence: "inferred"` instead, within the usual row and token limits. `trace_path` sets `inferred_excluded: true` when it found no path without name-only edges.
+
+---
+
 #### `find_callers`
 
 Find all callers of a function, with optional multi-hop depth.
@@ -1174,6 +1192,7 @@ Find all callers of a function, with optional multi-hop depth.
 |-----------|------|----------|---------|-------------|
 | `function_name` | `string` | yes | — | Unqualified name of the function |
 | `depth` | `integer` | no | `1` | Hops to walk up the call graph. Range: 1–5. |
+| `include_inferred` | `boolean` | no | `false` | Also return and traverse name-only callers. When off, see [possible matches](#possible-matches). |
 | `branch` | `string` | no | current | Branch name |
 
 **Returns (depth=1):**
@@ -1225,6 +1244,7 @@ Find all functions that `function_name` calls, tracing forward.
 |-----------|------|----------|---------|-------------|
 | `function_name` | `string` | yes | — | Starting function name |
 | `depth` | `integer` | no | `1` | Hops to walk forward. Range: 1–5. |
+| `include_inferred` | `boolean` | no | `false` | Also return and traverse name-only callees. When off, see [possible matches](#possible-matches). |
 | `branch` | `string` | no | current | — |
 
 **Returns:** `{ function, depth, hops[] }` where each hop contains `{ hop, callees[] }`.
@@ -1240,6 +1260,7 @@ Get a 360° view of a symbol in one call.
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `name` | `string` | yes | Unqualified symbol name |
+| `include_inferred` | `boolean` | no | Also return name-only relations (default `false`). When off, see [possible matches](#possible-matches). |
 | `branch` | `string` | no | — |
 
 **Returns:**
@@ -1353,9 +1374,10 @@ Find the shortest call path between two symbols (up to 6 hops).
 |-----------|------|----------|-------------|
 | `from` | `string` | yes | Starting function/method name |
 | `to` | `string` | yes | Target function/method name |
+| `include_inferred` | `boolean` | no | Also follow name-only calls (default `false`) |
 | `branch` | `string` | no | — |
 
-**Returns:** `{ from, to, found, path[] }`. `path` is an ordered array of nodes. Empty array if no path exists within 6 hops.
+**Returns:** `{ from, to, found, path[] }`. `path` is an ordered array of nodes. Empty array if no path was found within 6 hops; `inferred_excluded: true` then means that name-only calls were not followed.
 
 **Example:**
 
@@ -1426,7 +1448,7 @@ Return the neighbourhood subgraph centred on a seed symbol.
 | `depth` | `integer` | no | `1` | Hops to expand (1–5). Depth 2+ on high-degree nodes can return large graphs — raise deliberately. |
 | `direction` | `string` | no | `"both"` | `"in"` (ancestors/callers), `"out"` (descendants/callees), `"both"` |
 | `limit` | `integer` | no | `30` | Max nodes returned (capped at 200). Edges are filtered to the kept node set. |
-| `include_inferred` | `boolean` | no | `false` | Also show and traverse name-only (inferred) edges. When off, nodes reachable only through them are absent, and `coverage.confidence_mix.inferred_omitted` and `next_action` report the omission. |
+| `include_inferred` | `boolean` | no | `false` | Also show and traverse name-only (inferred) edges. When off, nodes reachable only through them are absent; see [possible matches](#possible-matches). |
 | `branch` | `string` | no | current | — |
 
 **Returns:** `{ seed, depth, direction, node_count, edge_count, returned_nodes, returned_edges, truncated, nodes[], edges[] }`.

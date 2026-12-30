@@ -14,6 +14,7 @@ Update every `gcx` on the machine (Cargo, npm, PyPI, Homebrew) and restart runni
 
 ### Changed
 - **`get_subgraph` hides inferred edges by default:** name-only (inferred) edges are no longer shown or traversed, so symbols reachable only through them are absent. Pass `include_inferred` (MCP) or `--include-inferred` (CLI) to restore them; the hidden count is reported in `coverage.confidence_mix.inferred_omitted` and `next_action`.
+- **Hidden name-only matches are shown as possible matches:** callers, pre-edit impact, callees, `symbol_context` and `get_subgraph` add a separate `possible_matches` list with up to five unverified name matches, next to the total and never among the confirmed rows or counts. An answer no longer says "No callers found" or `evidence_complete: true` while matches are hidden, in MCP and CLI alike. `trace_path` marks an answer without a path as `inferred_excluded` when name-only calls were not followed, and `answer_query` accepts `include_inferred` (GCX-148).
 
 - **The graph store stays small by itself:** hooks, `gcx init`, `gcx index`, and the daemon at startup compact the graph once it reaches about three times its compacted size. The commit that triggers it takes a few seconds longer. Small writes now stay in the WAL until it reaches 1 MB, which slows file growth.
 - **`gcx storage compact --if-needed`** needs 16 MiB of savings instead of 32 MiB and no longer waits 24 hours after a successful compaction.

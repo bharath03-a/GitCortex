@@ -468,11 +468,48 @@ async fn protocol_get_subgraph_include_inferred_reaches_both_tool_modes() {
             if include_inferred.is_some() {
                 assert!(inferred > 0, "compact={compact}: {data}");
                 assert_eq!(omitted, 0, "compact={compact}: {data}");
+                assert!(data.get("possible_matches").is_none(), "{data}");
             } else {
                 assert_eq!(inferred, 0, "compact={compact}: {data}");
                 assert!(omitted > 0, "compact={compact}: {data}");
                 let next = data["next_action"].as_str().unwrap_or_default();
                 assert!(next.contains("include_inferred"), "{data}");
+                assert_eq!(data["evidence_complete"], false, "{data}");
+                let possible = data["possible_matches"].as_array().unwrap();
+                assert!(!possible.is_empty(), "{data}");
+                assert!(possible
+                    .iter()
+                    .all(|row| row["relation"] == "possible_calls"));
+            }
+        }
+
+        for (action, params) in [
+            ("find_callees", json!({"function_name": "orchestrate"})),
+            ("symbol_context", json!({"name": "orchestrate"})),
+            (
+                "answer_query",
+                json!({"question": "What does orchestrate call?"}),
+            ),
+        ] {
+            for include_inferred in [false, true] {
+                let mut params = params.clone();
+                params["include_inferred"] = json!(include_inferred);
+                let (name, arguments) = if compact {
+                    ("gcx", json!({"action": action, "params": params}))
+                } else {
+                    (action, params)
+                };
+                let request = CallToolRequestParams::new(name)
+                    .with_arguments(arguments.as_object().unwrap().clone());
+                let data = client.call_tool(request).await.unwrap();
+                let data = data.structured_content.expect("structured_content");
+                let hidden = data.get("possible_matches").is_some();
+                assert_eq!(hidden, !include_inferred, "{action}: {data}");
+                assert_eq!(
+                    data["evidence_complete"] == false,
+                    hidden,
+                    "{action}: {data}"
+                );
             }
         }
         client.cancel().await.unwrap();

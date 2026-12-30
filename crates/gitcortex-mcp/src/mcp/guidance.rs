@@ -111,6 +111,12 @@ pub fn omitted_inferred(data: &serde_json::Map<String, serde_json::Value>) -> us
         .unwrap_or(0) as usize
 }
 
+/// Whether the payload leaves out name-only edges, so it is not all evidence.
+pub fn hides_inferred(data: &serde_json::Map<String, serde_json::Value>) -> bool {
+    omitted_inferred(data) > 0
+        || data.get("inferred_excluded").and_then(|v| v.as_bool()) == Some(true)
+}
+
 /// Whether a tool's structured payload represents an empty search/query result.
 pub fn is_empty_result(data: &serde_json::Map<String, serde_json::Value>) -> bool {
     if omitted_inferred(data) > 0 {
@@ -172,8 +178,14 @@ pub fn teaching_hint(
     let hidden = omitted_inferred(data);
     if hidden > 0 {
         return Some(format!(
-            "{hidden} name-only (inferred) edge(s) hidden: repeat with include_inferred=true; the visible set is not the full picture."
+            "{hidden} name-only match(es) are not confirmed: check them in source, or include all with include_inferred=true."
         ));
+    }
+    if hides_inferred(data) {
+        return Some(
+            "Name-only edges were not followed: this does not show that there is no path. Repeat with include_inferred=true."
+                .to_owned(),
+        );
     }
     if is_empty_result(data) {
         return Some(if state == "ready" {
@@ -558,6 +570,15 @@ mod omission_tests {
             .as_object()
             .cloned()
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_path_search_without_name_only_edges_is_not_complete() {
+        let data = json!({"found": false, "inferred_excluded": true});
+        assert!(hides_inferred(data.as_object().unwrap()));
+        assert!(!hides_inferred(&serde_json::Map::new()));
+        let hint = teaching_hint("trace_path", data.as_object().unwrap(), "ready").unwrap();
+        assert!(hint.contains("include_inferred"), "{hint}");
     }
 
     #[test]
