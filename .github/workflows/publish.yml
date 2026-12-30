@@ -37,6 +37,8 @@ jobs:
         run: |
           npm ci --no-audit --no-fund
           npm run build
+          # The artifact hand-over drops file modes, which are part of a .crate.
+          find ../crates/gitcortex-viz/dist-viz -type f -exec chmod 644 {} +
 
       - uses: ./.github/actions/setup-libkuzu
 

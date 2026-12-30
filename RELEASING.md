@@ -249,7 +249,8 @@ shows up before a tag.
 
 It has no manual trigger, and re-running it stops at the first crate that is
 already published. If it stops partway, publish only the remaining crates by
-hand, from the tagged commit, in the same order:
+hand, in the same order, from a fresh clone of the tag (`--allow-dirty` would
+also package stray ignored files from a used checkout):
 
 ```bash
 # gitcortex-viz ships this bundle, which is not committed.
