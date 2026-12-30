@@ -437,10 +437,9 @@ fn format_indexed_json(
 ) -> String {
     if let Some(object) = data.as_object_mut() {
         object.insert("index".to_owned(), json!(index));
-        object.insert(
-            "evidence_complete".to_owned(),
-            json!(index.state == "ready"),
-        );
+        let complete =
+            index.state == "ready" && !gitcortex_mcp::mcp::guidance::hides_inferred(object);
+        object.insert("evidence_complete".to_owned(), json!(complete));
         if let Some(budget) = budget_tokens {
             // Account for the trailing newline printed by `println!`.
             gitcortex_mcp::mcp::agent::enforce_envelope_budget(object, budget, 1);
@@ -455,6 +454,28 @@ fn print_indexed_json(
     budget_tokens: Option<usize>,
 ) {
     println!("{}", format_indexed_json(data, index, budget_tokens));
+}
+
+fn print_possible(matches: &[gitcortex_mcp::mcp::possible::PossibleMatch]) {
+    if matches.is_empty() {
+        return;
+    }
+    println!(
+        "  {}",
+        paint(
+            header_style(),
+            "possible matches (same name only, not confirmed):"
+        )
+    );
+    for item in matches {
+        println!(
+            "    {} {} {}  {}",
+            paint(hint_style(), &format!("hop {}", item.hop)),
+            paint(hint_style(), &item.relation),
+            paint(name_style(), &item.qualified_name),
+            paint(path_style(), &format!("{}:{}", item.file, item.line)),
+        );
+    }
 }
 
 fn print_agent_subgraph(response: &gitcortex_mcp::mcp::agent::AgentSubgraphResponse) {
@@ -485,6 +506,7 @@ fn print_agent_subgraph(response: &gitcortex_mcp::mcp::agent::AgentSubgraphRespo
             )
         );
     }
+    print_possible(&response.possible_matches);
     if let Some(next) = &response.next_action {
         println!("  {}", paint(hint_style(), next));
     }
@@ -528,6 +550,7 @@ fn print_agent_callers(response: &gitcortex_mcp::mcp::agent::AgentCallersRespons
             )
         );
     }
+    print_possible(&response.possible_matches);
     if let Some(next) = &response.next_action {
         println!("  {}", paint(hint_style(), next));
     }
@@ -573,6 +596,7 @@ fn print_agent_callees(response: &gitcortex_mcp::mcp::agent::AgentCalleesRespons
             paint(header_style(), "callees of"),
             paint(name_style(), &format!("'{}'", response.function)),
         );
+        println!("  {}", paint(hint_style(), &response.answer));
         for hop in &response.hops {
             if hop.callees.is_empty() {
                 continue;
@@ -589,6 +613,7 @@ fn print_agent_callees(response: &gitcortex_mcp::mcp::agent::AgentCalleesRespons
             }
         }
     }
+    print_possible(&response.possible_matches);
     if let Some(next) = &response.next_action {
         println!("  {}", paint(hint_style(), next));
     }
@@ -677,6 +702,7 @@ fn print_agent_symbol_context(response: &gitcortex_mcp::mcp::agent::AgentSymbolC
             )
         );
     }
+    print_possible(&response.possible_matches);
 }
 
 fn parse_node_kind(s: &str) -> Option<NodeKind> {

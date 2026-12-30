@@ -214,7 +214,7 @@ fn inferred_callers_are_opt_in_on_wiki_and_viz() {
 
     let page = message(&f.run(&["query", "wiki", "guess"]));
     assert!(!page.contains("smear`"), "{page}");
-    assert!(page.contains("omitted"), "{page}");
+    assert!(page.contains("possible match(es) by name only"), "{page}");
     let page = message(&f.run(&["query", "wiki", "guess", "--include-inferred"]));
     assert!(page.contains("smear`"), "{page}");
 

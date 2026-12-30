@@ -19,6 +19,7 @@ pub(crate) mod maintenance;
 
 pub(crate) mod params;
 pub mod planner;
+pub mod possible;
 pub mod readiness;
 pub mod revision;
 pub mod search;

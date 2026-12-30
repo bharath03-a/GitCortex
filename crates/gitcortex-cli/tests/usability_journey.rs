@@ -362,13 +362,22 @@ fn get_subgraph_include_inferred_flag_reaches_the_query() {
     let text = message(&hidden);
     assert!(!text.contains("[inferred]"), "{text}");
     assert!(
-        text.contains("name-only (inferred) edge(s) omitted"),
+        text.contains("possible matches (same name only, not confirmed)"),
         "{text}"
     );
+    assert!(text.contains("possible_calls"), "{text}");
+    let json = f.run(&[&base[..], &["--format", "agent-json"]].concat());
+    let json: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(json["evidence_complete"], false, "{json}");
+    assert!(json["possible_matches"][0]["file"].is_string(), "{json}");
+    let callees = message(&f.run(&["query", "find-callees", "orchestrate"]));
+    assert!(callees.contains("1 confirmed callee(s)"), "{callees}");
+    assert!(callees.contains("2 possible match(es)"), "{callees}");
+    assert!(callees.contains("possible_calls"), "{callees}");
 
     let shown = f.run(&[&base[..], &["--include-inferred"]].concat());
     assert!(shown.status.success(), "{}", message(&shown));
     let text = message(&shown);
     assert!(text.contains("[inferred]"), "{text}");
-    assert!(!text.contains("omitted"), "{text}");
+    assert!(!text.contains("possible"), "{text}");
 }
