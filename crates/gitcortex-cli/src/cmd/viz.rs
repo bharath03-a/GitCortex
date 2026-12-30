@@ -52,6 +52,7 @@ fn inspect(repo_root: &Path, store: &dyn GraphStore, branch: &str) -> GraphReadi
     let next_action = match index.state {
         _ if includes_uncommitted_edits => "The graph includes uncommitted edits, so it does not match HEAD. Commit or revert them, then run gcx init to clear this.".to_owned(),
         _ if index.only_uncommitted_edits => "Uncommitted edits are not included; the graph matches HEAD. Commit or revert them to clear this.".to_owned(),
+        _ if gitcortex_mcp::mcp::unindexed::is_incomplete(&index) => index.next_action,
         // The shared text assumes working-tree edits; a failed apply leaves a clean tree.
         "unverified" => "Commit or revert source edits; if the working tree is already clean, run gcx init to repair the graph.".to_owned(),
         _ => index.next_action,

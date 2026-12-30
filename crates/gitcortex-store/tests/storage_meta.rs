@@ -751,3 +751,31 @@ fn derivation_version_round_trips_per_branch() {
     fs::write(&path, b"garbage").expect("corrupt");
     assert_eq!(store.index_derivation_version("main").expect("read"), None);
 }
+
+#[test]
+fn unindexed_files_round_trip_and_damage_is_an_error() {
+    use gitcortex_core::graph::UnindexedFile;
+    use std::os::unix::ffi::OsStrExt;
+    let _guard = StoreRootGuard::new();
+    let files = [("a.rs", "denied", true), ("b.rs", "", false)].map(|(path, reason, retry)| {
+        UnindexedFile {
+            path: path.into(),
+            reason: reason.to_owned(),
+            retry,
+        }
+    });
+    let odd = UnindexedFile {
+        path: std::ffi::OsStr::from_bytes(b"new\nline\xff.rs").into(),
+        ..files[0].clone()
+    };
+    let files = [files.to_vec(), vec![odd]].concat();
+    let repo_id = "unindexed-round-trip";
+    let read = || branch::read_unindexed_files(repo_id, "feat/x");
+    assert!(read().unwrap().is_empty());
+    branch::write_unindexed_files(repo_id, "feat/x", &files).unwrap();
+    assert_eq!(read().unwrap(), files);
+    std::fs::write(branch::unindexed_files_path(repo_id, "feat/x"), "a.rs").unwrap();
+    assert!(read().is_err());
+    branch::write_unindexed_files(repo_id, "feat/x", &[]).unwrap();
+    assert!(!branch::unindexed_files_path(repo_id, "feat/x").exists());
+}

@@ -2,6 +2,7 @@ pub mod differ;
 pub mod indexer;
 pub mod parser;
 
+pub use go_modules::is_go_module_file;
 pub use indexer::IncrementalIndexer;
 
 /// Bump by hand whenever unchanged source would extract to different nodes or edges.

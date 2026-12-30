@@ -9,6 +9,9 @@ are tag dates.
 
 ## [Unreleased]
 
+### Upgrade note
+Update every `gcx` on the machine (Cargo, npm, PyPI, Homebrew) and restart running `gcx serve` daemons and editor MCP sessions. gcx 0.8.1 and earlier can open the same stores but do not know the new list of files that could not be indexed, so they can report an incomplete graph as `ready` (GCX-8).
+
 ### Changed
 - **`get_subgraph` hides inferred edges by default:** name-only (inferred) edges are no longer shown or traversed, so symbols reachable only through them are absent. Pass `include_inferred` (MCP) or `--include-inferred` (CLI) to restore them; the hidden count is reported in `coverage.confidence_mix.inferred_omitted` and `next_action`.
 
@@ -20,6 +23,7 @@ are tag dates.
 
 ### Fixed
 - **`cargo install gitcortex` can compile the web viewer again:** the published `gitcortex-viz` crate did not contain the web bundle it embeds, so it could not build from crates.io (GCX-143).
+- **One unreadable file no longer stops indexing:** `gcx init` failed in a sparse checkout or on a file without read permission, and a Git object missing from the repository made every later hook fail. Such files are now left out, and each answer says which ones are missing (`unverified`, `files_not_indexed`) until they are indexed. Files outside a sparse checkout are read from Git (GCX-8).
 - **Starting the MCP daemon no longer rebuilds a graph that is up to date:** with the untracked `.gitcortex/ignore` that `gcx init` writes, every daemon start indexed the whole repository again. It now reuses a graph that was built under the same rules (GCX-8).
 - **A symlinked or large `.gitcortex/ignore` no longer re-indexes everything on each commit:** rules behind a symlink or over 256 KiB could not be compared with the indexed ones, so every hook run indexed all files again and readiness stayed `unverified`. If the rules cannot be read at all, the hook now says so (GCX-8).
 - **Opening a repository no longer touches a store it has not locked:** if its store was pruned at the same moment, `gcx init`, `gcx clean`, or compaction could wipe or change the new store of another process. They now work only on the store they locked (GCX-134).

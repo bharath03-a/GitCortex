@@ -52,6 +52,9 @@ pub struct IndexReadiness {
     /// Machine-readable cause when available.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<&'static str>,
+    /// Some of the sources missing from the graph. Repository text: data only.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unindexed_files: Vec<super::unindexed::ListedFile>,
     /// The graph matches HEAD and uncommitted edits are the sole problem.
     /// Any other problem, or any check that could not be completed, gives `false`.
     #[serde(skip)]
@@ -234,11 +237,23 @@ pub fn changed_sources(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
         .include_ignored(false)
         // Read-only readiness probe: don't let libgit2 refresh stat data into .git/index.
         .update_index(false);
-    let statuses = repo.statuses(Some(&mut options))?;
+    let statuses = match repo.statuses(Some(&mut options)) {
+        Ok(statuses) => statuses,
+        // libgit2 gives up at the first file that it may not read.
+        Err(error) if error.class() == git2::ErrorClass::Os => {
+            return changed_sources_by_git(root, &indexer).ok_or_else(|| error.into());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let index = repo.index()?;
     let mut paths = std::collections::HashSet::new();
     for entry in statuses.iter() {
         let path = PathBuf::from(std::ffi::OsStr::from_bytes(entry.path_bytes()));
         if excludes_untracked_path(&path, entry.status()) {
+            continue;
+        }
+        // libgit2 reports what a sparse checkout leaves out as deleted.
+        if entry.status() == git2::Status::WT_DELETED && is_sparse(&index, &path) {
             continue;
         }
         if indexer.includes_path(&path) {
@@ -261,6 +276,40 @@ pub fn changed_sources(root: &Path) -> anyhow::Result<Vec<PathBuf>> {
     let mut paths: Vec<_> = paths.into_iter().collect();
     paths.sort();
     Ok(paths)
+}
+
+fn is_sparse(index: &git2::Index, path: &Path) -> bool {
+    index.get_path(path, 0).is_some_and(|entry| {
+        entry.flags_extended & git2::IndexEntryExtendedFlag::SKIP_WORKTREE.bits() != 0
+    })
+}
+
+/// [`changed_sources`] from the git command, which reports a file that it may
+/// not read as modified.
+fn changed_sources_by_git(
+    root: &Path,
+    indexer: &gitcortex_indexer::IncrementalIndexer,
+) -> Option<Vec<PathBuf>> {
+    use std::os::unix::ffi::OsStrExt;
+    let out = super::helpers::git_in(root)
+        .args(["--no-optional-locks", "status", "--porcelain=v1", "-z"])
+        .args(["--untracked-files=all", "--no-renames"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())?;
+    let mut paths: Vec<PathBuf> = out
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter_map(|entry| Some((entry.get(..2)?, entry.get(3..)?)))
+        .map(|(status, path)| (status, PathBuf::from(std::ffi::OsStr::from_bytes(path))))
+        .filter(|(status, path)| {
+            indexer.includes_path(path)
+                && !(*status == b"??" && gitcortex_indexer::indexer::is_markdown(path))
+        })
+        .map(|(_, path)| path)
+        .collect();
+    paths.sort();
+    Some(paths)
 }
 
 fn git(root: &Path, args: &[&str]) -> Option<String> {
@@ -322,6 +371,8 @@ pub(crate) fn inspect_checkout(
     let indexed = store.last_indexed_sha(branch);
     let outdated = super::derivation::outdated(store, branch);
     let persisted_dirty = store.working_tree_dirty(branch);
+    let unindexed = store.unindexed_files(branch);
+    let complete = matches!(&unindexed, Ok(files) if files.is_empty());
     let changed = scan().ok();
     let clean = changed.as_ref().map(|paths| paths.is_empty());
     let rules_mismatch = checkout_scope
@@ -350,25 +401,45 @@ pub(crate) fn inspect_checkout(
         (Ok(Some(indexed)), Some(target), _, _) if indexed != target => "stale",
         _ if outdated.is_err() => "unavailable",
         _ if matches!(outdated, Ok(true)) => "degraded",
+        _ if unindexed.is_err() => "unavailable",
         (_, _, _, Some(false)) if checkout_scope => {
-            if overlay_verified {
+            if overlay_verified && complete {
                 "ready"
             } else {
                 "unverified"
             }
         }
         _ if persisted_dirty.is_err() => "unavailable",
+        _ if !complete => "unverified",
         _ if rules_mismatch => "unverified",
         _ if persisted_dirty.as_ref().copied().unwrap_or(true) => "unverified",
         _ if checkout_scope && events_pending => "unverified",
         _ => "ready",
     };
+    let unindexed = unindexed
+        .ok()
+        .filter(|_| state == "unverified")
+        .unwrap_or_default();
+    let missing = (!unindexed.is_empty()).then(|| {
+        let edited = checkout_scope
+            && changed.iter().flatten().any(|path| {
+                let listed = unindexed.iter().any(|file| file.path == *path);
+                !listed
+            });
+        let edits = if edited {
+            "The working tree also has edits. "
+        } else {
+            ""
+        };
+        format!("{edits}{}", super::unindexed::action(&unindexed))
+    });
     let only_uncommitted_edits = state == "unverified"
         && checkout_scope
         && clean == Some(false)
         && matches!(persisted_dirty, Ok(false))
         && !rules_mismatch
-        && !events_pending;
+        && !events_pending
+        && complete;
     let working_tree_verified = state == "ready"
         && ((!checkout_scope && matches!(persisted_dirty, Ok(false)))
             || (checkout_scope
@@ -383,8 +454,12 @@ pub(crate) fn inspect_checkout(
         target_revision,
         indexed_revision: indexed.ok().flatten(),
         working_tree_verified,
-        reason: (state == "degraded").then_some(super::derivation::OUTDATED),
-        next_action: match state {
+        reason: match state {
+            "degraded" => Some(super::derivation::OUTDATED),
+            _ => missing.as_ref().map(|_| super::unindexed::REASON),
+        },
+        unindexed_files: super::unindexed::listed(&unindexed),
+        next_action: missing.unwrap_or_else(|| match state {
             _ if moved => "The checkout changed during this check; retry.",
             "ready" => "Verify source and tests; ignored, oversized, unsupported, and dynamic code can be absent from the static graph.",
             "degraded" => super::derivation::CHECKOUT_ACTION,
@@ -392,7 +467,7 @@ pub(crate) fn inspect_checkout(
             "missing" => "Run gcx init on the requested checkout. An empty index does not mean no dependencies.",
             "stale" => "Synchronize the requested checkout with gcx hook or gcx init, then retry.",
             _ => "Verify the repository, requested branch, and store health; fall back to source inspection.",
-        }.to_owned(),
+        }.to_owned()),
         only_uncommitted_edits,
     }
 }
@@ -434,6 +509,7 @@ pub(crate) fn without_evidence(
         working_tree_verified: false,
         next_action,
         reason: None,
+        unindexed_files: Vec::new(),
         only_uncommitted_edits: false,
     }
 }
@@ -485,16 +561,26 @@ pub fn inspect_commit(store: &dyn GraphStore, key: &str, sha: &str) -> IndexRead
     }
     let indexed = store.last_indexed_sha(key);
     let dirty = store.working_tree_dirty(key);
+    let unindexed = store.unindexed_files(key);
+    let incomplete = matches!(&unindexed, Ok(files) if !files.is_empty());
     let outdated = super::derivation::outdated(store, key);
     let state = match (&indexed, &dirty) {
         (Err(_), _) | (_, Err(_)) => "unavailable",
         (_, Ok(true)) => "unverified",
+        _ if unindexed.is_err() => "unavailable",
         (Ok(None), _) => "missing",
         (Ok(Some(actual)), _) if actual != sha => "stale",
         _ if outdated.is_err() => "unavailable",
         _ if matches!(outdated, Ok(true)) => "degraded",
+        _ if incomplete => "unverified",
         _ => "ready",
     };
+    // A dirty key needs a new run first, so it keeps its own message.
+    let unindexed = unindexed
+        .ok()
+        .filter(|_| state == "unverified" && matches!(dirty, Ok(false)))
+        .unwrap_or_default();
+    let missing = (!unindexed.is_empty()).then(|| super::unindexed::action(&unindexed));
     IndexReadiness {
         state,
         branch: key.to_owned(),
@@ -503,16 +589,22 @@ pub fn inspect_commit(store: &dyn GraphStore, key: &str, sha: &str) -> IndexRead
         target_revision: Some(sha.to_owned()),
         indexed_revision: indexed.ok().flatten(),
         working_tree_verified: false,
-        reason: (state == "degraded").then_some(super::derivation::OUTDATED),
-        next_action: match state {
-            "ready" => "Verify source and tests; static graph coverage is limited.",
-            "degraded" => super::derivation::COMMIT_ACTION,
-            "unverified" => {
-                "Commit apply is incomplete; retry indexing before relying on graph evidence."
+        reason: match state {
+            "degraded" => Some(super::derivation::OUTDATED),
+            _ => missing.as_ref().map(|_| super::unindexed::REASON),
+        },
+        unindexed_files: super::unindexed::listed(&unindexed),
+        next_action: missing.unwrap_or_else(|| {
+            match state {
+                "ready" => "Verify source and tests; static graph coverage is limited.",
+                "degraded" => super::derivation::COMMIT_ACTION,
+                "unverified" => {
+                    "Commit apply is incomplete; retry indexing before relying on graph evidence."
+                }
+                _ => "Index the requested commit and retry; fall back to source inspection.",
             }
-            _ => "Index the requested commit and retry; fall back to source inspection.",
-        }
-        .to_owned(),
+            .to_owned()
+        }),
         only_uncommitted_edits: false,
     }
 }

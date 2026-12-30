@@ -35,11 +35,9 @@ Each agent sample runs one task twice: a baseline arm without GitCortex and a
 | Suite | every task and repository commit of `tools/agent-bench/suite.toml` (35 tasks) |
 | Rounds, agent and competitor lanes | at least 3, at most 100 |
 | Rounds, retrieval | at least 1; `r1_normalize.py` writes 1 (deterministic, no model) |
-| `QUALITY_MARGIN` | 0.05 |
-| Agent lanes, per task | mean `gcx` quality >= mean baseline quality - 0.05 |
-| Agent lanes, per task | `gcx >= baseline - 0.05` in a strict majority of rounds |
+| Agent lanes, per task | `gcx >= baseline` in a strict majority of rounds |
 | `QUALITY_FLOOR`, agent lanes, per task | mean `gcx` quality >= 0.5 and `gcx` >= 0.5 in a strict majority of rounds, whatever the baseline scored |
-| Agent lanes, per lane | mean `gcx` quality >= mean baseline quality (no margin) |
+| `LANE_LOSS_CAP`, agent lanes, per lane | `sum(max(0, baseline - gcx)) / samples` <= 0.02 |
 | All lanes | every supported sample is `valid` (ran without error) |
 | Retrieval | the summary says quality and relevance are non-inferior; `r1_normalize.py` computes this from quality and MRR against the baseline trace |
 | Competitor lanes | losses are recorded and do not fail the gate |
@@ -54,23 +52,51 @@ In an agent lane a sample is `valid` when both arms ran without error: no
 client or network error, a non-empty answer with token usage, exactly one
 successful GitCortex call in the `gcx` arm and none in the baseline arm. A task
 is `valid` when all its samples are. Quality is not part of `valid`; the quality
-rules above judge it. One lower sample therefore passes when its task holds the
-margin and the majority and the lane mean is not below the baseline mean. The
-lane mean has no margin, so a single loss with every other sample tied still
-fails the gate.
+rules above judge it.
 
-On the current suite the margin absorbs no lone loss. Every task has 1 or 2
-required items, so one lower sample moves a 3-round task mean by at least 0.167.
-It passes only if another round of the same task makes that up.
+### How these thresholds differ from v0.8.1
+
+They are **looser** than the rules in force before. Those failed on any agent
+sample below its baseline or below 0.5 (v0.8.1), or on any lone loss that no
+other round of the task made up (GCX-142). Now one lower sample in a task passes,
+and a lane may lose up to 0.02 quality per sample.
+
+Why: every task has 1 or 2 required items, so one lower sample moves a 3-round
+task mean by at least 0.167. No small task margin can absorb that, and reruns
+for a low score are forbidden. A loss that repeats within a task still fails.
+
+The lane cap counts losses in full: gains elsewhere do not offset them. With 105
+samples, 0.02 allows four samples losing half their score, not five. There is no
+task mean margin.
+
+The thresholds were set on 2026-12-29, before any 0.8.3 results (GCX-144).
+
+The v0.8.1 native traces pass these rules, with and without its two
+low-quality reruns (gross loss at most 0.005). Without them they fail the
+earlier rules.
+
+### What these rules miss
+
+- They compare with the baseline arm of the same run, not with the previous
+  release. A `gcx` quality drop stays invisible while `gcx` is still at or above
+  the baseline, including on tasks where the baseline is weak.
+- Up to four half-score losses in a lane pass, wherever they fall, if no task
+  repeats one.
+- `lower_samples` compares with the baseline, so a sample where both arms score
+  0 is not listed.
+
+The gate prints every agent sample below its baseline under `lower_samples`,
+whether it passes or not. Put that list in the release report and compare `gcx`
+quality with the previous release's evidence.
 
 The floor covers what a comparison cannot: a task where both arms miss most of
-the required evidence. Like the margin rules it needs the task mean and a strict
-majority of rounds, so one bad sample does not trip it.
+the required evidence. It needs the task mean and a strict majority of rounds, so
+one bad sample does not trip it.
 
 A claim may cite an agent-lane task only if none of its samples is below
 baseline.
 
-Summaries written before this rule marked lower-quality samples invalid.
+Summaries from v0.8.1 and earlier harnesses mark lower-quality samples invalid.
 Regenerate them from their traces with `r1_normalize.py`.
 
 ## Checked by the reviewer
@@ -131,4 +157,5 @@ lanes. It is not part of this release gate.
 
 Archive each candidate run under `docs/benchmarks/v<version>/` with a README and
 `provenance.json`. State the commit of this file that was in force, the script
-result, the token ratios, every rerun and any accepted exception.
+result, its `lower_samples`, the token ratios, every rerun and any accepted
+exception.
