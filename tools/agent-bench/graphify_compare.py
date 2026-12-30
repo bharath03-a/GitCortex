@@ -56,7 +56,7 @@ DEFAULT_MODEL_BY_CLIENT = {
 }
 
 TASK_IDS = [
-    "ripgrep-impact-line-number",
+    "ripgrep-impact-multi-line-with-matcher",
     "ripgrep-architecture-searcher",
     "ripgrep-refactor-searcher",
     "requests-impact-send",
