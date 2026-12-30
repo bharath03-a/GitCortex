@@ -156,8 +156,11 @@ writing and the release notes state the number.
 
 ### Retrieval baseline
 
-The retrieval trace of the latest published release. For 0.8.3 that is
-`tools/agent-bench/results/r1b-retrieval.jsonl` (v0.8.1).
+The retrieval trace of the latest published release, recorded on the suite
+version under test. For 0.8.3 that is
+`tools/agent-bench/results/r083c-v081-retrieval.jsonl`: the published v0.8.1
+binary on `core-retrieval-v2`. The suite was corrected on 2026-12-30, after two
+0.8.3 candidates had failed this gate (#378); no threshold changed.
 
 ## Limits of this gate
 
