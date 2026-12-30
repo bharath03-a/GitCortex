@@ -822,8 +822,8 @@ gcx storage summary                          # path-free support report
 gcx storage prune --orphaned --backups        # dry-run plan
 gcx storage prune --orphaned --backups --apply
 gcx storage prune --unrecorded                # dry-run plan; searches for checkouts
-gcx storage prune --unrecorded --search /Volumes/work --keep 244ba9742e516553
-gcx storage prune --unrecorded --search /Volumes/work --keep 244ba9742e516553 --apply
+gcx storage prune --unrecorded --search /Volumes/work --keep 1f2e3d4c5b6a7980
+gcx storage prune --unrecorded --search /Volumes/work --keep 1f2e3d4c5b6a7980 --apply
 gcx storage auto-cleanup                      # preview; changes nothing
 gcx storage auto-cleanup off
 gcx storage gc                                # dry-run plan

@@ -712,19 +712,24 @@ fn an_unrecorded_store_in_doubt_is_kept() {
 fn an_unrecorded_store_used_after_the_preview_is_kept() {
     let guard = StoreRootGuard::new();
     let root = guard.root();
-    let dirs = ["d1", "d2", "d3", "d4"]
+    let dirs = ["d1", "d2", "d3", "d4", "d5"]
         .map(|end| unrecorded_store(root, &format!("00000000000000{end}"), 400));
     let plan = plan_prune(root, &unrecorded_only(unused_for(root, 30))).unwrap();
-    assert_eq!(plan.items.len(), 4);
+    assert_eq!(plan.items.len(), 5);
 
     let lock = File::create(dirs[0].join("serve.lock")).unwrap();
     lock.try_lock_exclusive().unwrap();
     fs::write(dirs[1].join("serve.lock"), "query pid=1").unwrap();
     fs::write(dirs[2].join("repo.json"), "{}").unwrap();
+    // The same size as before.
+    fs::write(dirs[3].join("main.sha"), "new").unwrap();
     let report = apply_prune(&plan).unwrap();
     assert_eq!(report.skipped_locked, [dirs[0].clone()]);
-    assert_eq!(report.skipped_changed, [dirs[1].clone(), dirs[2].clone()]);
-    assert_eq!(dirs.map(|dir| dir.exists()), [true, true, true, false]);
+    assert_eq!(report.skipped_changed, dirs[1..4]);
+    assert_eq!(
+        dirs.map(|dir| dir.exists()),
+        [true, true, true, true, false]
+    );
 }
 
 #[test]
