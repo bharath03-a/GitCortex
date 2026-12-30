@@ -1100,7 +1100,7 @@ pub fn interrupted_mutation_action(branch: &str) -> String {
     let recovery = if key_kind(branch) == BranchKind::Commit {
         format!("Run gcx index --commit {branch} to rebuild this snapshot.")
     } else {
-        "A running MCP server or the next commit on this branch repairs it. To repair it now, run gcx init on the affected checkout.".to_owned()
+        "gcx repairs it by itself, up to three times. If this message stays, run gcx init on the affected checkout.".to_owned()
     };
     format!("A graph mutation was interrupted. {recovery}")
 }
@@ -1144,6 +1144,26 @@ pub(crate) fn begin_graph_mutation(repo_id: &str, branch: &str, resume: bool) ->
         let _ = fs::remove_file(mutation_marker_path(repo_id, branch));
     }
     synced
+}
+
+/// A repair that never finishes must not run again on every start.
+pub const MAX_AUTOMATIC_REPAIRS: usize = 3;
+
+/// The interruption marker holds one byte for each repair that was started.
+pub(crate) fn claim_repair(repo_id: &str, branch: &str) -> Result<bool> {
+    let path = mutation_marker_path(repo_id, branch);
+    let started = match fs::metadata(&path) {
+        Ok(marker) => marker.len(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    if started >= MAX_AUTOMATIC_REPAIRS as u64 {
+        return Err(interrupted_mutation_error(branch));
+    }
+    let mut file = OpenOptions::new().append(true).open(&path)?;
+    file.write_all(b"r")?;
+    file.sync_all()?;
+    Ok(true)
 }
 
 pub(crate) fn finish_graph_mutation(repo_id: &str, branch: &str) -> Result<()> {

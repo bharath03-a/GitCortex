@@ -112,7 +112,12 @@ fn index_head(repo_root: &std::path::Path, branch_switch: bool) -> Result<()> {
         .then(|| due_branch_gc_inventory(repo_root))
         .flatten();
     let mut store = KuzuGraphStore::open(repo_root).context("failed to open graph store")?;
-    let interrupted = store.mutation_interrupted(&branch)?;
+    let interrupted = store.claim_repair(&branch)?;
+    if interrupted {
+        eprintln!(
+            "gcx  [{branch}]  the last index run was interrupted, rebuilding the whole graph"
+        );
+    }
 
     if branch_switch {
         maybe_run_daily_branch_gc(repo_root, &mut store, gc_inventory.as_ref());

@@ -147,3 +147,32 @@ fn the_next_hook_repairs_a_killed_rebuild() {
     assert!(message(&fresh).contains("_new"), "{}", message(&fresh));
     assert_eq!(message(&repaired), message(&fresh));
 }
+
+#[test]
+fn a_repair_that_never_finishes_is_given_up_until_init() {
+    let f = Fixture::new();
+    f.init();
+    let store = std::fs::read_dir(f.data.path())
+        .unwrap()
+        .flatten()
+        .find(|entry| entry.path().join("graph.kuzu").exists())
+        .unwrap();
+    // Three repairs were started and none finished.
+    let marker = store.path().join("main.mutating");
+    std::fs::write(&marker, "rrr").unwrap();
+    let refused = f.run(&["hook"]);
+    assert!(!refused.status.success(), "{}", message(&refused));
+    assert!(
+        message(&refused).contains("gcx init"),
+        "{}",
+        message(&refused)
+    );
+    assert_eq!(std::fs::read(&marker).unwrap(), b"rrr");
+    f.init();
+    assert!(!marker.exists());
+
+    std::fs::write(&marker, "rr").unwrap();
+    let repaired = f.run(&["hook"]);
+    assert!(repaired.status.success(), "{}", message(&repaired));
+    assert!(!marker.exists());
+}

@@ -10,6 +10,7 @@ mod deftext;
 pub mod go;
 pub mod java;
 pub mod markdown;
+mod nesting;
 pub mod python;
 pub mod rust;
 pub mod typescript;

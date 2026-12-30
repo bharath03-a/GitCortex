@@ -22,6 +22,7 @@ Update every `gcx` on the machine (Cargo, npm, PyPI, Homebrew) and restart runni
 - **`gcx status` reports stores without a recorded checkout:** it prints their count, their size, and the command that previews their removal.
 
 ### Fixed
+- **Deeply nested code no longer crashes indexing:** a source file with thousands of nested blocks, parentheses, or chained calls overflowed the stack and ended `gcx` or the MCP daemon. Up to 2,000 syntax levels and 100 nested named scopes are now indexed; a deeper file is left out, and answers name it as missing. Files with thousands of functions side by side or in nested blocks also parse much faster (GCX-8).
 - **`cargo install gitcortex` can compile the web viewer again:** the published `gitcortex-viz` crate did not contain the web bundle it embeds, so it could not build from crates.io (GCX-143).
 - **An interrupted index run repairs itself:** if `gcx` or the MCP daemon was killed while it wrote the graph, every query and commit hook was refused until `gcx init`. The next commit or a running MCP server now rebuilds the graph of the checked-out branch. An interrupted graph of another branch is rebuilt when a query asks for it.
 - **One unreadable file no longer stops indexing:** `gcx init` failed in a sparse checkout or on a file without read permission, and a Git object missing from the repository made every later hook fail. Such files are now left out, and each answer says which ones are missing (`unverified`, `files_not_indexed`) until they are indexed. Files outside a sparse checkout are read from Git (GCX-8).

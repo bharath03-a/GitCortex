@@ -231,6 +231,7 @@ fn apply_tree_index_shared<G>(
         if checkout_owns_key(root, key)? {
             return Ok(None);
         }
+        store.claim_repair(key)?;
         let plan = begin_tree_apply(root, &mut *store, key, sha, false)?;
         // A checked-out key's overlay belongs to the watcher.
         super::readiness::remove_overlay_checkpoint(root, key)?;

@@ -2267,6 +2267,12 @@ impl KuzuGraphStore {
             .map_err(|e| GitCortexError::Store(format!("open connection: {e}")))
     }
 
+    /// Whether the graph of `branch` needs a rebuild after an interrupted write.
+    /// Fails once [`branch::MAX_AUTOMATIC_REPAIRS`] rebuilds have not finished.
+    pub fn claim_repair(&self, branch: &str) -> Result<bool> {
+        branch::claim_repair(&self.repo_id, branch)
+    }
+
     /// Refuse access to a graph with an unfinished mutation.
     pub fn check_graph_readable(&self, branch: &str) -> Result<()> {
         if self.mutation_interrupted(branch)? {
