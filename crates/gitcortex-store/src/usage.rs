@@ -519,36 +519,51 @@ pub struct PrunePlan {
     identities: std::collections::HashMap<PathBuf, TargetIdentity>,
     pub items: Vec<(RepoUsage, &'static str)>,
     pub bytes: u64,
-    /// Stores without a recorded checkout that are not in `items`. Empty if the
-    /// policy does not ask for them.
-    pub kept_unrecorded: Vec<Kept>,
+    /// Unrecorded stores that are not in `items`, if the policy asks for them, and
+    /// what the user asked to keep.
+    pub kept: Vec<Kept>,
 }
 
 impl PrunePlan {
     /// The same plan without `stores`, given by name or by path. Fails if one of
     /// them is not in the plan, because a typing error would delete it.
-    pub fn keeping(mut self, stores: &[PathBuf]) -> Result<Self> {
+    pub fn keeping(self, stores: &[PathBuf]) -> Result<Self> {
+        let is_it = |usage: &RepoUsage, store: &PathBuf| usage.dir.file_name() == store.file_name();
         for store in stores {
-            let is_it = |usage: &RepoUsage| usage.dir.file_name() == store.file_name();
-            let listed = self.items.iter().any(|(usage, _)| is_it(usage))
-                || self.kept_unrecorded.iter().any(|kept| is_it(&kept.store));
+            let listed = self.items.iter().any(|(usage, _)| is_it(usage, store))
+                || self.kept.iter().any(|kept| is_it(&kept.store, store));
             if store.file_name().is_none() || !listed {
                 return Err(GitCortexError::Store(format!(
                     "{} is not one of the listed stores; nothing was deleted",
                     store.display()
                 )));
             }
-            let (kept, items): (Vec<_>, Vec<_>) =
-                self.items.into_iter().partition(|(usage, _)| is_it(usage));
-            self.items = items;
-            self.kept_unrecorded
-                .extend(kept.into_iter().map(|(store, _)| Kept {
-                    store,
-                    why: Why::Asked,
-                }));
         }
-        self.bytes = self.items.iter().map(|(usage, _)| usage.bytes).sum();
-        Ok(self)
+        Ok(self.without(Why::Asked, |usage| {
+            stores.iter().any(|store| is_it(usage, store))
+        }))
+    }
+
+    /// The same plan without unrecorded stores that are not in `offered`.
+    pub fn only_offered(self, offered: &std::collections::HashSet<String>) -> Self {
+        self.without(Why::NotOffered, |usage| {
+            usage.status == RepoStatus::Unknown && !offered.contains(&usage.repo_id)
+        })
+    }
+
+    fn without(self, why: Why, keep: impl Fn(&RepoUsage) -> bool) -> Self {
+        let (kept, items): (Vec<_>, Vec<_>) =
+            self.items.into_iter().partition(|(usage, _)| keep(usage));
+        let kept = kept.into_iter().map(|(store, _)| Kept {
+            store,
+            why: why.clone(),
+        });
+        Self {
+            bytes: items.iter().map(|(usage, _)| usage.bytes).sum(),
+            items,
+            kept: self.kept.into_iter().chain(kept).collect(),
+            ..self
+        }
     }
 }
 
@@ -679,7 +694,7 @@ pub fn plan_prune(root: &Path, policy: &PrunePolicy) -> Result<PrunePlan> {
     let repos = scan_store_root(root)?;
     let mut items: Vec<(RepoUsage, &'static str)> = Vec::new();
     let mut bytes = 0u64;
-    let mut kept_unrecorded = Vec::new();
+    let mut kept = Vec::new();
 
     for repo in repos {
         match repo.status {
@@ -705,7 +720,7 @@ pub fn plan_prune(root: &Path, policy: &PrunePolicy) -> Result<PrunePlan> {
                         continue;
                     };
                     let store = repo.clone();
-                    kept_unrecorded.push(Kept { store, why });
+                    kept.push(Kept { store, why });
                 }
             }
             RepoStatus::Unreachable => {
@@ -762,7 +777,7 @@ pub fn plan_prune(root: &Path, policy: &PrunePolicy) -> Result<PrunePlan> {
         unused_days: policy.unrecorded.as_ref().map(|policy| policy.unused_days),
         items,
         bytes,
-        kept_unrecorded,
+        kept,
         identities,
     })
 }

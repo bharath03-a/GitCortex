@@ -183,8 +183,8 @@ pub(crate) fn is_store_name(name: &str) -> bool {
     name.len() == 16 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// The stores that a run looks at, sorted by name.
-fn store_names(root: &Path) -> Result<Vec<String>> {
+/// Every store, sorted by name.
+pub(crate) fn store_names(root: &Path) -> Result<Vec<String>> {
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries.collect::<io::Result<Vec<_>>>()?,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),

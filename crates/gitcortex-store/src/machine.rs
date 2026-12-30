@@ -11,6 +11,9 @@ pub(crate) fn cannot_judge(data_root: &Path) -> Option<&'static str> {
         return Some("a container does not see all checkouts");
     }
     // It will be created there.
+    let Ok(data_root) = std::path::absolute(data_root) else {
+        return Some("the data folder cannot be found");
+    };
     let existing = data_root.ancestors().find(|dir| swap::exists(dir));
     if existing.is_none_or(may_be_shared) {
         return Some("another machine may use the data folder, because it is on another volume or a network share");

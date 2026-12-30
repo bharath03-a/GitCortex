@@ -45,6 +45,11 @@ fn only_stores_without_any_checkout_are_deleted() {
     let name = |store: &Path| store.file_name().unwrap().to_str().unwrap().to_owned();
     let all = [&at_home, &elsewhere, &gone, &named];
 
+    let unseen = f.run(&["storage", "prune", "--unrecorded", "--apply"]);
+    assert!(unseen.status.success(), "{}", message(&unseen));
+    assert!(message(&unseen).contains("run without --apply first"));
+    assert!(all.iter().all(|store| store.exists()));
+
     let preview = f.run(&["storage", "prune", "--unrecorded"]);
     let text = message(&preview);
     assert!(preview.status.success(), "{text}");
@@ -90,6 +95,11 @@ fn only_stores_without_any_checkout_are_deleted() {
     let applied = with(&["--keep", &keep, "--apply"]);
     assert!(applied.status.success(), "{}", message(&applied));
     assert_eq!(all.map(|store| store.exists()), [true, true, false, true]);
+
+    // What was kept then needs a new preview, also without the same flags.
+    let again = f.run(&["storage", "prune", "--unrecorded", "--apply"]);
+    assert!(again.status.success(), "{}", message(&again));
+    assert_eq!(all.map(|store| store.exists()), [true, true, false, true]);
 }
 
 #[test]
@@ -109,6 +119,7 @@ fn unknown_older_than_also_keeps_stores_of_checkouts() {
 
     for refused in [
         &["--search", "/tmp"][..],
+        &["--orphaned", "--keep", "0123456789abcdef"],
         &["--unrecorded", "--unknown-older-than", "7"],
     ] {
         let output = f.run(&[&["storage", "prune"], refused].concat());

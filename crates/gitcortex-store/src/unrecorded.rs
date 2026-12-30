@@ -12,10 +12,12 @@ use gitcortex_core::error::Result;
 
 use crate::{
     branch,
-    checkouts::Checkouts,
-    cleanup::is_store_name,
+    checkouts::{Checkouts, Folder},
+    cleanup::{is_store_name, store_names},
+    lifecycle::LIFECYCLE_DIR,
+    meta::now_unix_secs,
     swap,
-    usage::{data_dir_inventory_in_dir, scan_store_root, RepoStatus, RepoUsage},
+    usage::{data_dir_inventory_in_dir, PrunePlan, RepoStatus, RepoUsage},
 };
 
 /// How long a store must be unused if nothing else is asked for.
@@ -29,16 +31,15 @@ pub struct Policy {
 
 impl Policy {
     /// Search `folders` for the checkouts of the stores below `root`.
-    pub fn search(root: &Path, unused_days: u32, folders: &[PathBuf]) -> Result<Self> {
-        let stores: HashSet<_> = scan_store_root(root)?
+    pub fn search(root: &Path, unused_days: u32, folders: &[Folder]) -> Result<Self> {
+        let stores = store_names(root)?
             .into_iter()
-            .filter(|store| store.status == RepoStatus::Unknown && is_unrecorded(&store.dir))
-            .map(|store| store.repo_id)
-            .collect();
+            .filter(|store| is_unrecorded(&root.join(store)))
+            .collect::<HashSet<_>>();
         let checkouts = if stores.is_empty() {
             Checkouts::default()
         } else {
-            Checkouts::search(&stores, folders, root)?
+            Checkouts::search(stores, folders, root)?
         };
         Ok(Self {
             unused_days,
@@ -55,8 +56,12 @@ pub enum Why {
     UsedRecently,
     /// It holds files that gcx does not know, or its name is not a hash of a path.
     NotRecognized,
+    /// It appeared after the search for checkouts.
+    New,
     /// The user named it.
     Asked,
+    /// No recent preview offered it.
+    NotOffered,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,6 +84,9 @@ pub(crate) fn why_kept(store: &RepoUsage, policy: &Policy) -> Option<Why> {
     }
     if !is_store_name(&store.repo_id) || !holds_only_known_files(&store.dir) {
         return Some(Why::NotRecognized);
+    }
+    if !policy.checkouts.has_compared(&store.repo_id) {
+        return Some(Why::New);
     }
     (!is_unused(&store.dir, policy.unused_days)).then_some(Why::UsedRecently)
 }
@@ -131,4 +139,45 @@ pub fn branch_names(dir: &Path) -> Vec<String> {
         .collect();
     names.sort();
     names
+}
+
+/// How long a preview is good for.
+const OFFER_SECS: u64 = 86_400;
+
+fn offer_path(root: &Path) -> PathBuf {
+    root.join(LIFECYCLE_DIR).join("offered")
+}
+
+/// Remember which stores a preview offered. The search can give another result
+/// later, for example without a folder that was named, so that is all that
+/// [`take_offer`] lets anyone delete.
+pub fn write_offer(root: &Path, plan: &PrunePlan) -> Result<()> {
+    let names = plan
+        .items
+        .iter()
+        .filter(|(store, _)| store.status == RepoStatus::Unknown)
+        .map(|(store, _)| format!("{}\n", store.repo_id));
+    let offer = std::iter::once(format!("{}\n", now_unix_secs()))
+        .chain(names)
+        .collect::<String>();
+    branch::write_atomic(&offer_path(root), offer.as_bytes())
+}
+
+/// The stores that the last preview offered, and forget them, so that each preview
+/// counts for one deletion. Empty if that preview was too long ago.
+pub fn take_offer(root: &Path) -> Result<HashSet<String>> {
+    let path = offer_path(root);
+    let offer = match fs::read_to_string(&path) {
+        Ok(offer) => offer,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(HashSet::new()),
+        Err(error) => return Err(error.into()),
+    };
+    fs::remove_file(&path)?;
+    let mut lines = offer.lines();
+    let is_recent = lines
+        .next()
+        .and_then(|time| time.parse().ok())
+        .and_then(|time| now_unix_secs().checked_sub(time))
+        .is_some_and(|age| age <= OFFER_SECS);
+    Ok(lines.filter(|_| is_recent).map(str::to_owned).collect())
 }

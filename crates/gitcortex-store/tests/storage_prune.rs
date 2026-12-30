@@ -15,9 +15,10 @@ use gitcortex_core::{
 };
 use gitcortex_store::{
     branch::{self, IDENTITY_VERSION},
+    checkouts::Folder,
     kuzu::KuzuGraphStore,
     meta::{write_repo_meta_in_dir, RepoMeta, META_FORMAT_VERSION},
-    unrecorded::{Policy, Why, UNUSED_DAYS},
+    unrecorded::{take_offer, write_offer, Policy, Why, UNUSED_DAYS},
     usage::{apply_prune, plan_prune, PrunePlan, PrunePolicy},
 };
 use tempfile::TempDir;
@@ -60,12 +61,9 @@ impl Drop for StoreRootGuard {
     }
 }
 
-/// No checkout was found.
-fn unused_for(days: u32) -> gitcortex_store::unrecorded::Policy {
-    gitcortex_store::unrecorded::Policy {
-        unused_days: days,
-        checkouts: Default::default(),
-    }
+/// No checkout is found.
+fn unused_for(root: &Path, days: u32) -> gitcortex_store::unrecorded::Policy {
+    gitcortex_store::unrecorded::Policy::search(root, days, &[]).unwrap()
 }
 
 fn create_store_with_meta(
@@ -488,7 +486,7 @@ fn only_unused_unrecorded_stores_are_pruned() {
         &PrunePolicy {
             orphaned: false,
             backups: false,
-            unrecorded: Some(unused_for(30)),
+            unrecorded: Some(unused_for(guard.root(), 30)),
         },
     )
     .unwrap();
@@ -551,7 +549,7 @@ fn unreachable_never_pruned() {
         &PrunePolicy {
             orphaned: true,
             backups: true,
-            unrecorded: Some(unused_for(0)),
+            unrecorded: Some(unused_for(guard.root(), 0)),
         },
     )
     .unwrap();
@@ -595,7 +593,7 @@ fn unknown_directory_without_graph_is_never_a_store_candidate() {
     fs::create_dir(&dir).unwrap();
     fs::write(dir.join("sentinel"), []).unwrap();
     let policy = PrunePolicy {
-        unrecorded: Some(unused_for(0)),
+        unrecorded: Some(unused_for(guard.root(), 0)),
         ..PrunePolicy::default()
     };
     assert!(plan_prune(guard.root(), &policy).unwrap().items.is_empty());
@@ -613,7 +611,7 @@ fn changed_unknown_graph_survives_old_plan() {
         .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(123456))
         .unwrap();
     let policy = PrunePolicy {
-        unrecorded: Some(unused_for(30)),
+        unrecorded: Some(unused_for(guard.root(), 30)),
         ..PrunePolicy::default()
     };
     let plan = plan_prune(guard.root(), &policy).unwrap();
@@ -648,7 +646,7 @@ fn unrecorded_only(policy: Policy) -> PrunePolicy {
 }
 
 fn why(plan: &PrunePlan, dir: &Path) -> Option<Why> {
-    let kept = plan.kept_unrecorded.iter();
+    let kept = plan.kept.iter();
     kept.clone()
         .find(|kept| kept.store.dir == dir)
         .map(|kept| kept.why.clone())
@@ -664,7 +662,7 @@ fn an_unrecorded_store_of_an_existing_checkout_is_kept() {
     let wanted = unrecorded_store(root, &gitcortex_store::branch::repo_id(&checkout), 400);
     let gone = unrecorded_store(root, "00000000000000b1", 400);
 
-    let folders = [home.path().to_path_buf()];
+    let folders = [Folder::Home(home.path().to_path_buf())];
     let policy = Policy::search(root, UNUSED_DAYS, &folders).unwrap();
     let plan = plan_prune(root, &unrecorded_only(policy)).unwrap();
     assert_eq!(why(&plan, &wanted), Some(Why::Checkout(checkout)));
@@ -697,7 +695,7 @@ fn an_unrecorded_store_in_doubt_is_kept() {
     fs::write(damaged.join("repo.json"), "{").unwrap();
     set_days_old(&damaged.join("repo.json"), 400);
 
-    let plan = plan_prune(root, &unrecorded_only(unused_for(30))).unwrap();
+    let plan = plan_prune(root, &unrecorded_only(unused_for(root, 30))).unwrap();
     assert!(plan.items.is_empty(), "{:?}", plan.items);
     assert_eq!(why(&plan, &recent), Some(Why::UsedRecently));
     assert_eq!(why(&plan, &odd_file), Some(Why::NotRecognized));
@@ -707,7 +705,7 @@ fn an_unrecorded_store_in_doubt_is_kept() {
     assert_eq!(why(&plan, &damaged), None);
 
     let default = plan_prune(root, &PrunePolicy::default()).unwrap();
-    assert!(default.items.is_empty() && default.kept_unrecorded.is_empty());
+    assert!(default.items.is_empty() && default.kept.is_empty());
 }
 
 #[test]
@@ -716,7 +714,7 @@ fn an_unrecorded_store_used_after_the_preview_is_kept() {
     let root = guard.root();
     let dirs = ["d1", "d2", "d3", "d4"]
         .map(|end| unrecorded_store(root, &format!("00000000000000{end}"), 400));
-    let plan = plan_prune(root, &unrecorded_only(unused_for(30))).unwrap();
+    let plan = plan_prune(root, &unrecorded_only(unused_for(root, 30))).unwrap();
     assert_eq!(plan.items.len(), 4);
 
     let lock = File::create(dirs[0].join("serve.lock")).unwrap();
@@ -736,7 +734,7 @@ fn a_store_that_the_user_names_is_kept() {
     let named = unrecorded_store(root, "00000000000000e1", 400);
     let by_path = unrecorded_store(root, "00000000000000e2", 400);
     let other = unrecorded_store(root, "00000000000000e3", 400);
-    let plan = || plan_prune(root, &unrecorded_only(unused_for(30))).unwrap();
+    let plan = || plan_prune(root, &unrecorded_only(unused_for(root, 30))).unwrap();
     let all = plan();
 
     for typo in ["00000000000000e", "", "/"] {
@@ -751,4 +749,48 @@ fn a_store_that_the_user_names_is_kept() {
     let plan = plan.keeping(&keep).unwrap();
     apply_prune(&plan).unwrap();
     assert!(named.exists() && by_path.exists() && !other.exists());
+}
+
+#[test]
+fn only_stores_that_a_preview_offered_are_deleted() {
+    let guard = StoreRootGuard::new();
+    let root = guard.root();
+    let offered = unrecorded_store(root, "00000000000000f1", 400);
+    let plan = || plan_prune(root, &unrecorded_only(unused_for(root, 30))).unwrap();
+    assert!(plan()
+        .only_offered(&take_offer(root).unwrap())
+        .items
+        .is_empty());
+
+    write_offer(root, &plan()).unwrap();
+    let later = unrecorded_store(root, "00000000000000f2", 400);
+    let now = plan();
+    assert_eq!(now.items.len(), 2);
+    let now = now.only_offered(&take_offer(root).unwrap());
+    assert_eq!(why(&now, &later), Some(Why::NotOffered));
+
+    assert!(take_offer(root).unwrap().is_empty(), "it counts once");
+
+    write_offer(root, &plan()).unwrap();
+    let file = root.join(".lifecycle/offered");
+    let offer = fs::read_to_string(&file).unwrap();
+    let (time, names) = offer.split_once('\n').unwrap();
+    let time: u64 = time.parse().unwrap();
+    for other_day in [time - 2 * 86_400, time + 2 * 86_400] {
+        fs::write(&file, format!("{other_day}\n{names}")).unwrap();
+        assert!(take_offer(root).unwrap().is_empty());
+    }
+    apply_prune(&now).unwrap();
+    assert!(!offered.exists() && later.exists());
+}
+
+#[test]
+fn a_store_that_appears_during_the_search_is_kept() {
+    let guard = StoreRootGuard::new();
+    let root = guard.root();
+    let policy = unrecorded_only(unused_for(root, 30));
+    let new = unrecorded_store(root, "00000000000000f3", 400);
+    let plan = plan_prune(root, &policy).unwrap();
+    assert!(plan.items.is_empty());
+    assert_eq!(why(&plan, &new), Some(Why::New));
 }

@@ -16,7 +16,7 @@ use crate::{
 };
 
 /// A checkout on a network share whose server is gone can block for minutes.
-const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Checkout {
@@ -172,7 +172,7 @@ fn looks_deleted(meta: &RepoMeta) -> bool {
 }
 
 /// Whether drives are mounted directly in `dir`.
-fn holds_drives(dir: &Path) -> bool {
+pub(crate) fn holds_drives(dir: &Path) -> bool {
     let is_one_of = |dir: &Path, names: &[&str]| names.iter().any(|name| dir == Path::new(name));
     is_one_of(dir, &["/Volumes", "/mnt", "/media"])
         || dir
@@ -193,7 +193,7 @@ fn is_empty_mount_point(path: &Path, top: &Path) -> bool {
         .is_some_and(|dir| fs::read_dir(dir).map_or(true, |mut files| files.next().is_none()))
 }
 
-fn answer_within<T: Send + 'static>(
+pub(crate) fn answer_within<T: Send + 'static>(
     timeout: Duration,
     ask: impl FnOnce() -> T + Send + 'static,
 ) -> Option<T> {

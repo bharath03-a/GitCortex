@@ -4,22 +4,61 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    ffi::OsStr,
     fs, io,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
+    sync::Arc,
 };
 
 use gitcortex_core::error::{GitCortexError, Result};
 
-use crate::{branch, swap::exists};
+use crate::{
+    branch,
+    evidence::{answer_within, holds_drives, ANSWER_TIMEOUT},
+    swap::exists,
+};
 
 /// Below the home folder. macOS asks for permission when a program looks into the
 /// data of other apps.
 const DATA_OF_OTHER_APPS: [&str; 2] = ["Library/Containers", "Library/Group Containers"];
 const THREADS: usize = 8;
 
+/// A folder to search, with everything below it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Folder {
+    /// Chosen by the user. Includes the drives that are mounted in it.
+    Named(PathBuf),
+    Home(PathBuf),
+    /// Left out if it cannot be read.
+    Temporary(PathBuf),
+}
+
+impl Folder {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Named(path) | Self::Home(path) | Self::Temporary(path) => path,
+        }
+    }
+}
+
+/// The folders that are searched without being named.
+pub fn usual_folders() -> Result<Vec<Folder>> {
+    let home = directories::BaseDirs::new()
+        .ok_or_else(|| GitCortexError::Store("cannot find the home folder".to_owned()))?;
+    let temporary = [
+        std::env::temp_dir(),
+        PathBuf::from("/tmp"),
+        PathBuf::from("/var/tmp"),
+    ];
+    Ok(std::iter::once(Folder::Home(home.home_dir().to_path_buf()))
+        .chain(temporary.map(Folder::Temporary))
+        .collect())
+}
+
 /// The result of a search for the checkouts of some stores.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Checkouts {
+    compared: HashSet<String>,
     found: HashMap<String, PathBuf>,
     pub searched: Vec<PathBuf>,
     /// Folders below `searched` that were left out or could not be read.
@@ -28,22 +67,34 @@ pub struct Checkouts {
 
 impl Checkouts {
     /// Compare `stores` with every folder in `folders`, and with the worktrees of
-    /// the repositories there. Folders on other drives are left out unless they are
-    /// in `folders` themselves. Changes nothing.
-    pub fn search(stores: &HashSet<String>, folders: &[PathBuf], data_root: &Path) -> Result<Self> {
+    /// the repositories there. Changes nothing.
+    pub fn search(stores: HashSet<String>, folders: &[Folder], data_root: &Path) -> Result<Self> {
         let mut search = Search {
-            stores,
-            data_root: resolved(data_root),
-            left_out: HashSet::new(),
-            visited: HashSet::new(),
-            result: Self::default(),
+            data_root: fs::canonicalize(data_root).unwrap_or_else(|_| data_root.to_path_buf()),
+            common_dirs: HashSet::new(),
+            ways: HashSet::new(),
+            left_out: Vec::new(),
+            result: Self {
+                compared: stores,
+                ..Self::default()
+            },
         };
-        for folder in folders {
+        let (named, usual): (Vec<_>, Vec<_>) = folders
+            .iter()
+            .partition(|folder| matches!(folder, Folder::Named(_)));
+        for folder in named {
             search.below(folder)?;
         }
+        let complete = search.result.searched.clone();
+        for folder in usual {
+            search.below(folder)?;
+        }
+        search.compare_worktrees();
         let mut result = search.result;
-        let searched = &result.searched;
-        result.not_searched.retain(|dir| !searched.contains(dir));
+        search
+            .left_out
+            .retain(|dir| !complete.iter().any(|top| dir.starts_with(top)));
+        result.not_searched.extend(search.left_out);
         result.not_searched.sort();
         result.not_searched.dedup();
         Ok(result)
@@ -52,86 +103,146 @@ impl Checkouts {
     pub fn of_store(&self, store: &str) -> Option<&Path> {
         self.found.get(store).map(PathBuf::as_path)
     }
+
+    /// Whether the search looked for the checkout of `store`.
+    pub fn has_compared(&self, store: &str) -> bool {
+        self.compared.contains(store)
+    }
+
+    fn compare(&self, path: &Path) -> Vec<(String, PathBuf)> {
+        [branch::repo_id(path), branch::legacy_repo_id(path)]
+            .into_iter()
+            .filter(|id| self.compared.contains(id))
+            .map(|id| (id, path.to_path_buf()))
+            .collect()
+    }
 }
 
-/// The folders that are searched without being named: the home folder and the
-/// temporary folders.
-pub fn usual_folders() -> Vec<PathBuf> {
-    let home = directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf());
-    let temporary = [
-        std::env::temp_dir(),
-        PathBuf::from("/tmp"),
-        PathBuf::from("/var/tmp"),
-    ];
-    home.into_iter()
-        .chain(temporary.into_iter().filter(|dir| dir.is_dir()))
-        .collect()
-}
-
-struct Search<'a> {
-    stores: &'a HashSet<String>,
+struct Search {
     data_root: PathBuf,
-    left_out: HashSet<PathBuf>,
-    visited: HashSet<PathBuf>,
+    /// Of the repositories that were found.
+    common_dirs: HashSet<PathBuf>,
+    /// Pairs of `Way::top` and `Way::named` that are done.
+    ways: HashSet<(PathBuf, PathBuf)>,
+    left_out: Vec<PathBuf>,
     result: Checkouts,
+}
+
+/// A folder on the way down. Knows the folders above it, because a bind mount can
+/// show a folder again inside itself.
+struct Step {
+    path: PathBuf,
+    id: Option<(u64, u64)>,
+    above: Option<Arc<Step>>,
+}
+
+impl Step {
+    fn is_loop(&self) -> bool {
+        let above = std::iter::successors(self.above.as_deref(), |step| step.above.as_deref());
+        self.id.is_some() && above.into_iter().any(|step| step.id == self.id)
+    }
 }
 
 /// What one folder holds.
 #[derive(Default)]
 struct Listing {
-    folders: Vec<PathBuf>,
-    matches: Vec<(String, PathBuf)>,
-    unreadable: Option<PathBuf>,
+    folders: Vec<Step>,
+    found: Vec<(String, PathBuf)>,
+    common_dirs: Vec<PathBuf>,
+    left_out: Vec<PathBuf>,
+    unreadable: Vec<PathBuf>,
 }
 
-impl Search<'_> {
-    fn below(&mut self, folder: &Path) -> Result<()> {
-        let named = std::path::absolute(folder)?;
-        let unreadable = |error: io::Error| {
-            GitCortexError::Store(format!("cannot search {}: {error}", folder.display()))
-        };
-        let top = fs::canonicalize(&named).map_err(unreadable)?;
-        fs::read_dir(&top).map_err(unreadable)?;
-        let device = device(&top);
-        if cfg!(target_os = "macos") {
-            self.left_out
-                .extend(DATA_OF_OTHER_APPS.map(|dir| top.join(dir)));
-        }
-        self.left_out.remove(&top);
+/// How to go down from one folder that is searched.
+struct Way {
+    top: PathBuf,
+    /// The same folder as the user or the system calls it.
+    named: PathBuf,
+    /// Set to stay on one drive.
+    device: Option<u64>,
+    left_out: Vec<PathBuf>,
+}
 
-        let mut level = vec![top.clone()];
+impl Way {
+    /// The names of `path`, which is below `top`.
+    fn names(&self, path: &Path) -> Vec<PathBuf> {
+        let inner = path.strip_prefix(&self.top).ok();
+        inner
+            .filter(|_| self.named != self.top)
+            .map(|inner| tidy(&self.named.join(inner)))
+            .into_iter()
+            .chain([path.to_path_buf()])
+            .collect()
+    }
+}
+
+impl Search {
+    fn below(&mut self, folder: &Folder) -> Result<()> {
+        let path = folder.path();
+        let named = std::path::absolute(path)?;
+        let top = match fs::canonicalize(&named).and_then(|top| fs::read_dir(&top).map(|_| top)) {
+            Ok(top) => top,
+            Err(error) if matches!(folder, Folder::Temporary(_)) => {
+                if error.kind() != io::ErrorKind::NotFound {
+                    self.result.not_searched.push(named);
+                }
+                return Ok(());
+            }
+            Err(error) => {
+                return Err(GitCortexError::Store(format!(
+                    "cannot search {}: {error}",
+                    path.display()
+                )))
+            }
+        };
+        let id = folder_id(&top);
+        let is_named = matches!(folder, Folder::Named(_));
+        let way = Way {
+            device: id.filter(|_| !is_named).map(|(device, _)| device),
+            left_out: if cfg!(target_os = "macos") && !is_named {
+                DATA_OF_OTHER_APPS.map(|dir| top.join(dir)).into()
+            } else {
+                Vec::new()
+            },
+            named: tidy(&named),
+            top: top.clone(),
+        };
+        if !self.ways.insert((way.top.clone(), way.named.clone())) {
+            return Ok(());
+        }
+
+        let mut level = vec![Step {
+            path: top.clone(),
+            id,
+            above: None,
+        }];
         while !level.is_empty() {
             let mut inner = Vec::new();
-            for listing in self.read_all(&level, &top, &named) {
-                self.result.found.extend(listing.matches);
+            for listing in self.read_all(level, &way) {
+                self.result.found.extend(listing.found);
                 self.result.not_searched.extend(listing.unreadable);
+                self.left_out.extend(listing.left_out);
+                self.common_dirs.extend(listing.common_dirs);
                 inner.extend(listing.folders);
             }
-            level = Vec::with_capacity(inner.len());
-            for dir in inner {
-                if dir == self.data_root {
-                    continue;
-                }
-                if self.left_out.contains(&dir) || self::device(&dir) != device {
-                    self.result.not_searched.push(dir);
-                } else if self.visited.insert(dir.clone()) {
-                    level.push(dir);
-                }
-            }
+            level = inner;
         }
-        self.result.searched.push(top);
+        if !self.result.searched.contains(&top) {
+            self.result.searched.push(top);
+        }
         Ok(())
     }
 
-    fn read_all(&self, dirs: &[PathBuf], top: &Path, named: &Path) -> Vec<Listing> {
-        let part = dirs.len().div_ceil(THREADS).max(1);
-        let read_part = |dirs: &[PathBuf]| -> Vec<Listing> {
-            dirs.iter().map(|dir| self.read(dir, top, named)).collect()
+    fn read_all(&self, level: Vec<Step>, way: &Way) -> Vec<Listing> {
+        let steps: Vec<_> = level.into_iter().map(Arc::new).collect();
+        let part = steps.len().div_ceil(THREADS).max(1);
+        let read_part = |steps: &[Arc<Step>]| -> Vec<Listing> {
+            steps.iter().map(|step| self.read(step, way)).collect()
         };
         std::thread::scope(|scope| {
-            let workers: Vec<_> = dirs
+            let workers: Vec<_> = steps
                 .chunks(part)
-                .map(|dirs| scope.spawn(move || read_part(dirs)))
+                .map(|steps| scope.spawn(move || read_part(steps)))
                 .collect();
             workers
                 .into_iter()
@@ -144,89 +255,151 @@ impl Search<'_> {
         })
     }
 
-    fn read(&self, dir: &Path, top: &Path, named: &Path) -> Listing {
-        let mut listing = Listing::default();
-        self.compare(dir, &mut listing);
-        if let Ok(inner) = dir.strip_prefix(top) {
-            // `components` drops the slash that joining nothing leaves behind.
-            let as_named: PathBuf = named.join(inner).components().collect();
-            self.compare(&as_named, &mut listing);
-        }
+    fn read(&self, step: &Arc<Step>, way: &Way) -> Listing {
+        let dir = &step.path;
+        let mut listing = Listing {
+            found: self.compare(dir, way),
+            ..Listing::default()
+        };
         let entries = match fs::read_dir(dir) {
             Ok(entries) => entries,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return listing,
             Err(_) => {
-                listing.unreadable = Some(dir.to_path_buf());
+                listing.unreadable.push(dir.clone());
                 return listing;
             }
         };
         for entry in entries {
-            let Ok((kind, entry)) = entry.and_then(|entry| Ok((entry.file_type()?, entry))) else {
-                listing.unreadable = Some(dir.to_path_buf());
+            let Ok(entry) = entry else {
+                listing.unreadable.push(dir.clone());
                 continue;
             };
             let path = entry.path();
+            let Ok(kind) = entry.file_type() else {
+                listing.found.extend(self.compare(&path, way));
+                listing.unreadable.push(path);
+                continue;
+            };
             if entry.file_name() == ".git" {
-                self.compare_worktrees(&branch::resolve_git_common_dir(dir), &mut listing);
+                listing
+                    .common_dirs
+                    .push(branch::resolve_git_common_dir(dir));
             } else if kind.is_dir() {
                 if entry.file_name() == "worktrees" && exists(&dir.join("HEAD")) {
-                    self.compare_worktrees(dir, &mut listing);
+                    listing.common_dirs.push(dir.clone());
                 }
-                listing.folders.push(path);
+                self.enter(path, step, way, &mut listing);
             } else if kind.is_symlink() {
-                self.compare(&path, &mut listing);
+                listing.found.extend(self.compare(&path, way));
+                if let Ok(target) = fs::read_link(&path) {
+                    let target = tidy(&dir.join(target));
+                    listing.found.extend(self.result.compare(&target));
+                }
             }
         }
         listing
     }
 
-    /// Worktrees can be anywhere, also on a drive that is not connected now.
-    fn compare_worktrees(&self, common_dir: &Path, listing: &mut Listing) {
-        let Ok(entries) = fs::read_dir(common_dir.join("worktrees")) else {
+    fn compare(&self, path: &Path, way: &Way) -> Vec<(String, PathBuf)> {
+        way.names(path)
+            .iter()
+            .flat_map(|name| self.result.compare(name))
+            .collect()
+    }
+
+    fn enter(&self, path: PathBuf, above: &Arc<Step>, way: &Way, listing: &mut Listing) {
+        if path == self.data_root {
             return;
+        }
+        let id = folder_id(&path);
+        let other_drive =
+            way.device.is_some() && id.map(|(device, _)| device) != way.device && exists(&path);
+        if other_drive || way.left_out.contains(&path) {
+            listing.found.extend(self.compare(&path, way));
+            listing.left_out.push(path);
+            return;
+        }
+        let step = Step {
+            path,
+            id,
+            above: Some(Arc::clone(above)),
         };
-        for admin in entries.flatten().map(|entry| entry.path()) {
-            let Ok(raw) = fs::read_to_string(admin.join("gitdir")) else {
-                continue;
-            };
-            let dot_git = admin.join(raw.trim());
-            let Some(checkout) = dot_git.parent() else {
-                continue;
-            };
-            let deleted = !exists(checkout)
-                && !exists(&admin.join("locked"))
-                && checkout.parent().is_some_and(exists);
-            if deleted {
-                continue;
-            }
-            self.compare(checkout, listing);
-            if let Ok(resolved) = fs::canonicalize(checkout) {
-                self.compare(&resolved, listing);
-            }
+        if step.is_loop() {
+            listing.found.extend(self.compare(&step.path, way));
+        } else {
+            listing.folders.push(step);
         }
     }
 
-    fn compare(&self, path: &Path, listing: &mut Listing) {
-        for id in [branch::repo_id(path), branch::legacy_repo_id(path)] {
-            if self.stores.contains(&id) {
-                listing.matches.push((id, path.to_path_buf()));
+    /// Worktrees can be anywhere, also on a drive that is not connected now.
+    fn compare_worktrees(&mut self) {
+        for common_dir in &self.common_dirs {
+            let Ok(entries) = fs::read_dir(common_dir.join("worktrees")) else {
+                continue;
+            };
+            for admin in entries.flatten().map(|entry| entry.path()) {
+                for path in worktree_paths(&admin) {
+                    let found = self.result.compare(&path);
+                    self.result.found.extend(found);
+                }
             }
         }
     }
 }
 
-fn resolved(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+/// The paths of the checkout that `admin` stands for. None if it was deleted.
+fn worktree_paths(admin: &Path) -> Vec<PathBuf> {
+    let Ok(raw) = fs::read_to_string(admin.join("gitdir")) else {
+        return Vec::new();
+    };
+    let dot_git = tidy(&admin.join(raw.trim_end_matches(['\r', '\n'])));
+    let Some(checkout) = dot_git.parent().map(Path::to_path_buf) else {
+        return Vec::new();
+    };
+    let locked = exists(&admin.join("locked"));
+    let path = checkout.clone();
+    let look = move || {
+        if exists(&path) {
+            return fs::canonicalize(&path)
+                .ok()
+                .into_iter()
+                .chain([path])
+                .collect();
+        }
+        if locked || !path.parent().is_some_and(shows_deletions) {
+            vec![path]
+        } else {
+            Vec::new()
+        }
+    };
+    answer_within(ANSWER_TIMEOUT, look).unwrap_or_else(|| vec![checkout])
+}
+
+/// Whether something missing in `dir` was deleted. An unmounted drive leaves an
+/// empty folder behind, or none.
+fn shows_deletions(dir: &Path) -> bool {
+    !holds_drives(dir) && fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_some())
+}
+
+/// `path` without `.` and `..`, which is right only if no link comes before a `..`.
+fn tidy(path: &Path) -> PathBuf {
+    path.components()
+        .fold(PathBuf::new(), |tidy, part| match part {
+            Component::CurDir => tidy,
+            Component::ParentDir => tidy.parent().map(Path::to_path_buf).unwrap_or(tidy),
+            part => tidy.join(AsRef::<OsStr>::as_ref(&part)),
+        })
 }
 
 #[cfg(unix)]
-fn device(path: &Path) -> Option<u64> {
+fn folder_id(path: &Path) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
-    fs::symlink_metadata(path).ok().map(|facts| facts.dev())
+    let facts = fs::symlink_metadata(path).ok()?;
+    Some((facts.dev(), facts.ino()))
 }
 
 #[cfg(not(unix))]
-fn device(_path: &Path) -> Option<u64> {
+fn folder_id(_path: &Path) -> Option<(u64, u64)> {
     None
 }
 
@@ -261,10 +434,18 @@ mod tests {
         }
     }
 
-    fn search(paths: &[&Path], folders: &[PathBuf]) -> (Vec<bool>, Checkouts) {
+    fn named(folders: &[PathBuf]) -> Vec<Folder> {
+        folders.iter().cloned().map(Folder::Named).collect()
+    }
+
+    fn home(folder: PathBuf) -> Vec<Folder> {
+        vec![Folder::Home(folder)]
+    }
+
+    fn search(paths: &[&Path], folders: &[Folder]) -> (Vec<bool>, Checkouts) {
         let ids: Vec<_> = paths.iter().map(|path| branch::repo_id(path)).collect();
         let stores = ids.iter().cloned().collect();
-        let found = Checkouts::search(&stores, folders, Path::new("/no/data")).unwrap();
+        let found = Checkouts::search(stores, folders, Path::new("/no/data")).unwrap();
         let hits = ids.iter().map(|id| found.of_store(id).is_some()).collect();
         (hits, found)
     }
@@ -279,7 +460,8 @@ mod tests {
             branch::legacy_repo_id(&deep),
             branch::repo_id(Path::new("/gone")),
         ]);
-        let found = Checkouts::search(&stores, &[case.folder("a")], Path::new("/no/data")).unwrap();
+        let found =
+            Checkouts::search(stores, &home(case.folder("a")), Path::new("/no/data")).unwrap();
         assert_eq!(found.of_store(&branch::repo_id(&near)), Some(&*near));
         assert_eq!(found.of_store(&branch::legacy_repo_id(&deep)), Some(&*deep));
         assert_eq!(found.of_store(&branch::repo_id(Path::new("/gone"))), None);
@@ -293,12 +475,23 @@ mod tests {
         let link = case.folder("").join("link");
         std::os::unix::fs::symlink(case.folder("real"), &link).unwrap();
         let through_link = link.join("repo");
-        let (hits, found) = search(&[&repo, &through_link, &link], std::slice::from_ref(&link));
+        let (hits, found) = search(
+            &[&repo, &through_link, &link],
+            &named(std::slice::from_ref(&link)),
+        );
         assert_eq!(hits, [true, true, true]);
         assert_eq!(found.searched, [case.folder("real")]);
         // A link inside a folder is compared but not followed.
-        let (hits, _) = search(&[&link, &through_link], &[case.folder("")]);
-        assert_eq!(hits, [true, false]);
+        let link = case.folder("links").join("link");
+        std::os::unix::fs::symlink("../real/repo", &link).unwrap();
+        let (hits, _) = search(&[&link, &repo, &through_link], &home(case.folder("links")));
+        assert_eq!(hits, [true, true, false]);
+
+        // Also by the name that a link above gives it.
+        let alias = case.folder("").join("alias");
+        std::os::unix::fs::symlink(case.folder("links"), &alias).unwrap();
+        let (hits, _) = search(&[&alias.join("link")], &named(std::slice::from_ref(&alias)));
+        assert_eq!(hits, [true]);
     }
 
     #[test]
@@ -321,7 +514,7 @@ mod tests {
         case.worktree(&git, "unplugged", &unplugged);
         let (hits, _) = search(
             &[&live, &of_bare, &locked, &unplugged, &deleted],
-            &[case.folder("home")],
+            &home(case.folder("home")),
         );
         assert_eq!(hits, [true, true, true, true, false]);
     }
@@ -337,17 +530,21 @@ mod tests {
         mode(0o000);
         let readable_anyway = fs::read_dir(&closed).is_ok();
         let stores = HashSet::from([branch::repo_id(&inner)]);
-        let found = Checkouts::search(&stores, &[case.folder("home")], &data);
-        let named = Checkouts::search(&stores, std::slice::from_ref(&closed), &data);
+        let found = Checkouts::search(stores.clone(), &home(case.folder("home")), &data);
+        let by_name =
+            Checkouts::search(stores.clone(), &named(std::slice::from_ref(&closed)), &data);
+        let temporary = [Folder::Temporary(closed.clone())];
+        let temporary = Checkouts::search(stores.clone(), &temporary, &data).unwrap();
         mode(0o700);
         let found = found.unwrap();
         assert_eq!(found.of_store(&branch::repo_id(&inner)), None, "a store");
         if !readable_anyway {
             assert!(found.not_searched.contains(&closed));
-            assert!(named.is_err(), "a named folder must be searched");
+            assert!(by_name.is_err(), "a named folder must be searched");
+            assert_eq!(temporary.not_searched, [closed]);
         }
         let missing = case.folder("").join("missing");
-        assert!(Checkouts::search(&stores, &[missing], &data).is_err());
+        assert!(Checkouts::search(stores, &named(&[missing]), &data).is_err());
     }
 
     #[test]
@@ -359,12 +556,64 @@ mod tests {
         let home = case.folder("home");
         let repo = case.folder("home/Library/Containers/app/repo");
         let apps = home.join("Library/Containers");
-        assert_eq!(search(&[&repo], std::slice::from_ref(&home)).0, [false]);
+        assert_eq!(search(&[&repo], &[Folder::Home(home.clone())]).0, [false]);
         for folders in [[home.clone(), apps.clone()], [apps, home]] {
-            let (hits, found) = search(&[&repo], &folders);
+            let (hits, found) = search(&[&repo], &named(&folders));
             assert_eq!(hits, [true]);
             assert!(!found.not_searched.contains(&folders[0]));
             assert!(!found.not_searched.contains(&folders[1]));
         }
+    }
+
+    #[test]
+    fn worktrees_on_a_missing_drive_are_found_however_they_are_written() {
+        let case = Case::new();
+        let git = case.folder("home/main/.git");
+        let relative = case.folder("nas").join("relative");
+        let empty_mount_point = case.folder("drive").join("checkout");
+        let used_folder = case.folder("used");
+        fs::write(used_folder.join("other"), "").unwrap();
+        let deleted = used_folder.join("deleted ");
+        let admin = case.worktree(&git, "relative", &relative);
+        fs::write(admin.join("gitdir"), "../../../../../nas/relative/.git\n").unwrap();
+        case.worktree(&git, "mount-point", &empty_mount_point);
+        let spaced = case.worktree(&git, "spaced", &deleted);
+        let paths: [&Path; 4] = [
+            &relative,
+            &empty_mount_point,
+            &deleted,
+            Path::new("/Volumes/no-such-drive"),
+        ];
+        case.worktree(&git, "volume", paths[3]);
+        let folders = home(case.folder("home"));
+        assert_eq!(search(&paths, &folders).0, [true, true, false, true]);
+        fs::write(spaced.join("locked"), "").unwrap();
+        assert_eq!(search(&paths, &folders).0, [true; 4]);
+    }
+
+    #[test]
+    fn overlapping_folders_are_known_by_all_their_names() {
+        let case = Case::new();
+        let repo = case.folder("real/work/repo");
+        let alias = case.folder("").join("alias");
+        std::os::unix::fs::symlink(case.folder("real"), &alias).unwrap();
+        let folders = named(&[case.folder("real/work"), case.folder("real"), alias.clone()]);
+        let (hits, found) = search(&[&repo, &alias.join("work/repo")], &folders);
+        assert_eq!(hits, [true, true]);
+        assert_eq!(found.searched.len(), 2);
+    }
+
+    #[test]
+    fn a_folder_that_contains_itself_is_a_loop() {
+        let step = |id, above| {
+            Arc::new(Step {
+                path: PathBuf::new(),
+                id: Some((1, id)),
+                above,
+            })
+        };
+        let inner = step(3, Some(step(2, Some(step(1, None)))));
+        assert!(!inner.is_loop());
+        assert!(step(1, Some(inner)).is_loop());
     }
 }

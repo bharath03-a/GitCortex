@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{io::Write, path::PathBuf};
 
 use anyhow::{Context, Result};
 use clap::{Subcommand, ValueEnum};
@@ -7,7 +7,7 @@ use gitcortex_store::{
     branch,
     kuzu::{CompactReport, KuzuGraphStore, ReclaimOutcome, ReclaimSkip},
     lifecycle::{empty_trash, trash_bytes},
-    unrecorded::UNUSED_DAYS,
+    unrecorded::{take_offer, write_offer, UNUSED_DAYS},
     usage::{
         apply_prune, inspect_repo_dir, plan_prune, scan_store_root, PrunePolicy, RepoStatus,
         RepoUsage,
@@ -53,7 +53,7 @@ pub enum StorageCmd {
         #[arg(long, value_name = "FOLDER", requires = "unrecorded_stores")]
         search: Vec<PathBuf>,
         /// Keep this store, given by its name or path in the list. Can be repeated.
-        #[arg(long, value_name = "STORE")]
+        #[arg(long, value_name = "STORE", requires = "unrecorded_stores")]
         keep: Vec<PathBuf>,
         /// Perform the deletions (without `--apply`, only prints the plan).
         #[arg(long)]
@@ -237,6 +237,14 @@ fn run_prune(
     };
 
     let plan = plan_prune(&root, &policy)?.keeping(keep)?;
+    let plan = match (&policy.unrecorded, apply) {
+        (Some(_), true) => plan.only_offered(&take_offer(&root)?),
+        (Some(_), false) => {
+            take_offer(&root)?;
+            plan
+        }
+        _ => plan,
+    };
     let trash = trash_bytes(&root);
     if apply {
         match empty_trash(&root) {
@@ -297,6 +305,11 @@ fn run_prune(
             println!(
                 "A backup is deleted only if its live graph can be read and returns the same rows. Index pages are not checked."
             );
+        }
+        if policy.unrecorded.is_some() {
+            // Only now, because the output can end early, for example in a pager.
+            std::io::stdout().flush()?;
+            write_offer(&root, &plan)?;
         }
         return Ok(());
     }
