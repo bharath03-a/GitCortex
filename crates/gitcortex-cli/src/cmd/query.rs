@@ -811,26 +811,33 @@ mod tests {
                 .collect()
         };
         for (confirmed, possible) in [(5, 5), (20, 5)] {
-            for pad in 0..150 {
+            let mut reserve_would_cost_a_row = false;
+            for pad in 0..500 {
                 let raw = json!({
-                    "answer": "x".repeat(1100 + pad),
+                    "answer": "x".repeat(900 + pad),
                     "evidence": rows(confirmed),
                     "possible_matches": rows(possible),
                     "coverage": {"total": confirmed, "confidence_mix": {"inferred_omitted": possible}},
                 });
-                let mut newline_only = raw.as_object().unwrap().clone();
-                newline_only.insert("index".to_owned(), json!(index));
-                newline_only.insert("evidence_complete".to_owned(), json!(false));
-                gitcortex_mcp::mcp::agent::enforce_envelope_budget(
-                    &mut newline_only,
-                    BUDGET_TOKENS,
-                    NEWLINE_BYTES,
-                );
+                let trimmed = |reserve: usize| {
+                    let mut data = raw.as_object().unwrap().clone();
+                    data.insert("index".to_owned(), json!(index));
+                    data.insert("evidence_complete".to_owned(), json!(false));
+                    gitcortex_mcp::mcp::agent::enforce_envelope_budget(
+                        &mut data,
+                        BUDGET_TOKENS,
+                        reserve,
+                    );
+                    data["evidence"].clone()
+                };
+                let kept = trimmed(NEWLINE_BYTES);
+                reserve_would_cost_a_row |= trimmed(MCP_ONLY_BYTES) != kept;
                 let cli = format_indexed_json(raw, &index, Some(BUDGET_TOKENS));
                 assert!(cli.len() < BUDGET_TOKENS * 4);
                 let cli: serde_json::Value = serde_json::from_str(&cli).unwrap();
-                assert_eq!(cli["evidence"], newline_only["evidence"], "pad={pad}");
+                assert_eq!(cli["evidence"], kept, "pad={pad}");
             }
+            assert!(reserve_would_cost_a_row, "the sweep misses the boundary");
         }
     }
 
