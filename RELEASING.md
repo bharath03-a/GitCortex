@@ -111,7 +111,9 @@ is benchmarked.
 [ ] 8. With maintainer approval, tag the verified commit: git tag -a vX.Y.Z && git push origin vX.Y.Z
 [ ] 9. Watch release.yml and publish.yml (crates.io), both started by the tag
 [ ] 10. Watch publish-npm.yml and publish-pypi.yml (dispatched by release.yml), verify every channel
-[ ] 11. Verify public documentation, install/upgrade and release notes; announce
+[ ] 11. Run: cargo install gitcortex --version X.Y.Z --locked --root <temporary folder>
+        When it works, remove the "does not build" notices for cargo install
+[ ] 12. Verify public documentation, install/upgrade and release notes; announce
 ```
 
 ---

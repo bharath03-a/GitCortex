@@ -53,6 +53,8 @@ brew install bharath03-a/tap/gitcortex
 
 ### Cargo (source)
 
+> **`cargo install gitcortex` does not build for current releases.** This is fixed in the next release. Until then use Homebrew or npm.
+
 ```bash
 cargo install gitcortex
 ```
