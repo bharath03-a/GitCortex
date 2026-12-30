@@ -500,12 +500,12 @@ def interrupted_steps(sb: Sandbox) -> list[tuple[str, object]]:
                         "could not interrupt: the re-index was never seen writing"
                     )
                 time.sleep(0.002)
-            process.send_signal(signal.SIGKILL)
         finally:
-            kill_group(process.pid)
+            # SIGKILL only: a following SIGTERM can win on a process busy in I/O.
+            kill_group(process.pid, (signal.SIGKILL,))
             process.wait(timeout=30)
         if process.returncode != -signal.SIGKILL:
-            raise CheckFailed("could not interrupt: the re-index finished first")
+            raise CheckFailed(f"could not interrupt: the re-index exited with {process.returncode}")
         return "killed gcx hook while it was writing the graph"
 
     def fails_closed() -> str:

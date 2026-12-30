@@ -50,9 +50,9 @@ def tail(text: str, limit: int = OUTPUT_TAIL) -> str:
 # ── processes ────────────────────────────────────────────────────────────────
 
 
-def kill_group(pgid: int) -> None:
+def kill_group(pgid: int, signals=(signal.SIGTERM, signal.SIGKILL)) -> None:
     """Kill a process group this harness created, including detached daemons."""
-    for sig in (signal.SIGTERM, signal.SIGKILL):
+    for sig in signals:
         try:
             os.killpg(pgid, sig)
         except (ProcessLookupError, PermissionError):
