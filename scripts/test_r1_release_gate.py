@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import tempfile
 import subprocess
+import re
 import shutil
 import sys
 import unittest
@@ -307,10 +308,9 @@ class ReleaseGateTests(unittest.TestCase):
             shutil.copyfile(source / path, self.root / path)
         versions = gate.package_versions(self.root)
         self.assertTrue(versions)
-        minor = ".".join(versions["Cargo.toml"].split(".")[:2])
         cargo = self.root / "Cargo.toml"
         original = cargo.read_text()
-        mutated = original.replace(f'version = "{minor}"', 'version = "0.0"')
+        mutated = re.sub(r'(gitcortex-core\b.*version = )"[^"]+"', r'\1"0.0"', original)
         self.assertNotEqual(mutated, original)
         cargo.write_text(mutated)
         with self.assertRaises(ValueError):

@@ -9,52 +9,57 @@ are tag dates.
 
 ## [Unreleased]
 
+## [0.8.3]
+
+More precise answers for same-name symbols, fewer silent gaps in the graph, safer recovery after interrupted writes and compaction, smaller MCP responses, and a dependency and minimum Rust version update. Includes everything in 0.8.2, which was never published.
+
 ### Upgrade note
-Update every `gcx` on the machine (Cargo, npm, PyPI, Homebrew) and restart running `gcx serve` daemons and editor MCP sessions. gcx 0.8.1 and earlier can open the same stores but do not know the new list of files that could not be indexed, so they can report an incomplete graph as `ready` (GCX-8).
+1. Update every `gcx` on the machine (Cargo, npm, PyPI, Homebrew). gcx 0.8.1 and earlier can open the same stores but do not know the new list of files that could not be indexed, so they can report an incomplete graph as `ready`.
+2. Restart running `gcx serve` daemons and editor or MCP client sessions.
+3. Run `gcx init` once in each repository (`gcx init --editor none` for CLI-only). Until then a graph built by gcx 0.8.1 or earlier reports `degraded` (reason `index_derivation_outdated`): answers are marked incomplete, and `find_unused_symbols` and `detect_changes` are refused.
+
+Answers that change:
+
+- **Name-only (inferred) edges are hidden by default** in callers, pre-edit impact, callees, `symbol_context`, `get_subgraph`, `trace-path`, `wiki` and the viz symbol views, so symbols reachable only through them are absent. Restore them with `include_inferred` (MCP and the viz HTTP API) or `--include-inferred` (CLI).
+- **Ambiguous short names return candidates** instead of a merged or arbitrary answer. Pass a qualified name or node ID.
+- **`detect_changes` and `find_unused_symbols` answer differently:** deleted symbols are now reported and uncertain dead code is no longer listed. There is no option for the old result.
+
+If `gcx` refuses a graph as possibly missing rows, run `gcx clean && gcx init`. Building from source now needs Rust 1.89 or newer.
 
 ### Changed
-- **`get_subgraph` hides inferred edges by default:** name-only (inferred) edges are no longer shown or traversed, so symbols reachable only through them are absent. Pass `include_inferred` (MCP) or `--include-inferred` (CLI) to restore them; the hidden count is reported in `coverage.confidence_mix.inferred_omitted` and `next_action`.
-
+- **Smaller MCP responses:** the readiness index block is sent in full only when it changes (#205); compact search hits carry signature, doc line and span (#208); `symbol_context` and `get_subgraph` inline the body of small targets (#209), never a body the indexer may have truncated.
 - **The graph store stays small by itself:** hooks, `gcx init`, `gcx index`, and the daemon at startup compact the graph once it reaches about three times its compacted size. The commit that triggers it takes a few seconds longer. Small writes now stay in the WAL until it reaches 1 MB, which slows file growth.
 - **`gcx storage compact --if-needed`** needs 16 MiB of savings instead of 32 MiB and no longer waits 24 hours after a successful compaction.
 - **Cheaper freshness checks:** an MCP call no longer starts `git` about seven times to check that the graph is current. On httpx the check fell from about 50 ms to 5 ms per call. HEAD and the working tree are still read from disk before and after every query (GCX-10).
 - **Groundwork for cleaning up stores of deleted checkouts (GCX-134):** opening a store now also takes a shared lock in `.lifecycle/` in the data root and records which folder held the checkout (`checkout_parent` in `repo.json`). Nothing is removed automatically.
 - **`gcx status` reports stores without a recorded checkout:** it prints their count, their size, and the command that previews their removal.
+- **Dependencies and MSRV:** rmcp upgraded to 2.2 with security dependency bumps; MSRV raised to 1.89 (#203, #204). RUSTSEC-2026-0457 documented as not applicable.
 
 ### Fixed
-- **`cargo install gitcortex` can compile the web viewer again:** the published `gitcortex-viz` crate did not contain the web bundle it embeds, so it could not build from crates.io (GCX-143).
+- **`cargo install gitcortex` can build from crates.io:** the published `gitcortex-viz` crate did not contain the web bundle it embeds, so the install failed to compile (GCX-143).
 - **One unreadable file no longer stops indexing:** `gcx init` failed in a sparse checkout or on a file without read permission, and a Git object missing from the repository made every later hook fail. Such files are now left out, and each answer says which ones are missing (`unverified`, `files_not_indexed`) until they are indexed. Files outside a sparse checkout are read from Git (GCX-8).
-- **Starting the MCP daemon no longer rebuilds a graph that is up to date:** with the untracked `.gitcortex/ignore` that `gcx init` writes, every daemon start indexed the whole repository again. It now reuses a graph that was built under the same rules (GCX-8).
-- **A symlinked or large `.gitcortex/ignore` no longer re-indexes everything on each commit:** rules behind a symlink or over 256 KiB could not be compared with the indexed ones, so every hook run indexed all files again and readiness stayed `unverified`. If the rules cannot be read at all, the hook now says so (GCX-8).
-- **Opening a repository no longer touches a store it has not locked:** if its store was pruned at the same moment, `gcx init`, `gcx clean`, or compaction could wipe or change the new store of another process. They now work only on the store they locked (GCX-134).
-- **An interrupted `gcx storage prune` no longer leaves a half-deleted store:** the store is moved aside before it is deleted, and the next `gcx storage prune --apply` deletes what is left.
-- **Commits are indexed when file notifications fail:** if the OS refused file notifications (one dangling symlink is enough on macOS), a running MCP daemon stayed `degraded` and indexed nothing, while hooks still left commits to it. It now polls for changes instead, restarts its watcher after a crash, and exits if it can no longer write to the graph (GCX-135).
-- **A hook no longer skips a commit silently:** when another gcx command holds the graph store, the hook prints a warning, and the next hook indexes the commit.
-- **Interrupted compaction no longer loses rows or blocks later compaction:** the next open finishes or undoes a compaction, restore, or prune killed at any step, and removes its leftovers. Manual compaction now verifies the new graph before publishing it. A graph that gcx 0.8.x may have left with missing rows is refused with the command to rebuild it (`gcx clean && gcx init`).
-- **`gcx storage prune --unknown-older-than` checks the WAL:** a store whose WAL changed recently is no longer treated as old, and its age is checked again before it is deleted. A process waiting for the store while it is deleted no longer ends up with a lock that excludes nobody.
+- **Same-name symbols:** `trace-path`, deep callers and callees follow node IDs, accept them as input, and return candidates for ambiguous names; a symbol is no longer listed as its own caller or callee. Deep caller searches are bounded and report `truncated`, with risk `UNKNOWN` (GCX-7).
 - `wiki` (CLI and MCP) and the viz symbol endpoints no longer merge or silently pick between same-name symbols; ambiguous names return candidates with node IDs (a type still wins over its own same-named members in wiki and viz symbol context), and wiki omits name-only edges unless opted in (GCX-132).
+- **Method IDs:** same-name methods get owner-scoped IDs in Python, TypeScript, Go and Java; receiver calls never bind to ambiguous or rebound owners (#216).
 - `detect_changes` reports deleted functions and files (`deleted: true`) with the callers that still name them. It no longer lists unchanged neighbours of an edit, gives the same answer under any git diff configuration, handles paths with spaces or non-ASCII characters, and returns an error instead of "no changes" when git cannot be read (GCX-9).
 - `find_unused_symbols` (MCP, CLI, viz, health report) no longer lists called functions and used types whose name has too many definitions to resolve, such as `get` or `new` (GCX-9).
+- **Interrupted indexing fails closed:** if indexing is killed mid-write, readiness reports `unavailable` and queries, MCP tools and viz refuse the half-written graph until `gcx init` or an index rebuilds it (GCX-2).
+- **Hooks no longer get stuck:** untracked Markdown no longer creates a saved working-tree overlay, and the post-commit hook rebuilds from HEAD instead of failing with `unverified working-tree overlay` (GCX-3).
+- **A hook no longer skips a commit silently:** when another gcx command holds the graph store, the hook prints a warning, and the next hook indexes the commit.
+- **Commits are indexed when file notifications fail:** if the OS refused file notifications (one dangling symlink is enough on macOS), a running MCP daemon stayed `degraded` and indexed nothing, while hooks still left commits to it. It now polls for changes instead, restarts its watcher after a crash, and exits if it can no longer write to the graph (GCX-135).
 - **A commit or checkout during a freshness check is no longer missed:** the check could report `ready` for the commit that was just replaced; it now reports `unavailable` and asks for a retry. A `GIT_DIR` in the environment no longer decides which branch the graph is checked against (GCX-10).
-
-## [0.8.2] - 2026-12-25
-
-Dependency and MSRV refresh, smaller MCP responses, safer hook handling, and more accurate method resolution.
-
-### Upgrade note
-Stores built by an older extractor report readiness `degraded` (reason `index_derivation_outdated`) and answer with incomplete evidence. Run `gcx init` once to rebuild.
-
-### Changed
-- **Dependencies and MSRV:** rmcp upgraded to 2.2 with security dependency bumps; MSRV raised to 1.89 (#203, #204). RUSTSEC-2026-0457 documented as not applicable.
-- **Smaller MCP responses:** the readiness index block is sent in full only when it changes (#205); compact search hits carry signature, doc line and span (#208); `symbol_context` and `get_subgraph` inline the body of small targets (#209), never a body the indexer may have truncated.
-- **Release gate:** aggregate non-inferiority rule for native agent lanes, with per-task derived, range-checked scores (#210); fixed per-session MCP overhead measured (#211); ten-worktree CPU replay harness committed and re-measured (#212).
-- **Docs:** component-kit research, embedder audit, ADR 0005 (#214).
-
-### Fixed
+- **Starting the MCP daemon no longer rebuilds a graph that is up to date:** with the untracked `.gitcortex/ignore` that `gcx init` writes, every daemon start indexed the whole repository again. It now reuses a graph that was built under the same rules (GCX-8).
+- **A symlinked or large `.gitcortex/ignore` no longer re-indexes everything on each commit:** rules behind a symlink or over 256 KiB could not be compared with the indexed ones, so every hook run indexed all files again and readiness stayed `unverified`. If the rules cannot be read at all, the hook now says so (GCX-8).
+- **Interrupted compaction no longer loses rows or blocks later compaction:** the next open finishes or undoes a compaction, restore, or prune killed at any step, and removes its leftovers. Manual compaction now verifies the new graph before publishing it. A graph that gcx 0.8.x may have left with missing rows is refused with the command to rebuild it (`gcx clean && gcx init`).
+- **An interrupted `gcx storage prune` no longer leaves a half-deleted store:** the store is moved aside before it is deleted, and the next `gcx storage prune --apply` deletes what is left.
+- **`gcx storage prune --unknown-older-than` checks the WAL:** a store whose WAL changed recently is no longer treated as old, and its age is checked again before it is deleted. A process waiting for the store while it is deleted no longer ends up with a lock that excludes nobody.
+- **Opening a repository no longer touches a store it has not locked:** if its store was pruned at the same moment, `gcx init`, `gcx clean`, or compaction could wipe or change the new store of another process. They now work only on the store they locked (GCX-134).
 - **Hooks:** `gcx init` refreshes an existing managed hook block and refuses an unterminated one; `gcx doctor` flags stale hook blocks and the gcx hooks actually run; hook gcx resolution no longer evaluates hook text as shell (#206, #207).
-- **Compact ready envelope** keeps `working_tree_verified`.
-- **Method IDs:** same-name methods get owner-scoped IDs in Python, TypeScript, Go and Java; receiver calls never bind to ambiguous or rebound owners (#216).
 - **Stores built by an older extractor are no longer reported `ready`:** Each branch now records the extractor derivation version (`INDEX_DERIVATION_VERSION`, currently 2) in a `<branch>.derivation` file when it is fully indexed. A branch with no recorded version, which includes every store built by gcx 0.8.1 or earlier, or with an older one, reports `state = "degraded"` with `reason = "index_derivation_outdated"`. MCP tools still answer, with `evidence_complete: false` and a warning (`find_unused_symbols` and `detect_changes` are refused), `gcx query` warns on stderr, and `gcx status` and `gcx doctor` report it. Incremental hook and watcher updates keep the recorded value, so a store that may still hold wrong edges in unchanged files is never certified. Run `gcx init` to rebuild the checkout's graph and clear the state; a full watcher reconcile under `gcx serve` also clears it. Non-checkout branches are rebuilt by a background tree job. A golden-fixture test fails CI when extractor output changes without a version bump.
+- **Compact ready envelope** keeps `working_tree_verified`.
+
+### Internal
+- Release gate and benchmark policy updated (#210, #362, #363, #365); MCP per-session overhead measured (#211); ten-worktree CPU replay harness (#212); component-kit research, embedder audit, ADR 0005 (#214).
 
 ## [0.8.1] - 2026-12-24
 
