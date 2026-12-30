@@ -6,57 +6,139 @@ on:
       - '[0-9]+.[0-9]+.[0-9]+*'
       - 'v[0-9]+.[0-9]+.[0-9]+*'
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
-  CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
 
 jobs:
-  publish:
-    name: Publish crates
+  # Runs third-party code (npm packages, build scripts) with no secrets, and
+  # builds every crate from its package before anything can be uploaded.
+  verify:
+    name: Verify packages
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Cache cargo registry
-        uses: actions/cache@v6
+      # gitcortex-viz embeds and ships this bundle; it is not committed.
+      - uses: actions/setup-node@v7
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: ${{ runner.os }}-cargo-publish-${{ hashFiles('**/Cargo.lock') }}
+          node-version: "20"
+
+      - name: Build viz bundle
+        working-directory: viz
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+          # The artifact hand-over drops file modes, which are part of a .crate.
+          find ../crates/gitcortex-viz/dist-viz -type f -exec chmod 644 {} +
+
+      - uses: ./.github/actions/setup-libkuzu
+
+      # --allow-dirty: Cargo counts the gitignored viz bundle as uncommitted.
+      - name: Verify every package
+        run: cargo package --workspace --locked --allow-dirty
+
+      - name: Hand over the bundle and the verified checksums
+        run: |
+          mkdir -p "$RUNNER_TEMP/handover"
+          cp -R crates/gitcortex-viz/dist-viz "$RUNNER_TEMP/handover/dist-viz"
+          (cd target/package && sha256sum ./*.crate) > "$RUNNER_TEMP/handover/crates.sha256"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: verified-packages
+          path: ${{ runner.temp }}/handover/
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    name: Publish crates
+    needs: [verify]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # No npm and no compilation here, so no third-party code runs in the job that
+    # holds the token. Every publish uses --no-verify for that reason: verifying
+    # would run dependency build scripts next to the token. "verify" built the
+    # same package contents.
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: verified-packages
+          path: ${{ runner.temp }}/handover/
+
+      # --allow-dirty also packages ignored files that plain git status hides,
+      # so only the viz bundle may differ from the tagged commit.
+      - name: Check that only the viz bundle is uncommitted
+        run: |
+          cp -R "$RUNNER_TEMP/handover/dist-viz" crates/gitcortex-viz/dist-viz
+          changes="$(git status --porcelain --ignored -- . ':(exclude)crates/gitcortex-viz/dist-viz')"
+          if [ -n "$changes" ]; then
+            printf 'unexpected files:\n%s\n' "$changes"
+            exit 1
+          fi
+
+      - name: Check the packages match the verified ones
+        run: |
+          cargo package --workspace --locked --no-verify --allow-dirty
+          cd target/package
+          sha256sum -c "$RUNNER_TEMP/handover/crates.sha256"
 
       - name: Publish gitcortex-core
         run: cargo publish -p gitcortex-core --no-verify
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
 
       - name: Wait for crates.io to index gitcortex-core
         run: sleep 30
 
       - name: Publish gitcortex-indexer
         run: cargo publish -p gitcortex-indexer --no-verify
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
 
       - name: Wait for crates.io to index gitcortex-indexer
         run: sleep 30
 
       - name: Publish gitcortex-store
         run: cargo publish -p gitcortex-store --no-verify
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
 
       - name: Wait for crates.io to index gitcortex-store
         run: sleep 30
 
       - name: Publish gitcortex-mcp
         run: cargo publish -p gitcortex-mcp --no-verify
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
 
       - name: Wait for crates.io to index gitcortex-mcp
         run: sleep 30
 
       - name: Publish gitcortex-viz
-        run: cargo publish -p gitcortex-viz --no-verify
+        run: cargo publish -p gitcortex-viz --no-verify --allow-dirty
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
 
       - name: Wait for crates.io to index gitcortex-viz
         run: sleep 30
 
       - name: Publish gitcortex (CLI binary `gcx`)
         run: cargo publish -p gitcortex --no-verify
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}

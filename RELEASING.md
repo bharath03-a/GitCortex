@@ -240,16 +240,35 @@ Release, Homebrew, crates.io, npm, and PyPI publication.
 
 `.github/workflows/publish.yml` runs on the version tag push. It publishes
 `gitcortex-core`, `gitcortex-indexer`, `gitcortex-store`, `gitcortex-mcp`,
-`gitcortex-viz`, and `gitcortex` in that order with `cargo publish --no-verify`
-and waits 30 seconds after each crate. It reads the `CARGO_REGISTRY_TOKEN`
-repository secret. `--no-verify` skips the packaging build, so the local
-verification above must pass before tagging.
+`gitcortex-viz`, and `gitcortex` in that order and waits 30 seconds after each
+crate. It has two jobs:
+
+1. **verify** has no secrets. It builds the viz bundle, runs
+   `cargo package --workspace --locked --allow-dirty`, which compiles every
+   crate from its own package, and hands the bundle and the `.crate` checksums on.
+2. **publish** runs only if that passed. It compiles nothing and runs no npm, so
+   no third-party code runs next to `CARGO_REGISTRY_TOKEN`; every crate is
+   published with `--no-verify` for that reason. Before the first upload it
+   requires that only the viz bundle differs from the tagged commit, and that
+   repackaging gives the verified checksums.
+
+`--allow-dirty` is needed because Cargo counts the gitignored bundle as
+uncommitted. `cargo publish` packages each crate once more, so the checksum
+comparison covers the inputs, not the uploaded bytes themselves. The bundle is
+only as trustworthy as the npm packages that built it.
+
+CI runs the verified packaging on every Rust PR, so a broken package normally
+shows up before a tag.
 
 It has no manual trigger, and re-running it stops at the first crate that is
 already published. If it stops partway, publish only the remaining crates by
-hand, from the tagged commit, in the same order:
+hand, in the same order, from a fresh clone of the tag (`--allow-dirty` would
+also package stray ignored files from a used checkout):
 
 ```bash
+# gitcortex-viz ships this bundle, which is not committed.
+(cd viz && npm ci && npm run build)
+
 # Dependency order matters — crates.io must index each before the next
 # can pull it. There's no atomic "publish workspace" command.
 cargo publish -p gitcortex-core
@@ -258,7 +277,7 @@ cargo publish -p gitcortex-indexer
 cargo publish -p gitcortex-store
 sleep 30
 cargo publish -p gitcortex-mcp
-cargo publish -p gitcortex-viz
+cargo publish -p gitcortex-viz --allow-dirty   # ships the gitignored bundle
 sleep 30
 cargo publish -p gitcortex
 ```
