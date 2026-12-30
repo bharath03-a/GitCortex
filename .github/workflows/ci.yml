@@ -316,20 +316,35 @@ jobs:
           NEXTEST_PROFILE: ci
       - run: cargo test --workspace --locked --doc
 
-  # Same artifact set publish.yml ships, without compiling: catches bad
-  # include/exclude, missing manifest fields, and unpublishable path deps.
+  # Same artifact set publish.yml ships, each crate compiled from its own
+  # package. Unpublished siblings resolve from a temporary local registry.
+  # No rust-cache: a sibling cached under the same version could hide a change.
   cargo-package:
     name: rust · cargo package
-    needs: [changes]
+    needs: [changes, viz-bundle]
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c # master
         with:
           toolchain: "1.95"
-      - run: cargo package --workspace --locked --no-verify
+      - uses: ./.github/actions/setup-libkuzu
+      - uses: actions/download-artifact@v8
+        with:
+          name: viz-dist
+          path: crates/gitcortex-viz/dist-viz/
+      # --allow-dirty: Cargo counts the gitignored viz bundle as uncommitted.
+      - run: cargo package --workspace --locked --allow-dirty
+      # publish.yml packages again in a job that compiles nothing and requires
+      # identical files; prove here that they are reproducible.
+      - name: Packaging is reproducible
+        run: |
+          (cd target/package && sha256sum ./*.crate) > "$RUNNER_TEMP/crates.sha256"
+          find crates -type f -exec touch {} +
+          cargo package --workspace --locked --no-verify --allow-dirty
+          (cd target/package && sha256sum -c "$RUNNER_TEMP/crates.sha256")
 
   coverage:
     name: rust · coverage

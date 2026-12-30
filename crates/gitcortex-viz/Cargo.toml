@@ -8,6 +8,8 @@ repository.workspace = true
 rust-version.workspace = true
 
 build = "build.rs"
+# dist-viz/ is gitignored but src/lib.rs embeds it, so the published crate must carry it.
+include = ["/src/**", "/tests/**", "/build.rs", "/dist-viz/**"]
 
 [dependencies]
 anyhow.workspace = true
