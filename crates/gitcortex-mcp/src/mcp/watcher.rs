@@ -1101,8 +1101,12 @@ pub(crate) fn reconcile_disk(
         // Only a full run knows again which files are missing.
         sync_commit(root, store, branch, head, true, snapshots)?;
     }
-    let rules = super::ignore_rules::rules_hash(root)?;
-    if interrupted && super::ignore_rules::indexed_rules_match(root, branch, &rules)? {
+    let same_rules = || {
+        super::ignore_rules::rules_hash(root)
+            .and_then(|rules| super::ignore_rules::indexed_rules_match(root, branch, &rules))
+            .unwrap_or(false)
+    };
+    if interrupted && same_rules() {
         // The rebuild has just read every tracked file under these rules.
         let paths: Vec<_> = super::readiness::changed_sources(root)?
             .into_iter()
@@ -1356,7 +1360,7 @@ fn apply_disk_batch_inner(
                     Err(_) => false,
                 }
             });
-        if rules_settled && all_changed_indexed {
+        if rules_settled && clean_rules_synced && all_changed_indexed {
             let files: std::collections::BTreeMap<PathBuf, Option<String>> = snapshots
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone()))
@@ -1625,6 +1629,11 @@ mod tests {
 
     #[test]
     fn rules_restored_during_a_repair_do_not_certify_its_graph() {
+        rules_restored_during_a_repair(false);
+        rules_restored_during_a_repair(true);
+    }
+
+    fn rules_restored_during_a_repair(uncommitted: bool) {
         use crate::mcp::test_support::{commit_file, lock_stores, TempRepo};
         let _guard = lock_stores();
         let repo = TempRepo::init();
@@ -1648,16 +1657,59 @@ mod tests {
         };
         let mut snapshots = HashMap::new();
         let rules = root.join(".gitcortex/ignore");
+        let mut edits = Vec::new();
+        if uncommitted {
+            edits.push(root.join("extra.rs"));
+            std::fs::write(&edits[0], "pub fn extra() {}\n").expect("extra");
+        }
         std::fs::write(&rules, "kept.rs\n").expect("edit");
         sync_commit(root, &store, "main", &head, true, &mut snapshots).expect("repair");
         std::fs::write(&rules, "ignored.rs\n").expect("restore");
-        apply_disk_batch(root, &store, "main", &head, &[], &revision, &mut snapshots)
-            .expect("batch");
+        apply_disk_batch(
+            root,
+            &store,
+            "main",
+            &head,
+            &edits,
+            &revision,
+            &mut snapshots,
+        )
+        .expect("batch");
         assert!(!state().0);
         assert_ne!(state().1, "ready");
 
         reconcile_disk(root, &store, "main", &head, &revision, &mut snapshots).expect("reconcile");
         assert_eq!(state(), (true, "ready"));
+    }
+
+    #[test]
+    fn a_reconcile_does_not_fail_on_unreadable_rules() {
+        use crate::mcp::test_support::{commit_file, lock_stores, TempRepo};
+        let _guard = lock_stores();
+        let repo = TempRepo::init();
+        let root = repo.path();
+        let head = commit_file(root, "a.rs", "pub fn a() {}\n", "a");
+        std::fs::create_dir_all(root.join(".gitcortex/ignore")).expect("directory");
+        assert!(super::super::ignore_rules::rules_hash(root).is_err());
+        let store = KuzuGraphStore::open(root).expect("store");
+        let marker = gitcortex_store::branch::mutation_marker_path(store.repo_id(), "main");
+        let store = Arc::new(Mutex::new(store));
+        let revision = AtomicU64::new(0);
+        for interrupted in [false, true] {
+            if interrupted {
+                std::fs::write(&marker, "").expect("interrupt");
+            }
+            let mut snapshots = HashMap::new();
+            reconcile_disk(root, &store, "main", &head, &revision, &mut snapshots)
+                .expect("reconcile");
+            let store = store.lock().expect("store");
+            assert!(!store
+                .lookup_symbol("main", "a", false)
+                .expect("a")
+                .is_empty());
+            let state = super::super::readiness::inspect(root, &*store, "main").state;
+            assert_eq!(state, "unverified");
+        }
     }
 
     #[test]
