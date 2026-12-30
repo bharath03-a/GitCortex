@@ -25,7 +25,7 @@ Checks:
 
 7. **All tests pass** — `cargo nextest run --workspace`.
 
-8. **MCP smoke test** — `gcx --version` works, `gcx serve --help` lists expected tools.
+8. **Release verification** — `python3 scripts/verify_release.py candidate --gcx target/release/gcx` exits 0 (see RELEASING.md). A skipped check is not a pass.
 
 Output format:
 ```
