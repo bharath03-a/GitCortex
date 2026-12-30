@@ -114,7 +114,14 @@ fn preceding_doc_comment(source: &[u8], ts_node: TsNode<'_>) -> Option<String> {
         let from = from.max(parent.start_byte());
         let mut comments: Vec<&str> = Vec::new();
         let mut complete = from == parent.start_byte();
-        cursor.goto_first_child_for_byte(from)?;
+        // Finds nothing if `from` is in a gap behind a hidden node.
+        if cursor.goto_first_child_for_byte(from).is_none() {
+            if complete {
+                return None;
+            }
+            window *= 4;
+            continue;
+        }
         while cursor.node().id() != ts_node.id() {
             let sibling = cursor.node();
             if sibling.is_named() {
@@ -186,18 +193,40 @@ fn is_doc_style(text: &str) -> bool {
 mod tests {
     use super::*;
 
+    fn doc_of(language: tree_sitter::Language, source: &str, kind: &str) -> Option<String> {
+        let mut parser = tree_sitter::Parser::new();
+        parser.set_language(&language).expect("language");
+        let tree = parser.parse(source, None).expect("tree");
+        let mut cursor = tree.walk();
+        let nodes: Vec<_> = tree.root_node().children(&mut cursor).collect();
+        let last = nodes.iter().rfind(|node| node.kind() == kind);
+        preceding_doc_comment(source.as_bytes(), *last.expect("definition"))
+    }
+
     #[test]
     fn a_doc_comment_of_many_lines_is_complete() {
-        let docs = "/// Line\n".repeat(600);
-        let source = format!("use a;\n{docs}fn f() {{}}\n");
-        let mut parser = tree_sitter::Parser::new();
-        parser
-            .set_language(&tree_sitter_rust::LANGUAGE.into())
-            .expect("language");
-        let tree = parser.parse(&source, None).expect("tree");
-        let function = tree.root_node().child(601).expect("function");
-        let doc = preceding_doc_comment(source.as_bytes(), function).expect("doc");
-        assert_eq!(doc.matches("Line").count(), 600);
+        for lines in [1, 60, 300, 600] {
+            let docs = "/// Line\n".repeat(lines);
+            let source = format!("use a;\n{docs}fn f() {{}}\n");
+            let doc = doc_of(tree_sitter_rust::LANGUAGE.into(), &source, "function_item");
+            assert_eq!(doc.expect("doc").matches("Line").count(), lines);
+        }
+    }
+
+    #[test]
+    fn a_doc_comment_is_found_wherever_the_search_starts() {
+        for gap in 0..700 {
+            let filler = "x".repeat(gap);
+            let source = format!(
+                "package p\n\nfunc a() {{ {filler}() }}\n\n// Doc of b.\nfunc b() {{}}\n\n// Doc of c.\nfunc c() {{}}\n"
+            );
+            let doc = doc_of(
+                tree_sitter_go::LANGUAGE.into(),
+                &source,
+                "function_declaration",
+            );
+            assert_eq!(doc.as_deref(), Some("// Doc of c."), "{gap}");
+        }
     }
 
     #[test]
