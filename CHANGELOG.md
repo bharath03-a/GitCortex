@@ -16,7 +16,7 @@ More precise answers for same-name symbols, fewer silent gaps in the graph, safe
 ### Upgrade note
 1. Update every `gcx` on the machine (Cargo, npm, PyPI, Homebrew). gcx 0.8.1 and earlier can open the same stores but do not know the new list of files that could not be indexed, so they can report an incomplete graph as `ready`.
 2. Restart running `gcx serve` daemons and editor or MCP client sessions.
-3. Run `gcx init` once in each repository (`gcx init --editor none` for CLI-only). Until then a graph built by gcx 0.8.1 or earlier reports `degraded` (reason `index_derivation_outdated`): answers are marked incomplete, and `find_unused_symbols` and `detect_changes` are refused.
+3. Run `gcx init` once in each repository (`gcx init --editor none` for CLI-only). Until then a graph built by gcx 0.8.1 or earlier reports `degraded` (reason `index_derivation_outdated`): answers are marked incomplete, and `find_unused_symbols` and `detect_changes` are refused. A store built by 0.7.x has an older schema and is refused until `gcx init` rebuilds it.
 
 Answers that change:
 
@@ -25,6 +25,8 @@ Answers that change:
 - **`detect_changes` and `find_unused_symbols` answer differently:** deleted symbols are now reported and uncertain dead code is no longer listed. There is no option for the old result.
 
 If `gcx` refuses a graph as possibly missing rows, run `gcx clean && gcx init`. Building from source now needs Rust 1.89 or newer.
+
+**Stores of deleted checkouts and worktrees are not removed automatically yet.** `gcx storage prune --orphaned` previews the ones whose folder is gone while its parent folder still exists; add `--apply` to delete them. For stores with no recorded checkout, preview with `gcx storage prune --unknown-older-than 30`.
 
 ### Changed
 - **Smaller MCP responses:** the readiness index block is sent in full only when it changes (#205); compact search hits carry signature, doc line and span (#208); `symbol_context` and `get_subgraph` inline the body of small targets (#209), never a body the indexer may have truncated.
@@ -37,13 +39,14 @@ If `gcx` refuses a graph as possibly missing rows, run `gcx clean && gcx init`. 
 
 ### Fixed
 - **`cargo install gitcortex` can build from crates.io:** the published `gitcortex-viz` crate did not contain the web bundle it embeds, so the install failed to compile (GCX-143).
+- **Deeply nested code no longer crashes indexing:** a source file with thousands of nested blocks, parentheses, or chained calls overflowed the stack and ended `gcx` or the MCP daemon. Up to 2,000 syntax levels and 100 nested named scopes are now indexed; a deeper file is left out, and answers name it as missing. Files with thousands of functions side by side or in nested blocks also parse much faster (GCX-8).
 - **One unreadable file no longer stops indexing:** `gcx init` failed in a sparse checkout or on a file without read permission, and a Git object missing from the repository made every later hook fail. Such files are now left out, and each answer says which ones are missing (`unverified`, `files_not_indexed`) until they are indexed. Files outside a sparse checkout are read from Git (GCX-8).
 - **Same-name symbols:** `trace-path`, deep callers and callees follow node IDs, accept them as input, and return candidates for ambiguous names; a symbol is no longer listed as its own caller or callee. Deep caller searches are bounded and report `truncated`, with risk `UNKNOWN` (GCX-7).
 - `wiki` (CLI and MCP) and the viz symbol endpoints no longer merge or silently pick between same-name symbols; ambiguous names return candidates with node IDs (a type still wins over its own same-named members in wiki and viz symbol context), and wiki omits name-only edges unless opted in (GCX-132).
 - **Method IDs:** same-name methods get owner-scoped IDs in Python, TypeScript, Go and Java; receiver calls never bind to ambiguous or rebound owners (#216).
 - `detect_changes` reports deleted functions and files (`deleted: true`) with the callers that still name them. It no longer lists unchanged neighbours of an edit, gives the same answer under any git diff configuration, handles paths with spaces or non-ASCII characters, and returns an error instead of "no changes" when git cannot be read (GCX-9).
 - `find_unused_symbols` (MCP, CLI, viz, health report) no longer lists called functions and used types whose name has too many definitions to resolve, such as `get` or `new` (GCX-9).
-- **Interrupted indexing fails closed:** if indexing is killed mid-write, readiness reports `unavailable` and queries, MCP tools and viz refuse the half-written graph until `gcx init` or an index rebuilds it (GCX-2).
+- **An interrupted index run is refused, then repaired:** if `gcx` or the MCP daemon is killed while it writes the graph, queries, MCP tools and viz no longer serve the half-written graph. The next commit hook or a running MCP server rebuilds the graph of the checked-out branch, and an MCP query that names another local branch rebuilds that one. The repair is a full rebuild, so it can hold up a commit. gcx tries at most three times for one interruption; then run `gcx init` (for a single-commit snapshot, `gcx index --commit <sha>`) (GCX-2, GCX-140).
 - **Hooks no longer get stuck:** untracked Markdown no longer creates a saved working-tree overlay, and the post-commit hook rebuilds from HEAD instead of failing with `unverified working-tree overlay` (GCX-3).
 - **A hook no longer skips a commit silently:** when another gcx command holds the graph store, the hook prints a warning, and the next hook indexes the commit.
 - **Commits are indexed when file notifications fail:** if the OS refused file notifications (one dangling symlink is enough on macOS), a running MCP daemon stayed `degraded` and indexed nothing, while hooks still left commits to it. It now polls for changes instead, restarts its watcher after a crash, and exits if it can no longer write to the graph (GCX-135).

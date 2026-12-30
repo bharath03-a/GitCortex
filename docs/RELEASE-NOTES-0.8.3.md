@@ -5,24 +5,35 @@ the benchmark section is settled. Date and tag: to be set at tagging.
 
 ## Highlights
 
-- **`cargo install gitcortex` works again.** Published versions could not build
-  from crates.io. npm, PyPI and Homebrew were not affected.
+- **`cargo install gitcortex` is fixed.** Versions 0.7.5, 0.8.0 and 0.8.1, the
+  ones we checked, could not build from crates.io.
 - **Answers are stricter.** Guessed (name-only) links are hidden unless you ask
   for them, and an ambiguous name gets you a list to choose from.
 - **The graph stays trustworthy.** An unreadable file no longer stops indexing,
-  interrupted writes are refused rather than served, and storage is compacted
-  automatically.
+  a half-written graph is refused and then repaired by itself, and each graph
+  store is compacted automatically.
 
 ## Upgrade
 
 Update every `gcx` on the machine, restart daemons and editor sessions, then run
-`gcx init` once in each repository. Full list of changed answers: the 0.8.3 entry
+`gcx init` once in each repository. This is needed coming from 0.7.5 as well as
+from 0.8.1. Full list of changed answers: the 0.8.3 entry
 in CHANGELOG.md.
 
-The store schema is unchanged; the graph is rebuilt by `gcx init`.
+The store schema is the same as in 0.8.0 and 0.8.1. 0.7.5 used an older one, and
+its store is refused until `gcx init` rebuilds it.
+
+After a run that was killed mid-write, the next commit hook or a running MCP
+server rebuilds the graph. That can hold up a commit. After three tries it asks
+you to run `gcx init`.
 
 ## Known limitations
 
+- **gcx does not remove the stores of deleted checkouts or worktrees by itself
+  yet.** Preview with `gcx storage prune --orphaned`, delete with
+  `gcx storage prune --orphaned --apply`. This covers stores whose folder is gone
+  while its parent folder still exists. For stores with no recorded checkout,
+  preview with `gcx storage prune --unknown-older-than 30`.
 - Native Windows is not supported.
 - The graph comes from syntax, not type inference, so some links are inferred by
   name or missing.

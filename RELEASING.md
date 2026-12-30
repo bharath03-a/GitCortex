@@ -108,11 +108,13 @@ is benchmarked.
 [ ] 5. Open PR → main, get required review/checks, merge the final candidate
 [ ] 6. Verify version agreement and the release gate on merged main
 [ ] 7. dist plan       # sanity-check release.yml is up to date
+       and pass `verify_release.py candidate` on the commit to be tagged (required)
 [ ] 8. With maintainer approval, tag the verified commit: git tag -a vX.Y.Z && git push origin vX.Y.Z
 [ ] 9. Watch release.yml and publish.yml (crates.io), both started by the tag
-[ ] 10. Watch publish-npm.yml and publish-pypi.yml (dispatched by release.yml), verify every channel
-[ ] 11. Run: cargo install gitcortex --version X.Y.Z --locked --root <temporary folder>
-        When it works, remove the "does not build" notices for cargo install
+[ ] 10. Watch publish-npm.yml and publish-pypi.yml (dispatched by release.yml),
+        then pass `verify_release.py published --version X.Y.Z` (required)
+[ ] 11. When its crates.io/install check passes (`cargo install` into a temporary
+        folder), remove the "does not build" notices for cargo install
 [ ] 12. Verify public documentation, install/upgrade and release notes; announce
 ```
 
@@ -172,18 +174,28 @@ cargo doc --workspace --no-deps
 dist plan --output-format=json | jq '.releases[].artifacts | length'
 ```
 
-Then run a real-world E2E:
+### Release verification: candidate (required before tagging)
 
 ```bash
-./target/release/gcx --version          # should print the new version
-cd /tmp && rm -rf gcx-rls-e2e && mkdir gcx-rls-e2e && cd gcx-rls-e2e
-git init -q && echo 'fn main() {}' > main.rs && git add -A && \
-  git -c user.email=t@t -c user.name=t commit -q -m init
-/path/to/target/release/gcx init --editor none
-/path/to/target/release/gcx query tour --branch "$(git branch --show-current)" --limit 5
+(cd viz && npm ci && npm run build)   # the packaged crates embed this bundle
+cargo build --release --locked -p gitcortex
+python3 scripts/verify_release.py candidate --gcx target/release/gcx
 ```
 
-If E2E fails, fix before tagging.
+It runs the user journey (init, commit through the hooks, queries, MCP over
+stdio, viz) with the binary, upgrades stores made by the released 0.7.5 and
+0.8.1 binaries, kills a re-index midway, runs the script of the workflow that
+`gcx init --ci` writes, and packages the crates from `HEAD` (so commit first),
+then installs from those `.crate` files.
+
+Exit code: `0` all passed, `1` a check failed, `2` a check was skipped. Only `0`
+allows the tag. `--json FILE` writes the results; `--only NAME` is for debugging
+and counts every other check as skipped.
+
+The harness works in a temporary folder with its own HOME, git config and
+package prefixes. It needs network access, and KuzuDB is compiled from source
+unless `--prebuilt-kuzu` passes the `KUZU_*` variables of your shell through.
+That flag records a skipped check, so it cannot pass a release.
 
 ---
 
@@ -284,6 +296,24 @@ If a publish fails:
 - **Missing dependency**: wait longer between steps (crates.io indexing is
   eventually-consistent).
 - **Broken metadata**: yank that version and patch.
+
+---
+
+## Release verification: published (required after publishing)
+
+Run when `release.yml`, `publish.yml`, `publish-npm.yml` and `publish-pypi.yml`
+have finished:
+
+```bash
+python3 scripts/verify_release.py published --version "${NEW_VERSION}"
+```
+
+It installs from crates.io, npm, PyPI and the GitHub release, checks the exact
+version, runs the same journey with each binary and checks the install command
+and script of the `gcx init --ci` workflow. It does not run `brew install`: it
+checks the tap formula's version, URLs and checksums and tests the archive the
+formula points to. It runs only this machine's platform; for the other three it
+checks that the artifacts exist. The release is not done until this exits `0`.
 
 ---
 

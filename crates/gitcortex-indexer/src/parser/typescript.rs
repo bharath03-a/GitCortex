@@ -14,7 +14,11 @@ use gitcortex_core::{
 };
 use tree_sitter::{Node as TsNode, Parser};
 
-use super::{capture_definition, LanguageParser, OwnedMethods, ParseResult};
+use super::{
+    capture_definition,
+    nesting::{cursor_at, with_stack},
+    LanguageParser, OwnedMethods, ParseResult,
+};
 
 // ── Public parser ─────────────────────────────────────────────────────────────
 
@@ -112,26 +116,28 @@ fn parse_source(
             message: "tree-sitter returned no parse tree".into(),
         })?;
 
-    let mut visitor = FileVisitor::new(path, source);
-    visitor.collect_names(tree.root_node());
-    visitor.visit_program(tree.root_node(), &[]);
-    visitor.resolve_receiver_calls();
-    visitor.collect_imports(tree.root_node());
-    if might_have_routes(source) {
-        visitor.collect_routes(tree.root_node());
-    }
+    with_stack(path, tree.root_node(), || {
+        let mut visitor = FileVisitor::new(path, source, tree.root_node());
+        visitor.collect_names(tree.root_node());
+        visitor.visit_program(tree.root_node(), &[]);
+        visitor.resolve_receiver_calls();
+        visitor.collect_imports(tree.root_node());
+        if might_have_routes(source) {
+            visitor.collect_routes(tree.root_node());
+        }
 
-    Ok(ParseResult {
-        nodes: visitor.nodes,
-        edges: visitor.edges,
-        deferred_calls: visitor.deferred_calls,
-        deferred_uses: visitor.deferred_uses,
-        deferred_implements: visitor.deferred_implements,
-        deferred_inherits: visitor.deferred_inherits,
-        deferred_throws: Vec::new(),
-        deferred_annotated: visitor.deferred_annotated,
-        deferred_imports: visitor.deferred_imports,
-        deferred_doc_refs: Vec::new(),
+        ParseResult {
+            nodes: visitor.nodes,
+            edges: visitor.edges,
+            deferred_calls: visitor.deferred_calls,
+            deferred_uses: visitor.deferred_uses,
+            deferred_implements: visitor.deferred_implements,
+            deferred_inherits: visitor.deferred_inherits,
+            deferred_throws: Vec::new(),
+            deferred_annotated: visitor.deferred_annotated,
+            deferred_imports: visitor.deferred_imports,
+            deferred_doc_refs: Vec::new(),
+        }
     })
 }
 
@@ -139,6 +145,7 @@ fn parse_source(
 
 struct FileVisitor<'src> {
     source: &'src [u8],
+    root: TsNode<'src>,
     file: PathBuf,
     /// NodeId of the file-level Module node (anchor for Imports edges).
     module_id: NodeId,
@@ -160,7 +167,7 @@ struct FileVisitor<'src> {
 }
 
 impl<'src> FileVisitor<'src> {
-    fn new(file: &Path, source: &'src str) -> Self {
+    fn new(file: &Path, source: &'src str, root: TsNode<'src>) -> Self {
         let module_id = NodeId::new();
         let module_name = file
             .file_stem()
@@ -188,6 +195,7 @@ impl<'src> FileVisitor<'src> {
         let nodes = vec![module_node];
         Self {
             source: source.as_bytes(),
+            root,
             file: file.to_owned(),
             module_id,
             nodes,
@@ -216,7 +224,7 @@ impl<'src> FileVisitor<'src> {
         }
     }
 
-    fn visibility(node: TsNode<'_>, source: &[u8]) -> Visibility {
+    fn visibility(&self, node: TsNode<'_>, source: &[u8]) -> Visibility {
         // 1. Explicit member modifier wins (class fields/methods).
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
@@ -231,13 +239,13 @@ impl<'src> FileVisitor<'src> {
         }
         // 2. Class/interface members without a modifier are public by default
         //    in TypeScript.
-        if Self::is_type_member(node) {
+        if self.is_type_member(node) {
             return Visibility::Pub;
         }
         // 3. Top-level declarations: exported → public, otherwise
         //    module-private. (Previously everything defaulted to `pub`, which
         //    made the visibility field meaningless for TS.)
-        if Self::is_exported(node) {
+        if self.is_exported(node) {
             Visibility::Pub
         } else {
             Visibility::Private
@@ -247,13 +255,15 @@ impl<'src> FileVisitor<'src> {
     /// True when `node`'s nearest structural ancestor is a class/interface/
     /// object-type body (i.e. it's a member declaration), before reaching the
     /// program root or an `export_statement`.
-    fn is_type_member(node: TsNode<'_>) -> bool {
-        let mut cur = node.parent();
-        while let Some(p) = cur {
-            match p.kind() {
+    fn is_type_member(&self, node: TsNode<'_>) -> bool {
+        let Some(mut cursor) = cursor_at(self.root, node) else {
+            return false;
+        };
+        while cursor.goto_parent() {
+            match cursor.node().kind() {
                 "class_body" | "interface_body" | "object_type" | "enum_body" => return true,
                 "program" | "export_statement" => return false,
-                _ => cur = p.parent(),
+                _ => {}
             }
         }
         false
@@ -262,20 +272,18 @@ impl<'src> FileVisitor<'src> {
     /// True when `node` is (directly or via a wrapping declaration) the subject
     /// of an `export` — i.e. an ancestor up the chain is an `export_statement`,
     /// stopping at the first statement/program boundary.
-    fn is_exported(node: TsNode<'_>) -> bool {
-        let mut cur = node.parent();
-        let mut hops = 0;
-        while let Some(p) = cur {
-            match p.kind() {
+    fn is_exported(&self, node: TsNode<'_>) -> bool {
+        let Some(mut cursor) = cursor_at(self.root, node) else {
+            return false;
+        };
+        for _ in 0..5 {
+            if !cursor.goto_parent() {
+                return false;
+            }
+            match cursor.node().kind() {
                 "export_statement" => return true,
                 "program" => return false,
-                _ => {
-                    hops += 1;
-                    if hops > 4 {
-                        return false;
-                    }
-                    cur = p.parent();
-                }
+                _ => {}
             }
         }
         false
@@ -312,7 +320,7 @@ impl<'src> FileVisitor<'src> {
             span: Self::span(ts_node),
             metadata: NodeMetadata {
                 loc: (ts_node.end_position().row - ts_node.start_position().row + 1) as u32,
-                visibility: Self::visibility(ts_node, self.source),
+                visibility: self.visibility(ts_node, self.source),
                 is_async: Self::is_async(ts_node),
                 is_unsafe: false,
                 definition: capture_definition(self.source, ts_node),

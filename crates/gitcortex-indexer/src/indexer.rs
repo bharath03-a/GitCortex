@@ -1318,6 +1318,25 @@ mod tests {
     }
 
     #[test]
+    fn a_source_that_cannot_be_parsed_is_left_out_and_not_retried() {
+        let repo = tempfile::tempdir().expect("repo");
+        let deep = format!("{}{}", "mod m {".repeat(6_000), "}".repeat(6_000));
+        fs::write(repo.path().join("deep.rs"), deep).expect("source");
+        fs::write(repo.path().join("kept.rs"), "pub fn kept() {}\n").expect("source");
+        let diff = IncrementalIndexer::new(repo.path())
+            .expect("indexer")
+            .index_files_from_disk(&[repo.path().join("deep.rs"), repo.path().join("kept.rs")])
+            .expect("batch");
+        assert!(diff.added_nodes.iter().any(|node| node.name == "kept"));
+        assert_eq!(diff.unindexed_files.len(), 1);
+        let left_out = &diff.unindexed_files[0];
+        assert_eq!(left_out.path, Path::new("deep.rs"));
+        assert!(!left_out.retry, "{}", left_out.reason);
+        assert!(diff.removed_files.contains(&left_out.path));
+        assert_eq!(diff.source_hashes.len(), 2, "its content is known");
+    }
+
+    #[test]
     fn oversized_disk_source_has_a_receipt_without_definitions() {
         let repo = tempfile::tempdir().expect("repo");
         let path = repo.path().join("large.rs");
