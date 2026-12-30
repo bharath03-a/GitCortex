@@ -93,31 +93,48 @@ fn truncate_to_char_boundary(s: &str, max_bytes: usize) -> &str {
 /// Recognises tree-sitter comment kinds across the supported languages:
 /// `line_comment`, `block_comment` (Rust), `comment` (everything else).
 fn preceding_doc_comment(source: &[u8], ts_node: TsNode<'_>) -> Option<String> {
-    let mut comments: Vec<&str> = Vec::new();
-    // `TreeCursor::goto_previous_sibling` stops early among over 256 siblings.
-    for sib in std::iter::successors(ts_node.prev_named_sibling(), TsNode::prev_named_sibling) {
-        let kind = sib.kind();
-        if kind == "line_comment" || kind == "block_comment" || kind == "comment" {
-            let text = sib.utf8_text(source).unwrap_or("");
-            // Only keep doc-style comments; skip regular code-comments to avoid
-            // capturing unrelated chatter. Conservative: `///`, `//!`, `/**`,
-            // and Python/Go `#`/`//` that look like real docs (heuristic: more
-            // than two consecutive lines OR a leading capital letter).
-            if is_doc_style(text) {
-                comments.push(text);
-            } else {
-                break;
-            }
-        } else {
-            break;
-        }
-    }
+    // Only keep doc-style comments; skip regular code-comments to avoid
+    // capturing unrelated chatter. Conservative: `///`, `//!`, `/**`,
+    // and Python/Go `#`/`//` that look like real docs (heuristic: more
+    // than two consecutive lines OR a leading capital letter).
+    let doc_text = |node: TsNode<'_>| {
+        matches!(node.kind(), "line_comment" | "block_comment" | "comment")
+            .then(|| std::str::from_utf8(&source[node.byte_range()]).unwrap_or_default())
+            .filter(|text| is_doc_style(text))
+    };
+    doc_text(ts_node.prev_named_sibling()?)?;
 
-    if comments.is_empty() {
-        return None;
+    // Each step back starts at the root and passes all siblings, so the
+    // comments are read forwards, from a window that grows until it holds them.
+    let parent = ts_node.parent()?;
+    let mut cursor = parent.walk();
+    let mut window = 512;
+    loop {
+        let from = ts_node.start_byte().saturating_sub(window);
+        let from = from.max(parent.start_byte());
+        let mut comments: Vec<&str> = Vec::new();
+        let mut complete = from == parent.start_byte();
+        cursor.goto_first_child_for_byte(from)?;
+        while cursor.node().id() != ts_node.id() {
+            let sibling = cursor.node();
+            if sibling.is_named() {
+                if let Some(text) = doc_text(sibling) {
+                    comments.push(text);
+                } else {
+                    comments.clear();
+                    complete = true;
+                }
+            }
+            if !cursor.goto_next_sibling() {
+                return None;
+            }
+        }
+        if complete {
+            return Some(comments.join("\n"));
+        }
+        cursor.goto_parent();
+        window *= 4;
     }
-    comments.reverse();
-    Some(comments.join("\n"))
 }
 
 /// Extract a Python-style docstring from `body` — a `"""..."""` (or `'''...'''`)

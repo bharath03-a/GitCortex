@@ -316,18 +316,22 @@ mod tests {
         let flat = "function f(){}\n".repeat(20_000);
         let routes = format!("x{}", ".get('/p', y)".repeat(600));
         let attributes = "#[a]fn f(){}\n".repeat(20_000);
+        let comments = format!("use a;\n{}struct S;\n", "///\n".repeat(120_000));
+        let documented = "/// Doc\nfn f(){}\n".repeat(20_000);
         let scripts = [(&nested, 2_002), (&flat, 20_001), (&routes, 1)];
         for (file, sources) in [
             ("a.ts", &scripts[..]),
             ("a.js", &scripts[..]),
-            ("a.rs", &[(&attributes, 20_001)]),
+            (
+                "a.rs",
+                &[(&attributes, 20_001), (&documented, 20_001), (&comments, 2)],
+            ),
         ] {
             for &(source, nodes) in sources {
                 let path = Path::new(file);
                 let parser = parser_for_path(path).expect("parser");
                 let started = std::time::Instant::now();
                 let parsed = parser.parse(path, source).expect("parse");
-                eprintln!("{file} {:?}", started.elapsed());
                 assert!(parsed.nodes.len() >= nodes, "{}", parsed.nodes.len());
                 assert!(started.elapsed() < std::time::Duration::from_secs(60));
             }
