@@ -23,7 +23,7 @@ brew install bharath03-a/tap/gitcortex   # or: pipx install gitcortex · cargo i
 cd your-repo && gcx init --editor none   # CLI-only setup; omit --editor in a terminal for a one-time editor chooser
 ```
 
-> **`cargo install gitcortex` does not build for current releases.** This is fixed in the next release. Until then use Homebrew or pipx.
+> **`cargo install gitcortex` does not build for 0.7.5, 0.8.0 and 0.8.1.** It is fixed from 0.8.3. Until then use Homebrew or pipx.
 
 **Contents:** [Why](#why) · [Demo](#demo) · [How it works](#how-it-works) · [Install](#installation) · [Quick start](#quick-start) · [Commands](#commands) · [Languages](#supported-languages) · [MCP](#mcp-integration) · [Graph schema](#graph-schema) · [Benchmark](#benchmark) · [Architecture](#architecture) · [Limitations & roadmap](#limitations--roadmap) · [Contributing](#contributing)
 
@@ -257,7 +257,7 @@ everything works identically to native Linux.
 
 **Cargo (from crates.io):**
 
-> **`cargo install gitcortex` does not build for current releases.** This is fixed in the next release. Until then use Homebrew, pipx or npm.
+> **`cargo install gitcortex` does not build for 0.7.5, 0.8.0 and 0.8.1.** It is fixed from 0.8.3. Until then use Homebrew, pipx or npm.
 
 ```bash
 cargo install gitcortex
@@ -639,9 +639,9 @@ gcx update
     cargo install gitcortex
 ```
 
-> **`cargo install gitcortex` does not build for current releases.** This is fixed in the next release. Until then use Homebrew, pipx or npm.
+> **`cargo install gitcortex` does not build for 0.7.5, 0.8.0 and 0.8.1.** It is fixed from 0.8.3. Until then use Homebrew, pipx or npm.
 
-> **Upgrading from pre-0.8.0 (schema v15):** After upgrading to `v0.8.0`, run `gcx init` (or `gcx init --editor none` for CLI-only) once per existing repository to rebuild the local graph store under schema v15.
+> **Upgrading from 0.8.1 or earlier:** run `gcx init` (or `gcx init --editor none` for CLI-only) once per existing repository to rebuild its graph. See the [release notes](docs/RELEASE-NOTES-0.8.3.md).
 
 ---
 
@@ -685,7 +685,7 @@ The compact single-dispatch MCP surface is the default for every editor. Run `gc
 
 | Tool                    | Description                                                                                                                                                                |
 | ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `gcx`                   | **Single-dispatch tool**: one schema covers all operations below. Pass `action` + `params` to avoid loading 27 separate schemas per turn. Preferred for token efficiency; the compact server exposes only this tool. |
+| `gcx`                   | **Single-dispatch tool**: one schema covers all operations below. Pass `action` + `params` to avoid loading a separate schema per tool each turn. Preferred for token efficiency; the compact server exposes only this tool. |
 | `lookup_symbol`         | Find all nodes matching a name across the codebase                                                                                                                         |
 | `find_callers`          | All functions that call a given function (backward trace, capped at 25)                                                                                                    |
 | `pre_edit_impact`       | Blast radius check before editing/renaming/removing a function — same response as `find_callers`                                                                          |

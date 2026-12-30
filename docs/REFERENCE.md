@@ -53,7 +53,7 @@ brew install bharath03-a/tap/gitcortex
 
 ### Cargo (source)
 
-> **`cargo install gitcortex` does not build for current releases.** This is fixed in the next release. Until then use Homebrew or npm.
+> **`cargo install gitcortex` does not build for 0.7.5, 0.8.0 and 0.8.1.** It is fixed from 0.8.3. Until then use Homebrew or npm.
 
 ```bash
 cargo install gitcortex
@@ -1091,7 +1091,7 @@ The compact server exposes only this tool. Use it to keep per-turn schema overhe
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `action` | `string` | yes | One of: `lookup_symbol`, `find_callers`, `pre_edit_impact`, `find_callees`, `find_unused_symbols`, `get_subgraph`, `search_code`, `start_tour`, `wiki_symbol`, `trace_path`, `list_definitions`, `symbol_context`, `list_symbols_in_range`, `graph_stats`, `ast_search`, `type_hierarchy`, `find_importers`, `find_type_usages`, `module_dependencies`, `get_call_sites`, `find_god_nodes`, `find_clusters`, `find_cycles`, `health_report` |
+| `action` | `string` | yes | One of: `lookup_symbol`, `find_callers`, `pre_edit_impact`, `find_callees`, `find_unused_symbols`, `get_subgraph`, `search_code`, `start_tour`, `wiki_symbol`, `trace_path`, `list_definitions`, `symbol_context`, `list_symbols_in_range`, `graph_stats`, `ast_search`, `type_hierarchy`, `find_importers`, `find_type_usages`, `module_dependencies`, `get_call_sites`, `find_god_nodes`, `find_clusters`, `find_cycles`, `health_report`, `answer_query`, `plan_query`, `blast_radius`, `review_cross_branch` |
 | `params` | `object` | yes | Same fields as the individual tool for the chosen action |
 
 **Example:**
@@ -1190,25 +1190,14 @@ Find all callers of a function, with optional multi-hop depth.
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
-| `function_name` | `string` | yes | — | Unqualified name of the function |
+| `function_name` | `string` | yes | — | Name, qualified name, or node ID of the function |
 | `depth` | `integer` | no | `1` | Hops to walk up the call graph. Range: 1–5. |
 | `include_inferred` | `boolean` | no | `false` | Also return and traverse name-only callers. When off, see [possible matches](#possible-matches). |
 | `branch` | `string` | no | current | Branch name |
 
-**Returns (depth=1):**
+**Returns:** `{ status, answer, query, branch, depth, risk_level, symbol, candidates, evidence[], possible_matches, coverage, next_action }`. `status` is `ok`, `ambiguous`, or `not_found`; empty or absent values are omitted. Each `evidence` row has `hop`, `symbol`, `qualified_name`, `kind`, `file`, `line`, `signature`, `confidence`, and `is_test`.
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `summary` | `string` | Human-readable summary with risk level |
-| `function` | `string` | Queried function name |
-| `depth` | `integer` | Requested depth |
-| `risk_level` | `string` | `LOW` (0–2 callers), `MEDIUM` (3–10), `HIGH` (11–30), `CRITICAL` (31+) |
-| `total_callers` | `integer` | True caller count (not capped) |
-| `returned` | `integer` | Callers in this response |
-| `truncated` | `boolean` | `true` when more callers exist than returned |
-| `callers` | `array` | Caller node objects (capped at 25) |
-
-**Returns (depth>1):** `hops` array, each hop has `hop`, `total`, `truncated`, `callers`.
+`risk_level` is `LOW`, `MEDIUM`, `HIGH`, or `CRITICAL` by a score that weighs each caller by confidence (extracted 1.0, resolved 0.6, inferred 0.3, hidden name-only matches included), or `UNKNOWN` when the symbol or the index cannot support it.
 
 **Example:**
 
@@ -1242,12 +1231,12 @@ Find all functions that `function_name` calls, tracing forward.
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
-| `function_name` | `string` | yes | — | Starting function name |
+| `function_name` | `string` | yes | — | Name, qualified name, or node ID of the starting function |
 | `depth` | `integer` | no | `1` | Hops to walk forward. Range: 1–5. |
 | `include_inferred` | `boolean` | no | `false` | Also return and traverse name-only callees. When off, see [possible matches](#possible-matches). |
 | `branch` | `string` | no | current | — |
 
-**Returns:** `{ function, depth, hops[] }` where each hop contains `{ hop, callees[] }`.
+**Returns:** `{ status, answer, function, branch, depth, symbol, candidates, hops[], possible_matches, coverage, next_action }`, where `status` is `ok`, `ambiguous`, or `not_found`. Empty or absent values are omitted.
 
 ---
 
@@ -1259,7 +1248,7 @@ Get a 360° view of a symbol in one call.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `name` | `string` | yes | Unqualified symbol name |
+| `name` | `string` | yes | Name, qualified name, or node ID |
 | `include_inferred` | `boolean` | no | Also return name-only relations (default `false`). When off, see [possible matches](#possible-matches). |
 | `branch` | `string` | no | — |
 
@@ -1267,15 +1256,16 @@ Get a 360° view of a symbol in one call.
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `status` | `string` | `Ok`, `Ambiguous`, or `NotFound` |
-| `symbol` | `object \| null` | Resolved symbol (present when `status` is `Ok`) |
-| `candidates` | `array` | Qualified candidates to disambiguate, populated when `status` is `Ambiguous` |
+| `status` | `string` | `ok`, `ambiguous`, or `not_found` |
+| `symbol` | `object \| null` | Resolved symbol (present when `status` is `ok`) |
+| `body` | `string \| null` | Source of a small resolved symbol |
+| `candidates` | `array` | Qualified candidates to disambiguate, populated when `status` is `ambiguous` |
 | `callers` | `array` | Nodes that call this symbol |
 | `callees` | `array` | Nodes this symbol calls |
 | `used_by` | `array` | Nodes that reference this symbol as a type |
 | `coverage` | `object` | `total`, `returned`, `truncated`, `confidence_mix` |
 
-On `Ambiguous`, `callers`/`callees`/`used_by` are empty — resolve to a qualified name via `candidates` and re-query.
+On `ambiguous`, `callers`/`callees`/`used_by` are empty — resolve to a qualified name via `candidates` and re-query.
 
 **Example:**
 
@@ -1372,8 +1362,8 @@ Find the shortest call path between two symbols (up to 6 hops).
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `from` | `string` | yes | Starting function/method name |
-| `to` | `string` | yes | Target function/method name |
+| `from` | `string` | yes | Starting function/method: name, qualified name, or node ID |
+| `to` | `string` | yes | Target function/method: name, qualified name, or node ID |
 | `include_inferred` | `boolean` | no | Also follow name-only calls (default `false`) |
 | `branch` | `string` | no | — |
 
@@ -1444,16 +1434,14 @@ Return the neighbourhood subgraph centred on a seed symbol.
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
-| `seed_name` | `string` | yes | — | Seed symbol name (unqualified) |
+| `seed_name` | `string` | yes | — | Name, qualified name, or node ID of the seed symbol |
 | `depth` | `integer` | no | `1` | Hops to expand (1–5). Depth 2+ on high-degree nodes can return large graphs — raise deliberately. |
 | `direction` | `string` | no | `"both"` | `"in"` (ancestors/callers), `"out"` (descendants/callees), `"both"` |
-| `limit` | `integer` | no | `30` | Max nodes returned (capped at 200). Edges are filtered to the kept node set. |
+| `limit` | `integer` | no | `20` | Max relations returned (capped at 100). |
 | `include_inferred` | `boolean` | no | `false` | Also show and traverse name-only (inferred) edges. When off, nodes reachable only through them are absent; see [possible matches](#possible-matches). |
 | `branch` | `string` | no | current | — |
 
-**Returns:** `{ seed, depth, direction, node_count, edge_count, returned_nodes, returned_edges, truncated, nodes[], edges[] }`.
-
-Each edge: `{ src: id, dst: id, kind }`.
+**Returns:** `{ status, answer, query, branch, depth, direction, symbol, body, candidates, relation_counts, evidence[], possible_matches, coverage, next_action }`. Each `evidence` row has `relation`, `direction`, `symbol`, `qualified_name`, `kind`, `file`, `line`, `confidence`, and `is_test`. Empty or absent values are omitted.
 
 **Example:**
 
