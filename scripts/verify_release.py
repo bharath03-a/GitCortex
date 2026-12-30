@@ -79,6 +79,14 @@ def fetch(url: str, deadline: float = DOWNLOAD_DEADLINE) -> bytes:
     return b"".join(chunks)
 
 
+def require_downloadable(url: str) -> None:
+    request = urllib.request.Request(url, method="HEAD")
+    try:
+        urllib.request.urlopen(request, timeout=HTTP_TIMEOUT).close()
+    except (urllib.error.URLError, OSError) as error:
+        raise CheckFailed(f"HEAD {url} failed: {error}") from error
+
+
 def asset_url(version: str, name: str) -> str:
     return f"https://github.com/{REPO}/releases/download/v{version}/{name}"
 
@@ -98,7 +106,7 @@ def verify_sha256(path: Path, expected: str) -> None:
         )
 
 
-def safe_extract(archive: Path, destination: Path) -> None:
+def safe_extract(archive: Path, destination: Path, symlinks: bool = False) -> None:
     destination.mkdir(parents=True)
     with tarfile.open(archive) as handle:
         for member in handle.getmembers():
@@ -106,7 +114,11 @@ def safe_extract(archive: Path, destination: Path) -> None:
             if (
                 member.name.startswith("/")
                 or ".." in parts
-                or not (member.isfile() or member.isdir())
+                or not (
+                    member.isfile()
+                    or member.isdir()
+                    or (symlinks and member.issym())
+                )
             ):
                 raise CheckFailed(f"unsafe archive member: {member.name}")
         if hasattr(tarfile, "data_filter"):
@@ -249,6 +261,13 @@ def check_all_platforms(version: str) -> str:
     """Platforms this machine cannot run must at least be published."""
     for target in TARGETS.values():
         published_sha256(version, f"gitcortex-{target}.tar.xz")
+    for target in TARGETS.values():
+        require_downloadable(asset_url(version, f"gitcortex-{target}.tar.xz"))
+    umbrella = json.loads(fetch(f"https://registry.npmjs.org/gitcortex/{version}"))
+    pins = umbrella.get("optionalDependencies", {})
+    for name in NPM_PLATFORMS:
+        if pins.get(f"@gitcortex/gcx-{name}") != version:
+            raise CheckFailed(f"npm gitcortex does not pin gcx-{name} to {version}")
     wheels = json.loads(fetch(f"https://pypi.org/pypi/gitcortex/{version}/json"))
     names = [entry["filename"] for entry in wheels["urls"] if not entry["yanked"]]
     for tag in WHEEL_TAGS:
@@ -259,7 +278,17 @@ def check_all_platforms(version: str) -> str:
     return "archives, wheels and npm packages exist for all four platforms"
 
 
+def note_prebuilt_kuzu(run: Run) -> None:
+    if run.args.prebuilt_kuzu:
+        run.report.add(
+            "kuzu-from-source",
+            sandbox.SKIPPED,
+            "--prebuilt-kuzu: the KuzuDB build that users run was not checked",
+        )
+
+
 def published(run: Run) -> None:
+    note_prebuilt_kuzu(run)
     version = run.args.version
     crates_command = [
         "cargo",
@@ -352,17 +381,34 @@ def unregister_siblings(lock: str, names: set[str]) -> str:
     return "[[package]]".join(blocks)
 
 
+def export_head(source: Path, sb: sandbox.Sandbox) -> Path:
+    """The committed tree plus the built viz bundle, outside the user's HOME."""
+    dirty = sb.run(["git", "status", "--porcelain"], source).require().out.strip()
+    if dirty:
+        raise CheckFailed(
+            f"commit or stash first; a tag would not hold: {sandbox.tail(dirty)}"
+        )
+    bundle = source / "crates/gitcortex-viz/dist-viz"
+    index = bundle / "index.html"
+    if not index.is_file() or b"Viz frontend not built" in index.read_bytes():
+        raise CheckFailed("build the viz bundle first: (cd viz && npm run build)")
+    archive = sb.root / "head.tar"
+    sb.run(["git", "archive", "-o", str(archive), "HEAD"], source).require()
+    tree = sb.root / "src"
+    safe_extract(archive, tree, symlinks=True)
+    shutil.copytree(bundle, tree / "crates/gitcortex-viz/dist-viz", dirs_exist_ok=True)
+    return tree
+
+
 def install_packaged(run: Run, source: Path, version: str, sb: sandbox.Sandbox):
     """`cargo package` verifies each crate; then install gcx from those .crate files."""
-    bundle = source / "crates/gitcortex-viz/dist-viz/index.html"
-    if not bundle.is_file() or b"Viz frontend not built" in bundle.read_bytes():
-        raise CheckFailed("build the viz bundle first: (cd viz && npm run build)")
+    tree = export_head(source, sb)
     target = sb.root / "target"
     env = {"CARGO_TARGET_DIR": str(target)}
     with CARGO_LOCK:
         sb.run(
-            ["cargo", "package", "--workspace", "--locked", "--allow-dirty"],
-            source,
+            ["cargo", "package", "--workspace", "--locked"],
+            tree,
             PACKAGE_TIMEOUT,
             **env,
         ).require()
@@ -403,6 +449,7 @@ def candidate(run: Run) -> None:
     source = run.args.source.resolve()
     version = run.args.version or workspace_version(source)
     binary = run.args.gcx.resolve()
+    note_prebuilt_kuzu(run)
 
     def steps(name: str, make) -> None:
         if run.args.only and not any(part in name for part in run.args.only):
@@ -495,7 +542,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
     if args.work_dir:
         args.work_dir.mkdir(parents=True, exist_ok=True)
-    base = Path(tempfile.mkdtemp(prefix="gcxv-", dir=args.work_dir)).resolve()
+    # A short parent keeps the daemon's fallback socket inside the temporary folder.
+    parent = args.work_dir or ("/tmp" if os.path.isdir("/tmp") else None)
+    base = Path(tempfile.mkdtemp(prefix="gcxv-", dir=parent)).resolve()
     report = sandbox.Report()
 
     def interrupted(signum, _frame):

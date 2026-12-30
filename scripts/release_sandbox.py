@@ -34,7 +34,8 @@ DEFAULT_TIMEOUT = 120
 OUTPUT_TAIL = 600
 
 _live_groups: set[int] = set()
-_groups_lock = threading.Lock()
+# Reentrant: the signal handler may interrupt the thread that holds it.
+_groups_lock = threading.RLock()
 
 
 class CheckFailed(Exception):
@@ -181,21 +182,21 @@ def prepare_tools(directory: Path) -> list[Path]:
         if found:
             (directory / name).symlink_to(found)
     (directory / "python3").symlink_to(sys.executable)
-    dirs = [directory]
-    # The real toolchain directory: a temporary HOME hides rustup's settings.
-    rustup = shutil.which("rustup")
-    cargo = shutil.which("cargo")
+    rustup, cargo = shutil.which("rustup"), shutil.which("cargo")
     if rustup:
         found = subprocess.run(
             [rustup, "which", "cargo"], capture_output=True, text=True, timeout=30
         )
-        cargo = found.stdout.strip() if found.returncode == 0 else cargo
-    if cargo and not rustup:
+        if found.returncode != 0:
+            raise CheckFailed(f"rustup which cargo failed: {tail(found.stderr)}")
+        toolchain = Path(found.stdout.strip()).parent
+        if (toolchain / "gcx").exists():
+            raise CheckFailed(f"{toolchain} holds a gcx, so it cannot be on PATH")
+        return [directory, toolchain]
+    if cargo:
         for name in ("cargo", "rustc"):
             (directory / name).symlink_to(shutil.which(name) or cargo)
-    elif cargo:
-        dirs.append(Path(cargo).parent)
-    return dirs
+    return [directory]
 
 
 class Sandbox:
@@ -211,11 +212,16 @@ class Sandbox:
 
     def use_gcx(self, binary: Path) -> Path:
         """Make `binary` the gcx that hooks and workflows find."""
-        link = self.shim / "gcx"
-        if link.is_symlink():
-            link.unlink()
-        link.symlink_to(Path(binary).resolve())
-        return link
+        # Hooks written before 0.8.1 put $HOME/.cargo/bin and /usr/local/bin
+        # ahead of PATH, so the binary must be in the former too.
+        target = Path(binary).resolve()
+        home_bin = Path(self.env["HOME"]) / ".cargo/bin"
+        home_bin.mkdir(parents=True, exist_ok=True)
+        for link in (self.shim / "gcx", home_bin / "gcx"):
+            if link.is_symlink():
+                link.unlink()
+            link.symlink_to(target)
+        return self.shim / "gcx"
 
     def run(
         self,

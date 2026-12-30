@@ -113,8 +113,8 @@ is benchmarked.
 [ ] 9. Watch release.yml and publish.yml (crates.io), both started by the tag
 [ ] 10. Watch publish-npm.yml and publish-pypi.yml (dispatched by release.yml),
         then pass `verify_release.py published --version X.Y.Z` (required)
-[ ] 11. Run: cargo install gitcortex --version X.Y.Z --locked --root <temporary folder>
-        When it works, remove the "does not build" notices for cargo install
+[ ] 11. When its crates.io/install check passes (`cargo install` into a temporary
+        folder), remove the "does not build" notices for cargo install
 [ ] 12. Verify public documentation, install/upgrade and release notes; announce
 ```
 
@@ -185,7 +185,8 @@ python3 scripts/verify_release.py candidate --gcx target/release/gcx
 It runs the user journey (init, commit through the hooks, queries, MCP over
 stdio, viz) with the binary, upgrades stores made by the released 0.7.5 and
 0.8.1 binaries, kills a re-index midway, runs the script of the workflow that
-`gcx init --ci` writes, and installs from the locally packaged crates.
+`gcx init --ci` writes, and packages the crates from `HEAD` (so commit first),
+then installs from those `.crate` files.
 
 Exit code: `0` all passed, `1` a check failed, `2` a check was skipped. Only `0`
 allows the tag. `--json FILE` writes the results; `--only NAME` is for debugging
@@ -194,7 +195,7 @@ and counts every other check as skipped.
 The harness works in a temporary folder with its own HOME, git config and
 package prefixes. It needs network access, and KuzuDB is compiled from source
 unless `--prebuilt-kuzu` passes the `KUZU_*` variables of your shell through.
-Do not use that flag for the release run.
+That flag records a skipped check, so it cannot pass a release.
 
 ---
 

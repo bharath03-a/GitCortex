@@ -100,6 +100,15 @@ class SandboxTests(unittest.TestCase):
             )
         self.assertEqual(env["KUZU_LIBRARY_DIR"], "/k")
 
+    def test_gcx_is_found_first_by_hooks_that_prepend_cargo_bin(self):
+        with tempfile.TemporaryDirectory() as root:
+            sb = sandbox.Sandbox(Path(root), [])
+            binary = Path(root, "built")
+            binary.write_text("")
+            sb.use_gcx(binary)
+            link = Path(sb.env["HOME"], ".cargo/bin/gcx")
+            self.assertEqual(link.resolve(), binary.resolve())
+
     def test_timeout_fails_and_kills_the_process_group(self):
         with tempfile.TemporaryDirectory() as root:
             with self.assertRaisesRegex(sandbox.CheckFailed, "timed out"):

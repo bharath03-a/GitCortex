@@ -81,7 +81,7 @@ class Repo:
 
     def require_ready(self) -> None:
         status = self.gcx("status").require()
-        if not re.search(r"\bready\b", status.out):
+        if not re.search(r"^state:\s+ready\s*$", status.out, re.MULTILINE):
             raise CheckFailed(f"status is not ready: {tail(status.out)}")
 
 
@@ -424,8 +424,11 @@ def upgrade_steps(
         repo = state["repo"]
         repo.write("src/lib.rs", LIB_V2)
         out = repo.commit("commit with the old hooks")
-        if "panicked" in out:
-            raise CheckFailed(f"hook panics on the old store: {tail(out)}")
+        hook = repo.gcx("hook")
+        if hook.code < 0 or "panicked" in out + hook.out:
+            raise CheckFailed(
+                f"hook crashes on the old store (exit {hook.code}): {tail(hook.out)}"
+            )
         return "a commit still succeeds before re-running init"
 
     def reinit() -> str:
@@ -490,20 +493,33 @@ def interrupted_steps(sb: Sandbox) -> list[tuple[str, object]]:
             )
         deadline = time.monotonic() + INIT_TIMEOUT
         try:
-            # gcx marks the branch `.dirty` just before it rewrites the graph.
-            while not any(home.rglob("*.dirty")):
+            # `.mutating` exists exactly while gcx rewrites the graph tables.
+            while not any(home.rglob("*.mutating")):
                 if process.poll() is not None or time.monotonic() > deadline:
                     raise CheckFailed(
                         "could not interrupt: the re-index was never seen writing"
                     )
                 time.sleep(0.002)
             process.send_signal(signal.SIGKILL)
-            process.wait(timeout=30)
         finally:
             kill_group(process.pid)
+            process.wait(timeout=30)
         if process.returncode != -signal.SIGKILL:
             raise CheckFailed("could not interrupt: the re-index finished first")
         return "killed gcx hook while it was writing the graph"
+
+    def fails_closed() -> str:
+        """A half-written graph must be refused or be complete, never partial."""
+        repo = state["repo"]
+        for index in (0, INTERRUPT_FILES - 1):
+            query = repo.gcx("query", "lookup-symbol", f"f_{index}_0")
+            if query.code != 0 and "gcx init" not in query.out:
+                raise CheckFailed(f"query fails without advice: {tail(query.out)}")
+            if query.code == 0 and f"src/m{index}.rs" not in query.out:
+                raise CheckFailed(
+                    f"query succeeds but lacks f_{index}_0: {tail(query.out)}"
+                )
+        return "queries after the kill are complete or name gcx init"
 
     def recovers() -> str:
         """Ordinary use only: a commit and an editor session, never `gcx init`."""
@@ -526,7 +542,12 @@ def interrupted_steps(sb: Sandbox) -> list[tuple[str, object]]:
             ) from error
         return "next commit and MCP session repaired the graph without gcx init"
 
-    return [("prepare", prepare), ("interrupt", interrupt), ("recovery", recovers)]
+    return [
+        ("prepare", prepare),
+        ("interrupt", interrupt),
+        ("fails-closed", fails_closed),
+        ("recovery", recovers),
+    ]
 
 
 # ── the workflow that `gcx init --ci` writes ─────────────────────────────────
@@ -569,7 +590,9 @@ def workflow_analysis_script(
         )
     if "${{" in script:
         raise CheckFailed("the workflow script uses an expression the harness lacks")
-    return script.replace("/tmp/blast-radius.md", report_path)
+    if "/tmp/blast-radius.md" not in script:
+        raise CheckFailed("the workflow report path changed; update the harness")
+    return script.replace("/tmp/blast-radius.md", shlex.quote(report_path))
 
 
 def generate_workflow(sb: Sandbox) -> str:
@@ -599,6 +622,7 @@ def check_workflow_script(sb: Sandbox) -> str:
     script = workflow_analysis_script(workflow, base, head, str(report))
     sb.run(["bash", "-c", script], checkout, INIT_TIMEOUT).require()
     text = report.read_text() if report.is_file() else ""
-    if "leaf_helper" not in text:
-        raise CheckFailed(f"the report does not name leaf_helper: {tail(text)!r}")
-    return "report names the changed function"
+    for expected in ("leaf_helper", "entry_caller"):
+        if expected not in text:
+            raise CheckFailed(f"the report lacks {expected}: {tail(text)!r}")
+    return "report names the changed function and its caller"
