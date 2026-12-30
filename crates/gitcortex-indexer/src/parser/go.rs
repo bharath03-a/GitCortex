@@ -11,7 +11,7 @@ use gitcortex_core::{
 };
 use tree_sitter::{Node as TsNode, Parser};
 
-use super::{capture_definition, LanguageParser, OwnedMethods, ParseResult};
+use super::{capture_definition, nesting::with_stack, LanguageParser, OwnedMethods, ParseResult};
 
 /// Import path no `go.mod` can settle: the indexer reduces calls through it to a
 /// name-only match.
@@ -56,25 +56,27 @@ impl LanguageParser for GoParser {
                 message: "tree-sitter returned no parse tree".into(),
             })?;
 
-        let mut visitor = FileVisitor::new(path, source, tree.root_node());
-        visitor.collect_names(tree.root_node());
-        // Imports first: package-qualified calls need the alias map.
-        visitor.collect_imports(tree.root_node());
-        visitor.visit_source_file(tree.root_node());
-        visitor.resolve_receiver_calls();
-        visitor.collect_interface_assertions(tree.root_node());
+        with_stack(path, tree.root_node(), || {
+            let mut visitor = FileVisitor::new(path, source, tree.root_node());
+            visitor.collect_names(tree.root_node());
+            // Imports first: package-qualified calls need the alias map.
+            visitor.collect_imports(tree.root_node());
+            visitor.visit_source_file(tree.root_node());
+            visitor.resolve_receiver_calls();
+            visitor.collect_interface_assertions(tree.root_node());
 
-        Ok(ParseResult {
-            nodes: visitor.nodes,
-            edges: visitor.edges,
-            deferred_calls: visitor.deferred_calls,
-            deferred_uses: visitor.deferred_uses,
-            deferred_implements: visitor.deferred_implements,
-            deferred_imports: visitor.deferred_imports,
-            deferred_inherits: visitor.deferred_inherits,
-            deferred_throws: Vec::new(),
-            deferred_annotated: Vec::new(),
-            deferred_doc_refs: Vec::new(),
+            ParseResult {
+                nodes: visitor.nodes,
+                edges: visitor.edges,
+                deferred_calls: visitor.deferred_calls,
+                deferred_uses: visitor.deferred_uses,
+                deferred_implements: visitor.deferred_implements,
+                deferred_imports: visitor.deferred_imports,
+                deferred_inherits: visitor.deferred_inherits,
+                deferred_throws: Vec::new(),
+                deferred_annotated: Vec::new(),
+                deferred_doc_refs: Vec::new(),
+            }
         })
     }
 }

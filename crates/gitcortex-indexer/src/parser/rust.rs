@@ -11,7 +11,7 @@ use gitcortex_core::{
 };
 use tree_sitter::{Node as TsNode, Parser};
 
-use super::{capture_definition, LanguageParser, ParseResult};
+use super::{capture_definition, nesting::with_stack, LanguageParser, ParseResult};
 
 // ── Public parser ─────────────────────────────────────────────────────────────
 
@@ -54,31 +54,33 @@ impl LanguageParser for RustParser {
                 message: "tree-sitter returned no parse tree".into(),
             })?;
 
-        let mut visitor = FileVisitor::new(path, source);
-        let root_scope = visitor.file_scope.clone();
-        // Pass 1 — pre-allocate NodeIds for all named items so forward
-        // references (impl blocks, call sites) can resolve correctly.
-        visitor.collect_names(tree.root_node(), &root_scope);
-        // Pass 2 — collect use declarations before walking function bodies so
-        // imported calls carry their module qualifiers.
-        visitor.collect_imports(tree.root_node());
-        visitor.current_imports =
-            visitor.collect_scope_imports(tree.root_node(), &root_scope, None);
-        visitor.mod_scope = root_scope.clone();
-        // Pass 3 — full walk: create nodes and edges.
-        visitor.visit_items(tree.root_node(), &root_scope, None);
+        with_stack(path, tree.root_node(), || {
+            let mut visitor = FileVisitor::new(path, source);
+            let root_scope = visitor.file_scope.clone();
+            // Pass 1 — pre-allocate NodeIds for all named items so forward
+            // references (impl blocks, call sites) can resolve correctly.
+            visitor.collect_names(tree.root_node(), &root_scope);
+            // Pass 2 — collect use declarations before walking function bodies so
+            // imported calls carry their module qualifiers.
+            visitor.collect_imports(tree.root_node());
+            visitor.current_imports =
+                visitor.collect_scope_imports(tree.root_node(), &root_scope, None);
+            visitor.mod_scope = root_scope.clone();
+            // Pass 3 — full walk: create nodes and edges.
+            visitor.visit_items(tree.root_node(), &root_scope, None);
 
-        Ok(ParseResult {
-            nodes: visitor.nodes,
-            edges: visitor.edges,
-            deferred_calls: visitor.deferred_calls,
-            deferred_uses: visitor.deferred_uses,
-            deferred_implements: visitor.deferred_implements,
-            deferred_imports: visitor.deferred_imports,
-            deferred_inherits: Vec::new(),
-            deferred_throws: Vec::new(),
-            deferred_annotated: visitor.deferred_annotated,
-            deferred_doc_refs: Vec::new(),
+            ParseResult {
+                nodes: visitor.nodes,
+                edges: visitor.edges,
+                deferred_calls: visitor.deferred_calls,
+                deferred_uses: visitor.deferred_uses,
+                deferred_implements: visitor.deferred_implements,
+                deferred_imports: visitor.deferred_imports,
+                deferred_inherits: Vec::new(),
+                deferred_throws: Vec::new(),
+                deferred_annotated: visitor.deferred_annotated,
+                deferred_doc_refs: Vec::new(),
+            }
         })
     }
 }
@@ -265,35 +267,14 @@ impl<'src> FileVisitor<'src> {
     /// `node` as siblings. Returns simple attribute names like `"derive"`,
     /// `"tokio::main"`, `"test"`.
     fn collect_attributes(&self, node: TsNode<'_>) -> Vec<String> {
-        let mut attrs = Vec::new();
-        let mut cursor = node.walk();
         // Attributes are not children of the item node in tree-sitter-rust;
         // they are preceding named siblings at the same level.
-        // Walk the parent's children to find attribute_item nodes that
-        // immediately precede this node.
-        let Some(parent) = node.parent() else {
-            return attrs;
-        };
-        let mut found = false;
-        let mut pending: Vec<String> = Vec::new();
-        for sibling in parent.named_children(&mut cursor) {
-            if sibling.id() == node.id() {
-                found = true;
-                break;
-            }
-            if sibling.kind() == "attribute_item" {
-                if let Some(attr_name) = self.extract_attribute_name(sibling) {
-                    pending.push(attr_name);
-                }
-            } else {
-                // Non-attribute sibling resets the run of attributes preceding
-                // this node (attributes must be contiguous just before the item).
-                pending.clear();
-            }
-        }
-        if found {
-            attrs.extend(pending);
-        }
+        let mut attrs: Vec<String> =
+            std::iter::successors(node.prev_named_sibling(), TsNode::prev_named_sibling)
+                .take_while(|sibling| sibling.kind() == "attribute_item")
+                .filter_map(|sibling| self.extract_attribute_name(sibling))
+                .collect();
+        attrs.reverse();
         attrs
     }
 
