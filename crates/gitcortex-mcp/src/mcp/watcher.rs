@@ -1088,14 +1088,41 @@ pub(crate) fn reconcile_disk(
     revision: &AtomicU64,
     snapshots: &mut HashMap<PathBuf, Option<String>>,
 ) -> anyhow::Result<()> {
-    let list_damaged = store
-        .lock()
-        .map_err(|_| anyhow::anyhow!("store mutex poisoned"))?
-        .unindexed_files(branch)
-        .is_err();
-    if list_damaged {
+    let (interrupted, list_damaged) = {
+        let store = store
+            .lock()
+            .map_err(|_| anyhow::anyhow!("store mutex poisoned"))?;
+        (
+            store.mutation_interrupted(branch)?,
+            store.unindexed_files(branch).is_err(),
+        )
+    };
+    if interrupted || list_damaged {
         // Only a full run knows again which files are missing.
         sync_commit(root, store, branch, head, true, snapshots)?;
+    }
+    let same_rules = || {
+        super::ignore_rules::rules_hash(root)
+            .and_then(|rules| super::ignore_rules::indexed_rules_match(root, branch, &rules))
+            .unwrap_or(false)
+    };
+    if interrupted && same_rules() {
+        // The rebuild has just read every tracked file under these rules.
+        let paths: Vec<_> = super::readiness::changed_sources(root)?
+            .into_iter()
+            .map(|path| root.join(path))
+            .collect();
+        return apply_disk_batch_inner(
+            root,
+            store,
+            branch,
+            head,
+            &paths,
+            revision,
+            snapshots,
+            BatchMode::Incremental,
+            None,
+        );
     }
     let (indexed, unindexed) = {
         let store = store
@@ -1333,7 +1360,7 @@ fn apply_disk_batch_inner(
                     Err(_) => false,
                 }
             });
-        if rules_settled && all_changed_indexed {
+        if rules_settled && clean_rules_synced && all_changed_indexed {
             let files: std::collections::BTreeMap<PathBuf, Option<String>> = snapshots
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone()))
@@ -1368,18 +1395,18 @@ pub(crate) fn sync_commit(
     let mut store = store
         .lock()
         .map_err(|_| anyhow::anyhow!("store mutex poisoned"))?;
-    store.check_graph_readable(branch)?;
+    let interrupted = store.claim_repair(branch)?;
     let last = store.last_indexed_sha(branch)?;
     let rules_mismatch = rules_before.as_ref().is_none_or(|rules| {
         !super::ignore_rules::indexed_rules_match(root, branch, rules).unwrap_or(false)
     });
     let retries = super::unindexed::retries(&*store, branch).ok();
-    let from_scratch = rules_mismatch || retries.is_none();
+    let from_scratch = interrupted || rules_mismatch || retries.is_none();
     let base = if from_scratch { None } else { last.as_deref() };
     let (mut diff, indexed_head) = IncrementalIndexer::new(root)?
         .with_retries(retries.unwrap_or_default())
         .run(base)?;
-    if from_scratch {
+    if from_scratch && !interrupted {
         diff.removed_files.extend(
             store
                 .list_all_nodes(branch)?
@@ -1395,17 +1422,15 @@ pub(crate) fn sync_commit(
     super::readiness::remove_overlay_checkpoint(root, branch)?;
     store.bump_mutation_epoch(branch)?;
     store.set_working_tree_dirty(branch, true)?;
-    store.apply_diff(branch, &diff)?;
+    if interrupted {
+        store.rebuild_interrupted_graph(branch, &diff)?;
+    } else {
+        store.apply_diff(branch, &diff)?;
+    }
     if base.is_none() {
         store.set_index_derivation_version(branch, gitcortex_indexer::INDEX_DERIVATION_VERSION)?;
     }
-    if let Some(rules) = rules_before.as_ref() {
-        if super::ignore_rules::rules_hash(root).ok() == rules_before
-            && !super::ignore_rules::rules_modified(root, head).unwrap_or(true)
-        {
-            super::ignore_rules::persist_indexed_rules(root, branch, rules.as_deref())?;
-        }
-    }
+    super::ignore_rules::record_run_rules(root, branch, rules_before.as_ref())?;
     super::unindexed::record(&mut *store, branch, &diff, base.is_none())?;
     for file in diff.unindexed_files.iter().filter(|file| file.retry) {
         snapshots.remove(&file.path);
@@ -1600,6 +1625,91 @@ mod tests {
         assert_eq!(check(&mut store), None, "rules changed");
         std::fs::remove_file(&rules).expect("remove");
         assert_eq!(check(&mut store), None, "rules removed");
+    }
+
+    #[test]
+    fn rules_restored_during_a_repair_do_not_certify_its_graph() {
+        rules_restored_during_a_repair(false);
+        rules_restored_during_a_repair(true);
+    }
+
+    fn rules_restored_during_a_repair(uncommitted: bool) {
+        use crate::mcp::test_support::{commit_file, lock_stores, TempRepo};
+        let _guard = lock_stores();
+        let repo = TempRepo::init();
+        let root = repo.path();
+        std::fs::create_dir_all(root.join(".gitcortex")).expect("mkdir");
+        commit_file(root, ".gitcortex/ignore", "ignored.rs\n", "rules");
+        commit_file(root, "ignored.rs", "pub fn ignored() {}\n", "ignored");
+        let head = commit_file(root, "kept.rs", "pub fn kept() {}\n", "kept");
+        let mut store = KuzuGraphStore::open(root).expect("store");
+        let revision = AtomicU64::new(0);
+        assert!(clean_startup(root, &mut store, "main", &head, &revision).is_some());
+        let marker = gitcortex_store::branch::mutation_marker_path(store.repo_id(), "main");
+        std::fs::write(marker, "").expect("interrupt");
+
+        let store = Arc::new(Mutex::new(store));
+        let state = || {
+            let store = store.lock().expect("store");
+            let kept = store.lookup_symbol("main", "kept", false).expect("kept");
+            let state = super::super::readiness::inspect(root, &*store, "main").state;
+            (!kept.is_empty(), state)
+        };
+        let mut snapshots = HashMap::new();
+        let rules = root.join(".gitcortex/ignore");
+        let mut edits = Vec::new();
+        if uncommitted {
+            edits.push(root.join("extra.rs"));
+            std::fs::write(&edits[0], "pub fn extra() {}\n").expect("extra");
+        }
+        std::fs::write(&rules, "kept.rs\n").expect("edit");
+        sync_commit(root, &store, "main", &head, true, &mut snapshots).expect("repair");
+        std::fs::write(&rules, "ignored.rs\n").expect("restore");
+        apply_disk_batch(
+            root,
+            &store,
+            "main",
+            &head,
+            &edits,
+            &revision,
+            &mut snapshots,
+        )
+        .expect("batch");
+        assert!(!state().0);
+        assert_ne!(state().1, "ready");
+
+        reconcile_disk(root, &store, "main", &head, &revision, &mut snapshots).expect("reconcile");
+        assert_eq!(state(), (true, "ready"));
+    }
+
+    #[test]
+    fn a_reconcile_does_not_fail_on_unreadable_rules() {
+        use crate::mcp::test_support::{commit_file, lock_stores, TempRepo};
+        let _guard = lock_stores();
+        let repo = TempRepo::init();
+        let root = repo.path();
+        let head = commit_file(root, "a.rs", "pub fn a() {}\n", "a");
+        std::fs::create_dir_all(root.join(".gitcortex/ignore")).expect("directory");
+        assert!(super::super::ignore_rules::rules_hash(root).is_err());
+        let store = KuzuGraphStore::open(root).expect("store");
+        let marker = gitcortex_store::branch::mutation_marker_path(store.repo_id(), "main");
+        let store = Arc::new(Mutex::new(store));
+        let revision = AtomicU64::new(0);
+        for interrupted in [false, true] {
+            if interrupted {
+                std::fs::write(&marker, "").expect("interrupt");
+            }
+            let mut snapshots = HashMap::new();
+            reconcile_disk(root, &store, "main", &head, &revision, &mut snapshots)
+                .expect("reconcile");
+            let store = store.lock().expect("store");
+            assert!(!store
+                .lookup_symbol("main", "a", false)
+                .expect("a")
+                .is_empty());
+            let state = super::super::readiness::inspect(root, &*store, "main").state;
+            assert_eq!(state, "unverified");
+        }
     }
 
     #[test]

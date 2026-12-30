@@ -849,6 +849,18 @@ mod tests {
 
         std::fs::create_dir_all(repo.path().join(".gitcortex")).expect("mkdir");
         std::fs::write(repo.path().join(".gitcortex/ignore"), "ignored.rs\n").expect("ignore");
+        // The watcher answers a rule change with a reconcile, before any batch.
+        let revision = std::sync::atomic::AtomicU64::new(0);
+        let mut snapshots = HashMap::new();
+        crate::mcp::watcher::reconcile_disk(
+            repo.path(),
+            &store,
+            "main",
+            &sha,
+            &revision,
+            &mut snapshots,
+        )
+        .expect("reconcile");
         std::fs::write(repo.path().join("ignored.rs"), "pub fn skipped() {}\n").expect("ignored");
         std::fs::write(repo.path().join("notes.txt"), "unsupported\n").expect("unsupported");
         std::fs::write(repo.path().join("a.rs"), "pub fn edited() {}\n").expect("edit");
@@ -857,8 +869,6 @@ mod tests {
         assert_eq!(before.state, "unverified");
         assert!(!before.working_tree_verified);
 
-        let revision = std::sync::atomic::AtomicU64::new(0);
-        let mut snapshots = HashMap::new();
         crate::mcp::watcher::apply_disk_batch(
             repo.path(),
             &store,

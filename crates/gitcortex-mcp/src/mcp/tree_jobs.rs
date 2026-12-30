@@ -2,10 +2,7 @@
 use super::helpers::detect_current_branch;
 use gitcortex_core::{graph::GraphDiff, store::GraphStore};
 use gitcortex_indexer::IncrementalIndexer;
-use gitcortex_store::{
-    branch::{interrupted_mutation_action, sanitize},
-    kuzu::KuzuGraphStore,
-};
+use gitcortex_store::{branch::sanitize, kuzu::KuzuGraphStore};
 use std::{
     collections::{BTreeSet, HashMap},
     path::{Path, PathBuf},
@@ -123,12 +120,9 @@ fn begin_tree_apply(
     store: &mut dyn GraphStore,
     key: &str,
     sha: String,
-    allow_recovery: bool,
+    explicit: bool,
 ) -> anyhow::Result<TreeApply> {
     let interrupted = store.mutation_interrupted(key)?;
-    if interrupted && !allow_recovery {
-        anyhow::bail!("{}", interrupted_mutation_action(key));
-    }
     let dirty = store.working_tree_dirty(key)?;
     let current = gitcortex_indexer::is_derivation_current(store.index_derivation_version(key)?);
     let previous = store.last_indexed_sha(key)?;
@@ -141,7 +135,7 @@ fn begin_tree_apply(
     // long list of missing files.
     let retries = super::unindexed::retries(store, key)
         .ok()
-        .filter(|files| !allow_recovery || files.is_empty());
+        .filter(|files| !explicit || files.is_empty());
     let baseline = previous
         .clone()
         .filter(|_| !interrupted && !dirty && current && same_rules && retries.is_some());
@@ -237,6 +231,7 @@ fn apply_tree_index_shared<G>(
         if checkout_owns_key(root, key)? {
             return Ok(None);
         }
+        store.claim_repair(key)?;
         let plan = begin_tree_apply(root, &mut *store, key, sha, false)?;
         // A checked-out key's overlay belongs to the watcher.
         super::readiness::remove_overlay_checkpoint(root, key)?;
@@ -248,10 +243,10 @@ fn apply_tree_index_shared<G>(
     if checkout_owns_key(root, key)?
         || store.last_indexed_sha(key)? != plan.previous
         || store.mutation_epoch(key)? != plan.epoch
+        || store.mutation_interrupted(key)? != plan.interrupted
     {
         return Ok(None);
     }
-    store.check_graph_readable(key)?;
     finish_tree_apply(root, &mut *store, key, plan, diff).map(Some)
 }
 
