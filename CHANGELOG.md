@@ -9,6 +9,9 @@ are tag dates.
 
 ## [Unreleased]
 
+### Upgrade note
+Update every `gcx` on the machine (Cargo, npm, PyPI, Homebrew) and restart running `gcx serve` daemons and editor MCP sessions. gcx 0.8.1 and earlier can open the same stores but do not know the new list of files that could not be indexed, so they can report an incomplete graph as `ready` (GCX-8).
+
 ### Changed
 - **`get_subgraph` hides inferred edges by default:** name-only (inferred) edges are no longer shown or traversed, so symbols reachable only through them are absent. Pass `include_inferred` (MCP) or `--include-inferred` (CLI) to restore them; the hidden count is reported in `coverage.confidence_mix.inferred_omitted` and `next_action`.
 
