@@ -164,15 +164,21 @@ struct Way {
 }
 
 impl Way {
-    /// The names of `path`, which is below `top`.
+    /// `path` itself, and its other names if it is below this folder.
     fn names(&self, path: &Path) -> Vec<PathBuf> {
-        let inner = path.strip_prefix(&self.top).ok();
-        inner
-            .filter(|_| self.named != self.top)
-            .map(|inner| tidy(&self.named.join(inner)))
-            .into_iter()
-            .chain([path.to_path_buf()])
-            .collect()
+        let renamed = |from: &Path, to: &Path| {
+            let inner = path.strip_prefix(from).ok()?;
+            Some(tidy(&to.join(inner)))
+        };
+        [
+            renamed(&self.top, &self.named),
+            renamed(&self.named, &self.top),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|other| other != path)
+        .chain([path.to_path_buf()])
+        .collect()
     }
 }
 
@@ -199,7 +205,7 @@ impl Search {
         let is_named = matches!(folder, Folder::Named(_));
         let way = Way {
             device: id.filter(|_| !is_named).map(|(device, _)| device),
-            left_out: if cfg!(target_os = "macos") && !is_named {
+            left_out: if cfg!(target_os = "macos") && matches!(folder, Folder::Home(_)) {
                 DATA_OF_OTHER_APPS.map(|dir| top.join(dir)).into()
             } else {
                 Vec::new()
@@ -293,7 +299,7 @@ impl Search {
                 listing.found.extend(self.compare(&path, way));
                 if let Ok(target) = fs::read_link(&path) {
                     let target = tidy(&dir.join(target));
-                    listing.found.extend(self.result.compare(&target));
+                    listing.found.extend(self.compare(&target, way));
                 }
             }
         }
@@ -495,6 +501,31 @@ mod tests {
     }
 
     #[test]
+    fn the_target_of_a_link_is_known_by_all_its_names() {
+        let case = Case::new();
+        let real = case.folder("real");
+        let alias = case.folder("").join("alias");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        // Nothing is there, so only the links lead to these names.
+        std::os::unix::fs::symlink("one", real.join("relative")).unwrap();
+        std::os::unix::fs::symlink(alias.join("two"), real.join("absolute")).unwrap();
+        let names = ["one", "two"].map(|name| [real.join(name), alias.join(name)]);
+        let paths: Vec<_> = names.iter().flatten().map(PathBuf::as_path).collect();
+        let (hits, _) = search(&paths, &named(std::slice::from_ref(&alias)));
+        assert_eq!(hits, [true; 4]);
+
+        // The link that is searched can be inside its own target.
+        let inside = real.join("inside");
+        std::os::unix::fs::symlink(&real, &inside).unwrap();
+        std::os::unix::fs::symlink(inside.join("three"), real.join("to-three")).unwrap();
+        let (hits, _) = search(
+            &[&real.join("three")],
+            &named(std::slice::from_ref(&inside)),
+        );
+        assert_eq!(hits, [true]);
+    }
+
+    #[test]
     fn worktrees_elsewhere_are_found_through_their_repository() {
         let case = Case::new();
         let main = case.folder("home/main");
@@ -557,6 +588,8 @@ mod tests {
         let repo = case.folder("home/Library/Containers/app/repo");
         let apps = home.join("Library/Containers");
         assert_eq!(search(&[&repo], &[Folder::Home(home.clone())]).0, [false]);
+        let (hits, _) = search(&[&repo], &[Folder::Temporary(home.clone())]);
+        assert_eq!(hits, [true]);
         for folders in [[home.clone(), apps.clone()], [apps, home]] {
             let (hits, found) = search(&[&repo], &named(&folders));
             assert_eq!(hits, [true]);

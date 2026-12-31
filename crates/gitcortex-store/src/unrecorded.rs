@@ -163,6 +163,14 @@ pub fn write_offer(root: &Path, plan: &PrunePlan) -> Result<()> {
     branch::write_atomic(&offer_path(root), offer.as_bytes())
 }
 
+/// After this, `--apply` deletes nothing until another preview was shown.
+pub fn cancel_offer(root: &Path) -> Result<()> {
+    match fs::remove_file(offer_path(root)) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.into()),
+        _ => Ok(()),
+    }
+}
+
 /// The stores that the last preview offered, and forget them, so that each preview
 /// counts for one deletion. Empty if that preview was too long ago.
 pub fn take_offer(root: &Path) -> Result<HashSet<String>> {
@@ -172,6 +180,7 @@ pub fn take_offer(root: &Path) -> Result<HashSet<String>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(HashSet::new()),
         Err(error) => return Err(error.into()),
     };
+    // Fails if another run took it at the same time.
     fs::remove_file(&path)?;
     let mut lines = offer.lines();
     let is_recent = lines

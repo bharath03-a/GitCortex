@@ -1,9 +1,12 @@
+#![cfg(unix)]
 mod common;
 
 use common::{message, Fixture};
 use std::{
     fs,
+    io::{BufRead, BufReader},
     path::{Path, PathBuf},
+    process::{Command, Stdio},
     time::{Duration, SystemTime},
 };
 
@@ -125,4 +128,71 @@ fn unknown_older_than_also_keeps_stores_of_checkouts() {
         let output = f.run(&[&["storage", "prune"], refused].concat());
         assert!(!output.status.success(), "{}", message(&output));
     }
+}
+
+#[test]
+fn a_preview_that_does_not_finish_cancels_the_one_before() {
+    let f = Fixture::new();
+    let checkout = f.home.path().join("gone");
+    let store = copy_repo(&f, &checkout);
+    fs::remove_dir_all(&checkout).unwrap();
+    let prune = ["storage", "prune", "--unrecorded"];
+    let with = |more: &[&str]| f.run(&[&prune[..], more].concat());
+    let preview = || {
+        let output = with(&[]);
+        assert!(output.status.success(), "{}", message(&output));
+        assert!(message(&output).contains("Re-run with `--apply`"));
+    };
+    let apply_deletes_nothing = || {
+        let output = with(&["--apply"]);
+        assert!(output.status.success(), "{}", message(&output));
+        assert!(store.exists(), "{}", message(&output));
+    };
+
+    for fails in [["--search", "/no/such/folder"], ["--keep", "typo"]] {
+        preview();
+        assert!(!with(&fails).status.success());
+        apply_deletes_nothing();
+    }
+
+    preview();
+    // Reading this pipe never ends, so the preview stops in its search. It is not in
+    // a temporary folder, because other tests search those.
+    let folder = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let admin = folder.path().join("repo/.git/worktrees/one");
+    fs::create_dir_all(&admin).unwrap();
+    let pipe = admin.join("gitdir");
+    assert!(Command::new("mkfifo")
+        .arg(&pipe)
+        .status()
+        .unwrap()
+        .success());
+    let mut child = Command::new(common::GCX)
+        .args(prune)
+        .arg("--search")
+        .arg(folder.path())
+        .env("GCX_STORE_PATH", f.data.path())
+        .env("HOME", f.home.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stderr.as_mut().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let still_runs = child.try_wait().unwrap().is_none();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(
+        still_runs && line.contains("Looking for the checkouts"),
+        "{line}"
+    );
+    fs::remove_file(&pipe).unwrap();
+    apply_deletes_nothing();
+
+    preview();
+    assert!(with(&["--apply"]).status.success());
+    assert!(!store.exists());
 }

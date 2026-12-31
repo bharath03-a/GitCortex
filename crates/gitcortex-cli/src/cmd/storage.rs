@@ -7,7 +7,7 @@ use gitcortex_store::{
     branch,
     kuzu::{CompactReport, KuzuGraphStore, ReclaimOutcome, ReclaimSkip},
     lifecycle::{empty_trash, trash_bytes},
-    unrecorded::{take_offer, write_offer, UNUSED_DAYS},
+    unrecorded::{cancel_offer, take_offer, write_offer, UNUSED_DAYS},
     usage::{
         apply_prune, inspect_repo_dir, plan_prune, scan_store_root, PrunePolicy, RepoStatus,
         RepoUsage,
@@ -224,6 +224,10 @@ fn run_prune(
     apply: bool,
 ) -> Result<()> {
     let root = branch::data_root();
+    if unused_days.is_some() && !apply {
+        // First, because the search can fail or be interrupted.
+        cancel_offer(&root)?;
+    }
     let policy = if !orphaned && !backups && unused_days.is_none() {
         PrunePolicy::default()
     } else {
@@ -237,14 +241,15 @@ fn run_prune(
     };
 
     let plan = plan_prune(&root, &policy)?.keeping(keep)?;
-    let plan = match (&policy.unrecorded, apply) {
-        (Some(_), true) => plan.only_offered(&take_offer(&root)?),
-        (Some(_), false) => {
-            take_offer(&root)?;
-            plan
-        }
-        _ => plan,
+    let plan = if policy.unrecorded.is_some() && apply {
+        plan.only_offered(&take_offer(&root)?)
+    } else {
+        plan
     };
+    if policy.unrecorded.is_some() && !apply {
+        // Another preview can have finished during the search.
+        cancel_offer(&root)?;
+    }
     let trash = trash_bytes(&root);
     if apply {
         match empty_trash(&root) {
