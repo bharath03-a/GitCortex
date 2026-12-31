@@ -219,7 +219,7 @@ impl<'src> FileVisitor<'src> {
             parent_glob_safe_in_body: false,
             local_names: HashSet::new(),
             self_calls: SelfCalls::default(),
-            receivers: Receivers::default(),
+            receivers: Receivers::new(source),
             impl_scope: None,
             self_caller: None,
             deferred_calls: Vec::new(),
@@ -930,6 +930,11 @@ impl<'src> FileVisitor<'src> {
             let mut cursor = body.walk();
             let children: Vec<TsNode<'_>> = body.named_children(&mut cursor).collect();
             let mut impl_scope = scope.to_vec();
+            for child in &children {
+                if child.kind() == "function_item" {
+                    self.declare_method(&type_name, *child);
+                }
+            }
             impl_scope.push(type_name);
             if node.child_by_field_name("trait").is_some() {
                 self.self_calls.trait_body(body, self.source);

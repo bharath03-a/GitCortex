@@ -448,3 +448,113 @@ fn long_type_paths_are_not_repeated_at_each_call() {
         50
     );
 }
+
+/// `src/lib.rs` and `src/main.rs` are two crates: `crate::` in one never names
+/// an item of the other, and a third file may belong to either.
+#[test]
+fn a_type_of_the_other_crate_root_is_never_the_receiver() {
+    const LIB: &str = "pub struct Config; impl Config { pub fn m(&self) {} }";
+    const TR: &str = "pub trait Tr { fn m(&self) {} }";
+    const INNER: &str = "pub struct I; impl I { pub fn m(&self) {} }";
+    let cases: [&[(&str, &str)]; 6] = [
+        &[
+            ("src/lib.rs", LIB),
+            ("src/tr.rs", TR),
+            (
+                "src/main.rs",
+                "mod tr; use tr::Tr; struct Config; impl Tr for Config {}\nfn run(c: &Config) { c.m(); }",
+            ),
+        ],
+        &[
+            ("src/main.rs", LIB),
+            ("src/tr.rs", TR),
+            (
+                "src/lib.rs",
+                "mod tr; use tr::Tr; struct Config; impl Tr for Config {}\nfn run(c: &Config) { c.m(); }",
+            ),
+        ],
+        &[
+            ("src/lib.rs", LIB),
+            ("src/inner.rs", INNER),
+            (
+                "src/main.rs",
+                "mod inner; use inner::I; struct Config(I);\n\
+                 impl std::ops::Deref for Config { type Target = I; fn deref(&self) -> &I { &self.0 } }\n\
+                 fn run(c: &Config) { c.m(); }",
+            ),
+        ],
+        &[
+            ("src/lib.rs", "pub mod cfg;"),
+            ("src/cfg.rs", LIB),
+            (
+                "src/main.rs",
+                "mod cfg { pub struct Config(u8); }\nfn run(c: &cfg::Config) { c.m(); }",
+            ),
+        ],
+        &[
+            ("src/lib.rs", LIB),
+            ("src/main.rs", "mod app; pub struct Config;"),
+            (
+                "src/app.rs",
+                "use crate::Config;\nfn run(c: &Config) { c.m(); }",
+            ),
+        ],
+        &[
+            ("d/Cargo.toml", "[package]\nname = \"d\"\n"),
+            ("d/src/lib.rs", "pub mod inner; pub use inner::*;"),
+            ("d/src/inner.rs", "pub struct Config(u8);"),
+            ("d/src/main.rs", LIB),
+            (
+                "p/Cargo.toml",
+                "[package]\nname = \"p\"\n[dependencies]\nd = { path = \"../d\" }\n",
+            ),
+            (
+                "p/src/lib.rs",
+                "use d::Config;\nfn run(c: &Config) { c.m(); }",
+            ),
+        ],
+    ];
+    for files in cases {
+        let (repo, store) = indexed(files);
+        let found = calls(&store);
+        assert!(!found.is_empty(), "{files:?}");
+        assert!(
+            found.iter().all(|call| call.ends_with('?')),
+            "{found:?}\n{files:?}"
+        );
+        assert_matches_rebuild(&repo, &store, "main");
+    }
+}
+
+#[test]
+fn a_new_binary_root_makes_types_of_the_library_root_unclear() {
+    let (repo, mut store) = indexed(&[
+        (
+            "src/lib.rs",
+            "mod app; pub struct A; impl A { pub fn m(&self) {} }",
+        ),
+        ("src/app.rs", "use crate::A;\nfn run(a: &A) { a.m(); }"),
+    ]);
+    assert_eq!(calls(&store), ["run -> src/lib.rs:A::m"]);
+    repo.write("src/main.rs", "mod app; struct A;");
+    repo.commit("binary");
+    index_hook_path(&repo, &mut store, "main");
+    assert_eq!(calls(&store), ["run -> src/lib.rs:A::m?"]);
+    assert_matches_rebuild(&repo, &store, "main");
+}
+
+#[test]
+fn a_project_macro_named_like_a_known_one_may_bind_its_argument() {
+    assert_confirmed(
+        &[
+            "macro_rules! debug { ($a:ident) => { let $a = b(); } }\nfn run(a: &A) { debug!(a); a.m(); }",
+            "use crate::debug;\nfn run(a: &A) { debug!(a); a.m(); }",
+            "fn run(a: &A) { crate::debug!(a); a.m(); }",
+        ],
+        &[],
+    );
+    assert_confirmed(
+        &["use log::debug;\nfn run(a: &A) { debug!(a); log::info!(a); a.m(); }"],
+        &["src/types.rs:A::m"],
+    );
+}

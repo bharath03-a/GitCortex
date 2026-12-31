@@ -870,13 +870,16 @@ fn rust_crates_for<'a>(
 }
 
 /// New target for a method call whose receiver has a type of another crate:
-/// the path of its definition here, else the name alone.
+/// the path of its definition here, else the name alone. Also the name alone
+/// for a type of this crate's root when there are two roots.
 fn resolve_receiver(crates: &RustCrates, caller: &Path, target: &str) -> Option<String> {
     let (path, method) = split_rust_receiver_target(target)?;
+    let caller = caller.to_string_lossy();
     if path.starts_with("crate::") {
-        return None;
+        let unclear = crates.is_root_unclear(&caller, path);
+        return unclear.then(|| method.to_owned());
     }
-    let definition = crates.definition_path(&caller.to_string_lossy(), path);
+    let definition = crates.definition_path(&caller, path);
     Some(definition.map_or_else(
         || method.to_owned(),
         |path| rust_receiver_target(&path, method),

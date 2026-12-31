@@ -55,6 +55,10 @@ pub(super) struct Receivers<'src> {
     /// `None` when the path is declared more than once.
     structs: HashMap<usize, Option<StructDef<'src>>>,
     traits: HashSet<usize>,
+    /// Macros that this file defines.
+    macros: HashSet<&'src str>,
+    /// Methods of the impls in this file, with the path of their type.
+    methods: HashSet<(usize, &'src str)>,
     /// Methods with a default body: a type has them without defining them.
     trait_defaults: HashSet<&'src str>,
     calls: Vec<ReceiverCall<'src>>,
@@ -89,6 +93,18 @@ struct Bindings<'src, 'tree> {
 }
 
 impl<'src> Receivers<'src> {
+    pub(super) fn new(source: &'src str) -> Self {
+        let name = |rest: &'src str| {
+            let rest = rest.trim_start();
+            let end = rest.find(|c: char| !c.is_alphanumeric() && c != '_');
+            &rest[..end.unwrap_or(rest.len())]
+        };
+        Self {
+            macros: source.split("macro_rules!").skip(1).map(name).collect(),
+            ..Self::default()
+        }
+    }
+
     fn intern(&mut self, path: String) -> usize {
         let next = self.paths.len();
         *self.paths.entry(path).or_insert(next)
@@ -113,6 +129,11 @@ impl<'src> Receivers<'src> {
         };
         let ty = call.fields.iter().try_fold(call.base, field)?;
         let declared = self.structs.get(&ty.path);
+        // Another file with the type's path then holds another type: a
+        // package's library and binary crates share one directory.
+        if declared.is_some() && !self.methods.contains(&(ty.path, call.method)) {
+            return None;
+        }
         let generic = match declared {
             Some(Some(def)) => def.generic,
             Some(None) => true,
@@ -298,6 +319,13 @@ impl<'src> FileVisitor<'src> {
     fn declared_path(&mut self, name: &str) -> usize {
         let path = Self::qualified(&self.mod_scope, name);
         self.receivers.intern(path)
+    }
+
+    pub(super) fn declare_method(&mut self, type_name: &str, function: TsNode<'_>) {
+        let path = self.declared_path(type_name);
+        if let Some(name) = function.child_by_field_name("name") {
+            self.receivers.methods.insert((path, self.text(name)));
+        }
     }
 
     pub(super) fn declare_trait(&mut self, body: TsNode<'_>, name: &str) {
@@ -565,8 +593,20 @@ impl<'src> FileVisitor<'src> {
         let Some(name) = invocation.child_by_field_name("macro") else {
             return false;
         };
+        let (path, name) = self
+            .text(name)
+            .rsplit_once("::")
+            .unwrap_or(("", self.text(name)));
+        let is_local = |path: &str| matches!(path, "crate" | "self" | "super");
+        let imported = self.current_imports.bindings.get(name);
+        if self.receivers.macros.contains(name)
+            || is_local(path.split("::").next().unwrap_or_default())
+            || imported.is_some_and(|path| path.first().is_some_and(|first| is_local(first)))
+        {
+            return false;
+        }
         matches!(
-            self.text(name).rsplit("::").next().unwrap_or_default(),
+            name,
             "assert"
                 | "assert_eq"
                 | "assert_ne"

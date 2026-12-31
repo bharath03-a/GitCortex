@@ -164,6 +164,19 @@ pub struct RustModuleScope {
 /// Directories whose top-level `.rs` files are each a separate Cargo target.
 const RUST_TARGET_DIRS: [&str; 3] = ["tests", "examples", "benches"];
 
+/// Whether `file` is the file `name` directly in a `src` directory.
+fn is_src_file(file: &str, name: &str) -> bool {
+    let mut parts = file.rsplit('/');
+    parts.next() == Some(name) && parts.next() == Some("src")
+}
+
+/// `src/lib.rs` and `src/main.rs` of one package are separate crates.
+fn are_two_crate_roots(one: &str, other: &str) -> bool {
+    let is_pair =
+        |lib: &str, main: &str| is_src_file(lib, "lib.rs") && is_src_file(main, "main.rs");
+    is_pair(one, other) || is_pair(other, one)
+}
+
 /// [`RustModuleScope`] for `file`, following Cargo's default target layout.
 /// `#[path]` attributes and non-default `[[bin]]`/`[lib]` paths are not
 /// visible from the path and are not modelled.
@@ -351,7 +364,9 @@ pub fn target_matches_qualifier(
         };
         if qualifier == "crate" || qualifier.starts_with("crate::") {
             let caller_root = rust_module_scope(Path::new(caller_file)).crate_root;
-            let same_crate = caller_root.is_some() && caller_root == dst.crate_root;
+            let same_crate = caller_root.is_some()
+                && caller_root == dst.crate_root
+                && !are_two_crate_roots(caller_file, dst_file);
             let path: Vec<&str> = qualifier
                 .split("::")
                 .skip(1)
@@ -360,7 +375,8 @@ pub fn target_matches_qualifier(
             same_crate && dst.segments.iter().map(String::as_str).eq(path)
         } else {
             let q_segs: Vec<&str> = qualifier.split("::").filter(|s| !s.is_empty()).collect();
-            ends_with_segments(&dst.segments, &q_segs) || names_workspace_crate(&dst, &q_segs)
+            ends_with_segments(&dst.segments, &q_segs)
+                || names_workspace_crate(dst_file, &dst, &q_segs)
         }
     } else {
         true
@@ -388,7 +404,10 @@ pub fn qualified_call_target_matches(
 /// Whether `qualifier` spells the exact path of a definition in a library
 /// crate of this repository: `core_lib::auth` for `crates/core-lib/src/auth.rs`.
 /// The crate name is taken from its directory, as manifests are not consulted.
-fn names_workspace_crate(dst: &RustModuleScope, qualifier: &[&str]) -> bool {
+fn names_workspace_crate(dst_file: &str, dst: &RustModuleScope, qualifier: &[&str]) -> bool {
+    if is_src_file(dst_file, "main.rs") {
+        return false;
+    }
     let Some((krate, path)) = qualifier.split_first() else {
         return false;
     };
@@ -428,7 +447,7 @@ pub fn qualifier_match_is_proven(
         let q_segs: Vec<&str> = qualifier.split("::").filter(|s| !s.is_empty()).collect();
         q_segs.first() == Some(&"crate")
             || rust_full_scope(dst_file, dst_qname, dst_name)
-                .is_some_and(|dst| names_workspace_crate(&dst, &q_segs))
+                .is_some_and(|dst| names_workspace_crate(dst_file, &dst, &q_segs))
     } else if caller_file.ends_with(".py") {
         let q_len = qualifier.split('.').filter(|s| !s.is_empty()).count();
         let module = python_file_module_segments(Path::new(dst_file));

@@ -15,6 +15,7 @@ use crate::{
 
 const MANIFEST: &str = "Cargo.toml";
 const LIBRARY: &str = "src/lib.rs";
+const BINARY: &str = "src/main.rs";
 /// Re-exports followed for one path.
 const MAX_STEPS: usize = 4;
 
@@ -37,6 +38,8 @@ pub(crate) struct RustCrates {
     packages: BTreeMap<String, Package>,
     /// Packages per directory name, as [`library_name`] spells it.
     same_name: HashMap<String, usize>,
+    /// Directories with both a library and a binary root file.
+    two_roots: HashSet<String>,
 }
 
 impl RustCrates {
@@ -50,20 +53,35 @@ impl RustCrates {
                 Some((parent(&path).to_owned(), text.parse::<Table>().ok()?))
             })
             .collect();
-        Ok(Self::new(&manifests, |dir| {
+        let directories = |name: &str| -> Result<HashSet<String>> {
+            let files = changed_files(repo, None, tree, name)?;
+            let directory = |path: &String| path.strip_suffix(name).map(str::to_owned);
+            Ok(files
+                .iter()
+                .filter_map(|(path, _)| directory(path))
+                .collect())
+        };
+        let two_roots = &directories(LIBRARY)? & &directories(BINARY)?;
+        let crates = Self::new(&manifests, |dir| {
             let entry = tree.get_path(join(dir, LIBRARY)?.as_ref()).ok()?;
             let source = read_blob(repo, entry.id()).ok()?;
             (source.len() <= MAX_PARSE_BYTES).then_some(())?;
             String::from_utf8(source).ok()
-        }))
+        });
+        Ok(Self {
+            two_roots,
+            ..crates
+        })
     }
 
     /// Whether a path may lead elsewhere in `to`: unchanged Rust files then
     /// need their calls resolved again.
     pub(crate) fn differ(repo: &Repository, from: &Tree<'_>, to: &Tree<'_>) -> Result<bool> {
-        if changed_files(repo, Some(from), to, MANIFEST)?.is_empty()
-            && changed_files(repo, Some(from), to, LIBRARY)?.is_empty()
-        {
+        let mut unchanged = true;
+        for name in [MANIFEST, LIBRARY, BINARY] {
+            unchanged &= changed_files(repo, Some(from), to, name)?.is_empty();
+        }
+        if unchanged {
             return Ok(false);
         }
         Ok(Self::from_tree(repo, from)? != Self::from_tree(repo, to)?)
@@ -97,7 +115,21 @@ impl RustCrates {
         Self {
             packages,
             same_name,
+            two_roots: HashSet::new(),
         }
+    }
+
+    /// Whether `path` names an item of the root module and `file`, which is not
+    /// a root itself, may belong to the library or to the binary.
+    pub(crate) fn is_root_unclear(&self, file: &str, path: &str) -> bool {
+        let Some((directory, module)) = file.rsplit_once("src/") else {
+            return false;
+        };
+        path.strip_prefix("crate::")
+            .is_some_and(|item| !item.contains("::"))
+            && !["lib.rs", "main.rs"].contains(&module)
+            && !module.starts_with("bin/")
+            && self.two_roots.contains(directory)
     }
 
     /// `path`, which starts with a crate name in `caller_file`, spelled from the
