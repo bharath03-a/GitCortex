@@ -97,7 +97,7 @@ pub(crate) struct OwnedMethods {
     /// unknown or variadic).
     defs: HashMap<(String, String), Vec<MethodDef>>,
     receiver_calls: Vec<ReceiverCall>,
-    /// Owners known to inherit no methods, hence no overloads.
+    /// Owners that inherit nothing but `Object`'s methods.
     without_supertype: HashSet<String>,
 }
 
@@ -109,6 +109,22 @@ struct ReceiverCall {
     name: String,
     arity: Option<usize>,
     line: u32,
+}
+
+/// Matters only to calls with an argument count, which only Java records.
+fn is_java_object_method(name: &str) -> bool {
+    matches!(
+        name,
+        "clone"
+            | "equals"
+            | "finalize"
+            | "getClass"
+            | "hashCode"
+            | "notify"
+            | "notifyAll"
+            | "toString"
+            | "wait"
+    )
 }
 
 impl OwnedMethods {
@@ -158,9 +174,9 @@ impl OwnedMethods {
     }
 
     /// Bind receiver calls to the owner's method. A sole definition binds
-    /// when the argument count is unknown or the owner inherits nothing;
-    /// otherwise the count must pick exactly one of only fixed-arity
-    /// definitions; everything else (ambiguous, inherited, dynamic) stays
+    /// when the argument count is unknown, or when it is variadic and the owner
+    /// inherits nothing; otherwise the count must pick exactly one of only
+    /// fixed-arity definitions; everything else (ambiguous, inherited, dynamic) stays
     /// deferred rather than becoming an Extracted edge to a guessed target.
     pub(crate) fn resolve_into(
         self,
@@ -168,7 +184,8 @@ impl OwnedMethods {
         deferred_calls: &mut Vec<(NodeId, String, u32)>,
     ) {
         for call in self.receiver_calls {
-            let inherits = !self.without_supertype.contains(&call.owner);
+            let inherits =
+                !self.without_supertype.contains(&call.owner) || is_java_object_method(&call.name);
             let defs = self
                 .defs
                 .get(&(call.owner, call.name.clone()))
@@ -183,8 +200,10 @@ impl OwnedMethods {
 
     fn pick(defs: &[MethodDef], arity: Option<usize>, inherits: bool) -> Option<&NodeId> {
         // An inherited overload can fit better than a sole definition.
-        if let ([(only, _)], true) = (defs, arity.is_none() || !inherits) {
-            return Some(only);
+        if let [(only, fixed)] = defs {
+            if arity.is_none() || (fixed.is_none() && !inherits) {
+                return Some(only);
+            }
         }
         let arity = arity?;
         if defs.iter().any(|(_, fixed)| fixed.is_none()) {

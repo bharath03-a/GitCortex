@@ -249,6 +249,8 @@ fn java_overriding_and_inherited_overloads() {
             "    void add(int a, int b) {}",
             "    void all(int... all) {}",
             "    void sum() { all(1, 2); }",
+            "    String toString(int indent) { return toString(); }",
+            "    boolean equals(Object... all) { return this.equals(all[0]); }",
             "}",
             "class Sub extends Base {",
             "    void step() {}",
@@ -260,6 +262,9 @@ fn java_overriding_and_inherited_overloads() {
     );
     assert_eq!(names(&extracted_calls(&diff, "Base.run")), ["Base.step"]);
     assert_eq!(names(&extracted_calls(&diff, "Base.sum")), ["Base.all"]);
+    // `Object` has the overloads that fit.
+    assert_eq!(names(&extracted_calls(&diff, "Base.toString")), NOTHING);
+    assert_eq!(names(&extracted_calls(&diff, "Base.equals")), NOTHING);
     assert_eq!(names(&extracted_calls(&diff, "Sub.call")), ["Sub.step"]);
 }
 
