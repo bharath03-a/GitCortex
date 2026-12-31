@@ -988,18 +988,32 @@ fn qualified_facts_by_leaf(
     names: &HashSet<String>,
 ) -> Result<Vec<RawReference>> {
     let calls = esc(&EdgeKind::Calls.to_string());
-    let mut rows = w.execute(
+    // The leaf is compared here: a regular expression per row in Kuzu took
+    // most of the time of a commit hook.
+    let rows = w.execute(
         &format!(
             "MATCH (ref:{rt}) WHERE ref.kind = '{calls}' \
              AND ((ref.src_file ENDS WITH '.rs' AND ref.target_name CONTAINS '::') \
                OR (ref.src_file ENDS WITH '.py' AND ref.target_name CONTAINS '.')) \
-             AND (regexp_extract(ref.target_name, '[^.:]+$') IN $names) = true \
              RETURN ref.id, ref.src_id, ref.src_file, ref.target_name, ref.kind, ref.line"
         ),
-        vec![("names", str_list(names.iter().map(String::as_str)))],
+        Vec::new(),
         "load qualified reference facts",
     )?;
-    rows.by_ref().map(|row| reference_from_row(&row)).collect()
+    let mut facts = Vec::new();
+    for row in rows {
+        let is_wanted = match &row[3] {
+            Value::String(target) => target
+                .rsplit(['.', ':'])
+                .next()
+                .is_some_and(|leaf| names.contains(leaf)),
+            _ => true, // reference_from_row reports it
+        };
+        if is_wanted {
+            facts.push(reference_from_row(&row)?);
+        }
+    }
+    Ok(facts)
 }
 
 fn reference_from_row(row: &[kuzu::Value]) -> Result<RawReference> {
