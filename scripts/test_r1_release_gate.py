@@ -96,11 +96,11 @@ class ReleaseGateTests(unittest.TestCase):
         self.mutate(lane, change)
 
     def test_gains_in_other_rounds_do_not_pay_for_a_large_loss(self):
-        self.scores(2, [1.0, 0.5, 1.0], [0.5, 1.0, 0.5], [True, False, True])
-        self.assert_only_the_cap(self.check(), "0.1667")
+        self.scores(2, [1.0, 0.0, 1.0], [0.5, 0.5, 0.5], [True, False, True])
+        self.assert_only_the_loss(self.check(), "0.1667", "0.0000")
 
-    def test_native_lane_loss_far_above_the_cap_fails(self):
-        self.scores(2, [1.0, 0.5, 0.5], [1.0, 1.0, 0.5], [True, False, True])
+    def test_native_lane_loss_far_above_the_limit_fails(self):
+        self.scores(2, [1.0, 0.5, 1.0], [1.0, 1.0, 1.0], [True, False, True])
         self.assertTrue(any("gross quality loss" in e for e in self.check()))
 
     def test_native_task_regressed_in_every_round_fails(self):
@@ -146,33 +146,47 @@ class ReleaseGateTests(unittest.TestCase):
     TIED = ([1.0, 1.0, 1.0], [1.0, 1.0, 1.0])
     ONE_LOSS = ([0.5, 1.0, 1.0], [1.0, 1.0, 1.0])
 
-    def test_one_lower_sample_passes_when_the_lane_holds(self):
-        self.native_tasks(2, [self.ONE_LOSS] + [self.TIED] * 8)  # lane drop 0.5/27 = 0.019
-        self.assertEqual(self.check(), [])
+    # The baseline alone varies between rounds: it loses 0.5 to itself over the three samples.
+    UNSTEADY = ([1.0, 1.0, 1.0], [1.0, 0.5, 1.0])
 
-    def assert_only_the_cap(self, errors, loss):
+    def assert_only_the_loss(self, errors, loss, allowed):
         self.assertEqual(len(errors), 1, errors)
-        self.assertIn(f"claude-code-mcp-candidate: gcx gross quality loss {loss} per sample above the cap 0.02", errors[0])
+        self.assertIn(f"claude-code-mcp-candidate: gcx gross quality loss {loss} per sample above {allowed}, "
+                      "the loss of the baseline against itself", errors[0])
 
-    def test_four_half_losses_in_105_samples_pass(self):
-        self.native_tasks(2, [self.ONE_LOSS] * 4 + [self.TIED] * 31)
+    def test_chance_loss_sums_the_mean_loss_between_different_rounds(self):
+        for rounds, expected in [([1.0, 1.0, 1.0], 0.0), ([1.0, 0.5, 1.0], 0.5), ([0.0, 1.0, 0.0], 1.0),
+                                 ([1.0, 0.5, 0.0], 1.0), ([1.0, 1.0, 0.0, 0.0], 4 / 3), ([0.0, 1.0], 1.0), ([1.0], 0.0), ([], 0.0)]:
+            with self.subTest(rounds=rounds):
+                self.assertAlmostEqual(gate.chance_loss(rounds), expected)
+
+    def test_loss_equal_to_the_chance_loss_passes(self):
+        self.native_tasks(2, [self.ONE_LOSS] * 4 + [self.UNSTEADY] * 4 + [self.TIED] * 27)
         self.assertEqual(self.check(), [])
 
-    def test_five_half_losses_in_105_samples_fail(self):
-        self.native_tasks(2, [self.ONE_LOSS] * 5 + [self.TIED] * 30)
-        self.assert_only_the_cap(self.check(), "0.0238")
+    def test_equal_losses_pass_despite_rounding(self):
+        self.native_tasks(2, [([0.7, 1.0, 1.0], [0.8, 0.8, 0.8]), ([0.6, 1.0, 1.0], [0.8, 0.8, 0.8]), ([1.0, 1.0, 1.0], [0.7, 1.0, 1.0])])
+        self.assertEqual(self.check(), [])
+
+    def test_loss_above_the_chance_loss_fails(self):
+        self.native_tasks(2, [self.ONE_LOSS] * 5 + [self.UNSTEADY] * 4 + [self.TIED] * 26)
+        self.assert_only_the_loss(self.check(), "0.0238", "0.0190")
+
+    def test_a_steady_baseline_allows_no_loss(self):
+        self.native_tasks(2, [self.ONE_LOSS] + [self.TIED] * 34)
+        self.assert_only_the_loss(self.check(), "0.0048", "0.0000")
+
+    def test_an_unsteady_gcx_arm_does_not_raise_the_limit(self):
+        self.native_tasks(2, [self.ONE_LOSS] * 2 + [([1.0, 0.5, 1.0], [0.5, 0.5, 0.5])] * 33)
+        self.assert_only_the_loss(self.check(), "0.0095", "0.0000")
 
     def test_gains_elsewhere_do_not_pay_for_a_missed_round_in_17_tasks(self):
         missed_round = ([0.0, 1.0, 1.0], [1.0, 1.0, 1.0])
         self.native_tasks(2, [missed_round] * 17 + [self.GAIN] * 18)  # gcx mean 0.838, baseline 0.486
-        self.assert_only_the_cap(self.check(), "0.1619")
-
-    def test_lane_loss_exactly_at_the_cap_passes(self):
-        self.scores(2, [0.94, 1.0, 1.0], [1.0, 1.0, 1.0], [False, True, True])
-        self.assertEqual(self.check(), [])
+        self.assert_only_the_loss(self.check(), "0.1619", "0.0000")
 
     def test_two_of_three_lower_rounds_fail_even_when_the_lane_holds(self):
-        self.native_tasks(2, [([0.999, 0.999, 1.0], [1.0, 1.0, 1.0]), self.GAIN])
+        self.native_tasks(2, [([0.999, 0.999, 1.0], [1.0, 1.0, 1.0]), self.UNSTEADY])
         errors = self.check()
         self.assertEqual(len(errors), 1, errors)
         self.assertIn("/task: gcx not below baseline in only 1/3 rounds", errors[0])
@@ -491,11 +505,11 @@ class NormalizedNativeLaneTests(unittest.TestCase):
     def test_one_sample_slightly_below_baseline_passes(self):
         self.assertEqual(self.check([9, 10, 10, 10, 10, 10], [10, 10, 9, 10, 10, 10]), [])
 
-    def test_gross_loss_above_the_cap_fails(self):
-        self.assert_only(self.check([9, 10, 10], [10, 10, 9]), "candidate: gcx gross quality loss 0.0333")
+    def test_gross_loss_above_the_chance_loss_fails(self):
+        self.assert_only(self.check([9, 10, 10], [10, 10, 10]), "candidate: gcx gross quality loss 0.0333")
 
     def test_loss_in_majority_of_rounds_fails(self):
-        self.assert_only(self.check([9, 9, 10], [10, 10, 8]), "not below baseline in only 1/3 rounds",
+        self.assert_only(self.check([9, 9, 10], [10, 10, 10]), "not below baseline in only 1/3 rounds",
                          "candidate: gcx gross quality loss 0.0667")
 
     def test_errored_arm_fails(self):
