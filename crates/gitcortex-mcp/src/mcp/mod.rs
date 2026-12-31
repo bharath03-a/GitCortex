@@ -1,6 +1,7 @@
 pub mod agent;
 pub(crate) mod audit;
 pub mod branch_gc;
+pub(crate) mod budget;
 pub mod centrality;
 pub(crate) mod checkout;
 pub mod clustering;

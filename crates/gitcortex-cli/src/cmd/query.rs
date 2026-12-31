@@ -781,7 +781,7 @@ mod tests {
             .collect();
         for pad in 0..150 {
             let raw = json!({
-                "answer": "x".repeat(700 + pad),
+                "answer": "x".repeat(1100 + pad),
                 "evidence": [],
                 "possible_matches": rows,
                 "coverage": {"total": 0, "confidence_mix": {"inferred_omitted": 10}},
@@ -815,9 +815,9 @@ mod tests {
         };
         for (confirmed, possible) in [(5, 5), (20, 5)] {
             let mut reserve_would_cost_a_row = false;
-            for pad in 0..500 {
+            for pad in (0..1300).step_by(5) {
                 let raw = json!({
-                    "answer": "x".repeat(900 + pad),
+                    "answer": "x".repeat(400 + pad),
                     "evidence": rows(confirmed),
                     "possible_matches": rows(possible),
                     "coverage": {"total": confirmed, "confidence_mix": {"inferred_omitted": possible}},

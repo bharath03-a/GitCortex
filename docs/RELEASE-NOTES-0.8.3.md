@@ -13,6 +13,8 @@ the benchmark section is settled. Date and tag: to be set at tagging.
 - **Rust calls through `self` are confirmed.** They were only name matches
   before. A question about callers two hops away now also shows possible matches
   from the second hop.
+- **Impact answers keep their rows.** Over the token limit, repeated names and
+  revisions go first, and a few possible matches in other files stay listed.
 - **The graph stays trustworthy.** An unreadable file no longer stops indexing,
   a half-written graph is refused and then repaired by itself, and each graph
   store is compacted automatically.

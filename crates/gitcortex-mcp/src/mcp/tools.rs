@@ -2508,6 +2508,7 @@ impl GitCortexServer {
             "find_callers" | "pre_edit_impact" | "search_code" => {
                 Some(self.response_budget.min(600))
             }
+            "find_callees" => Some(self.response_budget),
             "get_subgraph" => Some(self.response_budget.min(800)),
             "symbol_context" => Some(self.response_budget.min(800)),
             "answer_query" => {
@@ -2521,6 +2522,8 @@ impl GitCortexServer {
                     Some(self.response_budget.min(800))
                 } else if data.contains_key("semantic_available") {
                     Some(self.response_budget.min(600))
+                } else if data.contains_key("hops") {
+                    Some(self.response_budget)
                 } else {
                     None
                 }

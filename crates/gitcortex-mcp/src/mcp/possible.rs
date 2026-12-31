@@ -17,11 +17,6 @@ use super::{
 const POSSIBLE_LIMIT: usize = 5;
 /// A short confirmed list is topped up with possible rows to this many in all.
 const COMBINED_TARGET: usize = 10;
-/// Rows that stay while a confirmed list longer than `CONFIRMED_FLOOR` is
-/// trimmed to the budget.
-const POSSIBLE_RESERVED: usize = 3;
-/// Confirmed rows that are never dropped in favour of possible ones.
-const CONFIRMED_FLOOR: usize = 5;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PossibleMatch {
@@ -167,34 +162,6 @@ fn rank(mut rows: Vec<PossibleMatch>, target_file: &str, confirmed: usize) -> Ve
     ranked.into_iter().map(|(_, row)| row).collect()
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum Trim {
-    Possible,
-    Body,
-    Confirmed,
-    Nothing,
-}
-
-/// What to drop next from an over-budget answer. The body goes first: it can be
-/// read from the file, a dropped row cannot. Only a long confirmed list makes
-/// room for a few possible matches; a short one is never cut for them.
-pub(super) fn next_trim(confirmed: usize, has_body: bool, possible: usize) -> Trim {
-    let kept = if confirmed > CONFIRMED_FLOOR {
-        POSSIBLE_RESERVED
-    } else {
-        0
-    };
-    if has_body {
-        Trim::Body
-    } else if possible > kept {
-        Trim::Possible
-    } else if confirmed > 0 {
-        Trim::Confirmed
-    } else {
-        Trim::Nothing
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -246,17 +213,5 @@ mod tests {
             rank(rows.collect(), "own.rs", confirmed).len()
         };
         assert_eq!([0, 3, 5, 6, 40].map(shown), [10, 7, 5, 5, 5]);
-    }
-
-    #[test]
-    fn trimming_never_cuts_a_short_confirmed_list_for_possible_rows() {
-        assert_eq!(next_trim(10, true, 5), Trim::Body);
-        assert_eq!(next_trim(0, true, 0), Trim::Body);
-        assert_eq!(next_trim(10, false, 5), Trim::Possible);
-        assert_eq!(next_trim(10, false, 3), Trim::Confirmed);
-        assert_eq!(next_trim(5, false, 3), Trim::Possible);
-        assert_eq!(next_trim(2, false, 1), Trim::Possible);
-        assert_eq!(next_trim(1, false, 0), Trim::Confirmed);
-        assert_eq!(next_trim(0, false, 0), Trim::Nothing);
     }
 }
