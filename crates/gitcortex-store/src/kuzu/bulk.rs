@@ -278,7 +278,12 @@ pub(super) fn reconcile_full_index_edges(
         let mut targets = resolve_targets((qualifier, target_name), &fact.kind, &fact.src_file);
         let open = fact.is_open_receiver(targets.len(), || {
             let found = nodes_by_name.get(target_name).into_iter().flatten();
-            found.map(|&idx| dedup_nodes[idx].qualified_name)
+            found
+                .map(|&idx| &dedup_nodes[idx])
+                .filter(|node| {
+                    target_kind_is_valid(&fact.kind, &node.kind) && node.file.ends_with(".rs")
+                })
+                .map(|node| node.qualified_name)
         });
         if open {
             targets.clear();

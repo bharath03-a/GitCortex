@@ -284,6 +284,25 @@ fn an_impl_in_another_file_leaves_the_method_open() {
     }
 }
 
+/// A constant, or a method of another language, cannot be the callee.
+#[test]
+fn only_rust_functions_leave_the_method_open() {
+    let app = "pub struct A; impl A { pub fn m(&self) {} }\npub fn run(a: &A) { a.m(); }";
+    let (repo, mut store) = indexed(&[
+        ("src/lib.rs", "mod app; mod b;"),
+        ("src/app.rs", app),
+        ("src/b.rs", "trait A { const m: usize = 0; }"),
+        ("web/a.ts", "export class A { m() {} }"),
+    ]);
+    let expected = ["run -> src/app.rs:A::m"];
+    assert_eq!(calls(&store), expected);
+    repo.write("src/app.rs", &format!("{app}\nstruct N;"));
+    repo.commit("one file");
+    index_hook_path(&repo, &mut store, "main");
+    assert_eq!(calls(&store), expected);
+    assert_matches_rebuild(&repo, &store, "main");
+}
+
 #[test]
 fn a_call_on_self_stays_confirmed_next_to_one_on_a_value() {
     let source = "trait Tr { fn m(&self); } struct L; impl Tr for L { fn m(&self) {} }\n\

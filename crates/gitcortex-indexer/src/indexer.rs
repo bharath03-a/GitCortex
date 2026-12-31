@@ -1128,6 +1128,11 @@ fn resolve_calls(
         let open = split_rust_receiver_target(target_name).is_some()
             && dst_ids
                 .iter()
+                .filter(|id| {
+                    let kind = id_to_kind.get(**id);
+                    kind.is_some_and(|kind| target_kind_is_valid(&EdgeKind::Calls, kind))
+                        && id_to_file.get(**id).is_some_and(|file| is_rust(file))
+                })
                 .filter_map(|id| id_to_qname.get(*id))
                 .filter(|qname| may_extend_receiver_type(target_name, qname))
                 .nth(1)
