@@ -55,7 +55,7 @@ strings are matched against the whole answer, `possible_matches` included.
 | Rounds, retrieval | at least 1; `r1_normalize.py` writes 1 (deterministic, no model) |
 | Agent lanes, per task | `gcx >= baseline` in a strict majority of rounds |
 | `QUALITY_FLOOR`, agent lanes, per task | mean `gcx` quality >= 0.5 and `gcx` >= 0.5 in a strict majority of rounds, whatever the baseline scored |
-| `LANE_LOSS_CAP`, agent lanes, per lane | `sum(max(0, baseline - gcx)) / samples` <= 0.02 |
+| Loss limit, agent lanes, per lane | `sum(max(0, baseline - gcx)) / samples` <= [chance loss](#chance-loss) of the lane |
 | All lanes | every supported sample is `valid` (ran without error) |
 | Retrieval | the summary says quality and relevance are non-inferior; `r1_normalize.py` computes this from quality and MRR against the baseline trace |
 | Competitor lanes | losses are recorded and do not fail the gate |
@@ -63,6 +63,16 @@ strings are matched against the whole answer, `possible_matches` included.
 It also checks checksums, the candidate commit, binary and source-tree hashes,
 package versions, a clean worktree and that each claim names valid tasks. See
 [R1-RELEASE-GATE.md](R1-RELEASE-GATE.md).
+
+### Chance loss
+
+A model does not answer the same question equally well every time. The chance
+loss is what the baseline arm loses against itself: per task, the mean of
+`max(0, score in one round - score in another)` over all ordered pairs of
+different rounds, averaged over the lane's tasks. It is the gross loss to expect
+from an arm that is exactly as good as the baseline. It comes from the same run
+as the loss it limits, uses no `gcx` score, and is 0 when the baseline never
+varies.
 
 ### What `valid` means
 
@@ -77,29 +87,51 @@ rules above judge it.
 They are **looser** than the rules in force before. Those failed on any agent
 sample below its baseline or below 0.5 (v0.8.1), or on any lone loss that no
 other round of the task made up (GCX-142). Now one lower sample in a task passes,
-and a lane may lose up to 0.02 quality per sample.
+and a lane may lose as much as chance explains.
 
 Why: every task has 1 or 2 required items, so one lower sample moves a 3-round
 task mean by at least 0.167. No small task margin can absorb that, and reruns
 for a low score are forbidden. A loss that repeats within a task still fails.
 
-The lane cap counts losses in full: gains elsewhere do not offset them. With 105
-samples, 0.02 allows four samples losing half their score, not five. There is no
-task mean margin.
+The lane limit counts losses in full: gains elsewhere do not offset them. There
+is no task mean margin.
 
-The thresholds were set on 2026-12-29, before any 0.8.3 results (GCX-144).
+The per-task rules were set on 2026-12-29, before any 0.8.3 results (GCX-144).
 
-The v0.8.1 native traces pass these rules, with and without its two
-low-quality reruns (gross loss at most 0.005). Without them they fail the
-earlier rules.
+### Change of the loss limit after four failed candidates
+
+Until 2026-12-30 the lane limit was a fixed 0.02. The maintainer replaced it
+after seeing the results of four 0.8.3 candidates, so it does not count for any
+of them: the release needs a new candidate run with new samples in every lane.
+
+Why: 0.02 was below chance. An arm as good as the baseline would usually have
+failed it with Claude.
+
+| Candidate | Lane | Gross loss | Chance loss | Limit 0.02 | New limit | Per-task rules |
+|---|---|---|---|---|---|---|
+| 1 | Claude | 0.0048 | 0.0381 | pass | pass | pass |
+| 1 | agy | 0.0143 | 0.0190 | pass | pass | fail |
+| 2 | Claude | 0.0238 | 0.0524 | fail | pass | fail |
+| 2 | agy | 0 | 0.0333 | pass | pass | pass |
+| 3 | Claude | 0.0381 | 0.0429 | fail | pass | fail |
+| 4 | Claude | 0.0381 | 0.0381 | fail | pass, exactly at the limit | fail |
+| 4 | agy | 0.0095 | 0.0143 | pass | pass | pass |
+
+All four candidates also failed a per-task rule, which did not change, so none
+passes because of the new limit. It is looser than 0.02 for Claude and stricter
+for agy in two of three runs. The v0.8.1 native traces
+pass it as well: no loss with their two low-quality reruns, 0.0048 against 0.0429
+in the Claude lane without them.
 
 ### What these rules miss
 
 - They compare with the baseline arm of the same run, not with the previous
   release. A `gcx` quality drop stays invisible while `gcx` is still at or above
   the baseline, including on tasks where the baseline is weak.
-- Up to four half-score losses in a lane pass, wherever they fall, if no task
-  repeats one.
+- Losses up to the chance loss pass, wherever they fall, if no task repeats one.
+  An unsteady baseline allows more of them.
+- A `gcx` arm exactly as good as the baseline passes the loss limit only about
+  half the time, because its loss scatters around the chance loss.
 - `lower_samples` compares with the baseline, so a sample where both arms score
   0 is not listed.
 
@@ -160,7 +192,7 @@ The retrieval trace of the latest published release, recorded on the suite
 version under test. For 0.8.3 that is
 `tools/agent-bench/results/r083c-v081-retrieval.jsonl`: the published v0.8.1
 binary on `core-retrieval-v2`. The suite was corrected on 2026-12-30, after two
-0.8.3 candidates had failed this gate (#378); no threshold changed.
+0.8.3 candidates had failed this gate (#378); no threshold changed with it.
 
 ## Limits of this gate
 
