@@ -116,7 +116,7 @@ impl KuzuGraphStore {
         let conn = self.conn()?;
         let rows = conn
             .query(&format!(
-                "MATCH (ref:{rt}) WHERE ref.kind IN ['{calls}', '{uses}'] \
+                "MATCH (ref:{rt}) WHERE (ref.kind IN ['{calls}', '{uses}']) = true \
                  RETURN DISTINCT ref.src_file, ref.target_name, ref.kind"
             ))
             .map_err(|e| GitCortexError::Store(format!("references: {e}")))?;
@@ -164,7 +164,7 @@ impl KuzuGraphStore {
         }
         let rows = conn
             .query(&format!(
-                "MATCH (n:{nt}) WHERE n.name IN [{}] \
+                "MATCH (n:{nt}) WHERE (n.name IN [{}]) = true \
                  RETURN n.id, n.name, n.qualified_name, n.file, n.kind",
                 str_list(&capped)
             ))
