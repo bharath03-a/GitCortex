@@ -69,6 +69,27 @@ A task fails when:
 
 Every JSONL trace records the suite hash, binary hash/version, exact repo commits, command, stdout/stderr, latency, payload size, contract status, and evidence checks.
 
+## Check the MCP answers before a paid lane
+
+The retrieval lane above calls the CLI with its own, often larger, limits. In
+the MCP lanes below, an agent gets the MCP answer instead. Run this free check
+before every paid MCP lane:
+
+```bash
+python3 tools/agent-bench/mcp_precheck.py --gcx target/release/gcx
+```
+
+It sends the call that `agent_run.py` prescribes for each task to `gcx serve`,
+each in a new session, and lists the required items that the answer does not
+contain. Paths must match in full; the shorter form that the agent lanes accept
+for a tour does not count. It exits with 1 when an item is missing, an answer is
+not `ok` or the index is not ready. It starts no model and changes no score. `--repo`, `--task`, `--work`,
+and `--reuse-index` work as in `bench.py run`; `--output` writes the results as
+JSON.
+
+A missing item is a question about the product, not about the task: the agent
+can still find it with other tools, but not from the answer.
+
 ## Codex agent-loop lane
 
 The Codex lane alternates baseline/graph arm order, enforces exactly one successful
