@@ -1180,6 +1180,8 @@ While such matches are hidden, a response has:
 
 With `depth` above 1, only confirmed links are followed. A row at hop 2 or more therefore rests on one unverified link, the last one; `via` names the confirmed symbol it was reached through. Matches behind another possible match are not listed.
 
+In Rust, a call on a value (`x.m()`, `self.field.m()`) is confirmed when the source states the type: a parameter, an annotated `let`, a struct literal, or a field of a struct in the same file. The path of the type must lead to exactly one method, through imports, and for another crate of the workspace through a path dependency and `pub use` in its `src/lib.rs`. It stays a possible match for generic types and trait objects, wrappers such as `Box` and `Rc`, `let x = T::new()`, a variable that is bound twice in the function, and method names of std traits. Calls inside macros such as `debug_assert!` are not recorded.
+
 A call on the object itself (`self.m()`, `this.m()`, a Go method's receiver) is confirmed when its own type defines the method in the same file and nothing in that file leaves the target open. It stays a possible match when the method comes from a base class, a trait impl or default method, an embedded type, or another file, when several definitions fit (Python `@overload`, `cfg` variants), or when `self` is bound again. For Rust, a trait defined in another file is not checked: its method can win when it takes `self` differently from the type's own.
 
 Check a possible match in source before relying on it. `include_inferred=true` (CLI: `--include-inferred`) returns them as rows with `confidence: "inferred"` instead, within the usual row and token limits. `trace_path` sets `inferred_excluded: true` when it found no path without name-only edges.
@@ -1197,7 +1199,7 @@ Answers of `find_callers`, `pre_edit_impact`, `find_callees`, `symbol_context` a
 5. `body`.
 6. Rows. Possible matches go down to 3, confirmed rows to 5, possible matches to 1, confirmed rows to 1. The last row to go is a confirmed one.
 
-So a missing `is_test` means `false`, and a missing `checkout_revision` or `target_revision` means the same as `indexed_revision`. When rows are missing, `coverage.truncated` is `true`, and `next_action` says how many and which `gcx query` command lists them.
+So a missing `is_test` means `false`, and a missing `checkout_revision` or `target_revision` means the same as `indexed_revision`. When rows are missing, `coverage.truncated` is `true`, and `next_action` says how many and which `gcx query` command lists them. `coverage.omitted_files` names up to three files that only missing confirmed rows name, nearest first.
 
 ---
 
