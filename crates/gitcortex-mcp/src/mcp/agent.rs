@@ -16,9 +16,9 @@ use gitcortex_indexer::parser::MAX_BODY_BYTES;
 use serde::Serialize;
 
 use super::{
-    guidance::hint_is_redundant,
+    budget,
     helpers::{confidence_rank, is_test_file, sig_line},
-    possible::{self, next_trim, Hidden, PossibleMatch, Trim},
+    possible::{self, Hidden, PossibleMatch},
     search::SearchHit,
 };
 
@@ -1289,7 +1289,7 @@ pub(super) fn omitted_next_action(omitted: usize) -> Option<String> {
 }
 
 /// Marks counts as confirmed-only while name-only matches are hidden.
-fn confirmed_word(omitted: usize) -> &'static str {
+pub(super) fn confirmed_word(omitted: usize) -> &'static str {
     if omitted > 0 {
         "confirmed "
     } else {
@@ -1640,31 +1640,21 @@ fn small_body(node: &Node) -> Option<String> {
         .then(|| body.to_owned())
 }
 
+/// See `apply_subgraph_budget`.
 fn apply_symbol_context_budget(response: &mut AgentSymbolContextResponse, budget_tokens: usize) {
-    let budget_bytes = budget_tokens.saturating_mul(4);
-    loop {
-        response.coverage.returned =
-            response.callers.len() + response.callees.len() + response.used_by.len();
-        response.coverage.truncated = response.coverage.returned < response.coverage.total;
-        if serialized_json_len(response)
-            .map(|len| len <= budget_bytes)
-            .unwrap_or(true)
-        {
-            break;
-        }
-        match next_trim(
-            response.coverage.returned,
-            response.body.is_some(),
-            response.possible_matches.len(),
-        ) {
-            Trim::Possible => drop(response.possible_matches.pop()),
-            Trim::Body => response.body = None,
-            Trim::Confirmed if !response.used_by.is_empty() => drop(response.used_by.pop()),
-            Trim::Confirmed if !response.callees.is_empty() => drop(response.callees.pop()),
-            Trim::Confirmed => drop(response.callers.pop()),
-            Trim::Nothing => break,
-        }
-    }
+    let Some(fitted) = budget::fitted(response, budget_tokens) else {
+        return;
+    };
+    let kept = |key| budget::list_len(&fitted, key);
+    response.callers.truncate(kept("callers"));
+    response.callees.truncate(kept("callees"));
+    response.used_by.truncate(kept("used_by"));
+    response.possible_matches.truncate(kept("possible_matches"));
+    response.body = response.body.take().filter(|_| fitted.contains_key("body"));
+    response.coverage.returned =
+        response.callers.len() + response.callees.len() + response.used_by.len();
+    response.coverage.truncated = response.coverage.returned < response.coverage.total;
+    response.next_action = budget::next_action(&fitted);
 }
 
 pub(super) fn relation_label(kind: &EdgeKind, direction: &str) -> &'static str {
@@ -2084,7 +2074,7 @@ fn serialized_json_len<T: Serialize + ?Sized>(value: &T) -> Option<usize> {
     Some(counter.0)
 }
 
-fn fits_byte_budget<T: Serialize + ?Sized>(
+pub(super) fn fits_byte_budget<T: Serialize + ?Sized>(
     value: &T,
     budget_bytes: usize,
     trailing_bytes: usize,
@@ -2125,13 +2115,13 @@ pub fn enforce_envelope_budget(
     trailing_bytes: usize,
 ) {
     let budget_bytes = budget_tokens.max(MIN_BUDGET_TOKENS).saturating_mul(4);
-    if fits_byte_budget(data, budget_bytes, trailing_bytes) {
-        return;
-    }
     let is_search = data.get("evidence").and_then(|v| v.as_array()).is_some()
         && data.get("coverage").and_then(|c| c.get("offset")).is_some();
 
     if is_search {
+        if fits_byte_budget(data, budget_bytes, trailing_bytes) {
+            return;
+        }
         let offset = data
             .get("coverage")
             .and_then(|c| c.get("offset"))
@@ -2220,135 +2210,35 @@ pub fn enforce_envelope_budget(
         }
     }
 
-    if data.get("evidence").and_then(|v| v.as_array()).is_some() {
-        let total = data
-            .get("coverage")
-            .and_then(|c| c.get("total").or_else(|| c.get("direct_relations")))
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0) as usize;
-        loop {
-            let returned = data
-                .get("evidence")
-                .and_then(|v| v.as_array())
-                .map_or(0, Vec::len);
-            if let Some(cov) = data.get_mut("coverage").and_then(|v| v.as_object_mut()) {
-                cov.insert("returned".to_owned(), serde_json::json!(returned));
-                cov.insert("truncated".to_owned(), serde_json::json!(returned < total));
-            }
-            if fits_byte_budget(data, budget_bytes, trailing_bytes)
-                || !trim_envelope(data, returned, &["evidence"])
-            {
-                return;
-            }
-        }
-    }
-
-    if data.get("callers").and_then(|v| v.as_array()).is_some()
-        && data.get("callees").and_then(|v| v.as_array()).is_some()
-        && data.get("used_by").and_then(|v| v.as_array()).is_some()
-    {
-        let total = data
-            .get("coverage")
-            .and_then(|c| c.get("total"))
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0) as usize;
-        loop {
-            let callers_len = data
-                .get("callers")
-                .and_then(|v| v.as_array())
-                .map_or(0, Vec::len);
-            let callees_len = data
-                .get("callees")
-                .and_then(|v| v.as_array())
-                .map_or(0, Vec::len);
-            let used_by_len = data
-                .get("used_by")
-                .and_then(|v| v.as_array())
-                .map_or(0, Vec::len);
-            let returned = callers_len + callees_len + used_by_len;
-            if let Some(cov) = data.get_mut("coverage").and_then(|v| v.as_object_mut()) {
-                cov.insert("returned".to_owned(), serde_json::json!(returned));
-                cov.insert("truncated".to_owned(), serde_json::json!(returned < total));
-            }
-            if fits_byte_budget(data, budget_bytes, trailing_bytes)
-                || !trim_envelope(data, returned, &["used_by", "callees", "callers"])
-            {
-                return;
-            }
-        }
-    }
+    budget::fit(data, budget_bytes, trailing_bytes);
 }
 
-/// Drops one item from an over-budget envelope; confirmed rows go from the
-/// first non-empty list in `confirmed_keys`. Returns false when nothing is left.
-fn trim_envelope(
-    data: &mut serde_json::Map<String, serde_json::Value>,
-    confirmed: usize,
-    confirmed_keys: &[&str],
-) -> bool {
-    let possible = data
-        .get("possible_matches")
-        .and_then(|v| v.as_array())
-        .map_or(0, Vec::len);
-    if possible > 0 && hint_is_redundant(data) && data.remove("next").is_some() {
-        return true;
-    }
-    let has_body = data.contains_key("body");
-    let mut pop = |key: &str| {
-        data.get_mut(key)
-            .and_then(|v| v.as_array_mut())
-            .and_then(Vec::pop)
-            .is_some()
-    };
-    match next_trim(confirmed, has_body, possible) {
-        Trim::Possible if possible == 1 => data.remove("possible_matches").is_some(),
-        Trim::Possible => pop("possible_matches"),
-        Trim::Body => data.remove("body").is_some(),
-        Trim::Confirmed => confirmed_keys.iter().any(|key| pop(key)),
-        Trim::Nothing => false,
-    }
-}
-
+/// Cuts the rows that do not fit, for JSON and text output alike. JSON output
+/// is brought within the budget by `enforce_envelope_budget` on top.
 fn apply_subgraph_budget(response: &mut AgentSubgraphResponse, budget_tokens: usize) {
-    let budget_bytes = budget_tokens.saturating_mul(4);
-    loop {
-        response.coverage.returned = response.evidence.len();
-        response.coverage.truncated =
-            response.coverage.returned < response.coverage.direct_relations;
-        if fits_byte_budget(response, budget_bytes, 0) {
-            break;
-        }
-        match next_trim(
-            response.evidence.len(),
-            response.body.is_some(),
-            response.possible_matches.len(),
-        ) {
-            Trim::Possible => drop(response.possible_matches.pop()),
-            Trim::Body => response.body = None,
-            Trim::Confirmed => drop(response.evidence.pop()),
-            Trim::Nothing => break,
-        }
-    }
+    let Some(fitted) = budget::fitted(response, budget_tokens) else {
+        return;
+    };
+    let kept = |key| budget::list_len(&fitted, key);
+    response.evidence.truncate(kept("evidence"));
+    response.possible_matches.truncate(kept("possible_matches"));
+    response.body = response.body.take().filter(|_| fitted.contains_key("body"));
+    response.coverage.returned = response.evidence.len();
+    response.coverage.truncated = response.coverage.returned < response.coverage.direct_relations;
+    response.next_action = budget::next_action(&fitted);
 }
 
+/// See `apply_subgraph_budget`.
 fn apply_budget(response: &mut AgentCallersResponse, budget_tokens: usize) {
-    let budget_bytes = budget_tokens.saturating_mul(4);
-    loop {
-        response.coverage.returned = response.evidence.len();
-        response.coverage.truncated = response.coverage.returned < response.coverage.total;
-        if fits_byte_budget(response, budget_bytes, 0) {
-            break;
-        }
-        match next_trim(
-            response.evidence.len(),
-            false,
-            response.possible_matches.len(),
-        ) {
-            Trim::Possible => drop(response.possible_matches.pop()),
-            Trim::Confirmed => drop(response.evidence.pop()),
-            Trim::Body | Trim::Nothing => break,
-        }
-    }
+    let Some(fitted) = budget::fitted(response, budget_tokens) else {
+        return;
+    };
+    let kept = |key| budget::list_len(&fitted, key);
+    response.evidence.truncate(kept("evidence"));
+    response.possible_matches.truncate(kept("possible_matches"));
+    response.coverage.returned = response.evidence.len();
+    response.coverage.truncated = response.coverage.returned < response.coverage.total;
+    response.next_action = budget::next_action(&fitted);
 }
 
 #[cfg(test)]
@@ -2759,7 +2649,7 @@ mod tests {
             + map["used_by"].as_array().unwrap().len();
         assert!(returned >= 1);
         assert_eq!(map["coverage"]["returned"], returned);
-        assert_eq!(map["coverage"]["truncated"], true);
+        assert_eq!(map["coverage"]["truncated"], returned < 20);
 
         // 4. Search at 600 tokens (including pagination next_offset & next_action)
         let mut search = AgentSearchResponse {
@@ -2983,45 +2873,5 @@ mod tests {
                 "tests/queries/tests.py",
             ]
         );
-    }
-
-    #[test]
-    fn envelope_budget_keeps_confirmed_rows_over_possible_ones() {
-        let row = |i: usize| serde_json::json!({"qualified_name": format!("m::f{i}"), "pad": "x".repeat(120)});
-        let rows = |n: usize| (0..n).map(row).collect::<Vec<_>>();
-        let trimmed = |confirmed: usize, possible: usize| {
-            let mut data = serde_json::json!({
-                "body": "x".repeat(200),
-                "evidence": rows(confirmed),
-                "possible_matches": rows(possible),
-                "coverage": {"total": confirmed, "confidence_mix": {"inferred_omitted": possible}},
-                "index": {"state": "ready"},
-                "next": "check them in source",
-                "next_action": "verify in source",
-            });
-            let object = data.as_object_mut().unwrap();
-            enforce_envelope_budget(object, MIN_BUDGET_TOKENS, 0);
-            assert!(fits_byte_budget(object, MIN_BUDGET_TOKENS * 4, 0));
-            let len = |key: &str| object[key].as_array().unwrap().len();
-            // The body and the repeated hint are gone before any row is.
-            let rows_cut = len("evidence") + len("possible_matches") < confirmed + possible;
-            assert!(!rows_cut || !(object.contains_key("body") || object.contains_key("next")));
-            assert!(object.contains_key("next_action"));
-            (len("evidence"), len("possible_matches"))
-        };
-        assert_eq!(trimmed(2, 5), (2, 5));
-        assert_eq!(trimmed(5, 5), (5, 4));
-        assert_eq!(trimmed(20, 5), (6, 3));
-        assert_eq!(trimmed(0, 20).0, 0);
-        assert!(trimmed(0, 20).1 > 3);
-
-        let mut data = serde_json::json!({
-            "evidence": [],
-            "possible_matches": [{"pad": "x".repeat(2000)}],
-            "coverage": {"total": 0},
-        });
-        let object = data.as_object_mut().unwrap();
-        enforce_envelope_budget(object, MIN_BUDGET_TOKENS, 0);
-        assert!(!object.contains_key("possible_matches"), "{object:?}");
     }
 }

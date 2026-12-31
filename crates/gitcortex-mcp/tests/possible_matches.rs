@@ -254,18 +254,30 @@ fn subgraph_without_confirmed_relations_does_not_claim_there_are_none() {
 }
 
 #[test]
-fn a_tight_budget_keeps_confirmed_rows_ahead_of_possible_ones() {
+fn a_tight_budget_keeps_confirmed_rows_and_some_possible_ones() {
     let _l = KUZU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (_t, store) = mixed();
-    for budget in [400, 500, 600] {
-        let r =
-            agent::symbol_context(&store, "main", "orchestrate", options(budget, false)).unwrap();
-        assert!(serde_json::to_vec(&r).unwrap().len() <= budget * 4);
-        assert!(
-            r.callees.len() == 3 || r.possible_matches.is_empty(),
-            "{r:?}"
-        );
-        assert_eq!(r.coverage.confidence_mix.inferred_omitted, 8);
+    for budget in [400, 450, 500, 600] {
+        let opts = options(budget, false);
+        let context = agent::symbol_context(&store, "main", "orchestrate", opts).unwrap();
+        assert_eq!(context.callees.len(), 3, "{context:?}");
+        assert!(!context.possible_matches.is_empty(), "{context:?}");
+        let graph = agent::get_subgraph(&store, "main", "orchestrate", 1, "out", opts).unwrap();
+        assert!(!graph.possible_matches.is_empty(), "{graph:?}");
+
+        for (response, omitted) in [
+            (serde_json::to_value(&context).unwrap(), 8),
+            (serde_json::to_value(&graph).unwrap(), 8),
+        ] {
+            let mut data = response.as_object().unwrap().clone();
+            agent::enforce_envelope_budget(&mut data, budget, 0);
+            assert!(serde_json::to_vec(&data).unwrap().len() <= budget * 4);
+            assert!(!data["possible_matches"].as_array().unwrap().is_empty());
+            assert_eq!(
+                data["coverage"]["confidence_mix"]["inferred_omitted"],
+                omitted
+            );
+        }
     }
 }
 
