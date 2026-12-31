@@ -98,28 +98,30 @@ is no task mean margin.
 
 The per-task rules were set on 2026-12-29, before any 0.8.3 results (GCX-144).
 
-### Change of the loss limit after four failed rounds
+### Change of the loss limit after four failed candidates
 
 Until 2026-12-30 the lane limit was a fixed 0.02. The maintainer replaced it
 after seeing the results of four 0.8.3 candidates, so it does not count for any
-of them: the release needs a new round with new samples in every lane.
+of them: the release needs a new candidate run with new samples in every lane.
 
 Why: 0.02 was below chance. An arm as good as the baseline would usually have
 failed it with Claude.
 
-| Round | Lane | Gross loss | Chance loss | Limit 0.02 | New limit | Round |
+| Candidate | Lane | Gross loss | Chance loss | Limit 0.02 | New limit | Per-task rules |
 |---|---|---|---|---|---|---|
-| 1 | Claude | 0.0048 | 0.0381 | pass | pass | |
-| 1 | agy | 0.0143 | 0.0190 | pass | pass | failed on a task |
-| 2 | Claude | 0.0238 | 0.0524 | fail | pass | failed on a task |
-| 2 | agy | 0 | 0.0333 | pass | pass | |
-| 3 | Claude | 0.0381 | 0.0429 | fail | pass | failed on a task |
-| 4 | Claude | 0.0381 | 0.0381 | fail | pass, exactly at the limit | failed on a task |
-| 4 | agy | 0.0095 | 0.0143 | pass | pass | |
+| 1 | Claude | 0.0048 | 0.0381 | pass | pass | pass |
+| 1 | agy | 0.0143 | 0.0190 | pass | pass | fail |
+| 2 | Claude | 0.0238 | 0.0524 | fail | pass | fail |
+| 2 | agy | 0 | 0.0333 | pass | pass | pass |
+| 3 | Claude | 0.0381 | 0.0429 | fail | pass | fail |
+| 4 | Claude | 0.0381 | 0.0381 | fail | pass, exactly at the limit | fail |
+| 4 | agy | 0.0095 | 0.0143 | pass | pass | pass |
 
-All four rounds also failed a per-task rule, which did not change, so no round
+All four candidates also failed a per-task rule, which did not change, so none
 passes because of the new limit. It is looser than 0.02 for Claude and stricter
-for agy in two of three rounds. The v0.8.1 native traces pass it as well (no loss).
+for agy in two of three runs. The v0.8.1 native traces
+pass it as well: no loss with their two low-quality reruns, 0.0048 against 0.0429
+in the Claude lane without them.
 
 ### What these rules miss
 

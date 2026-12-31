@@ -96,8 +96,8 @@ class ReleaseGateTests(unittest.TestCase):
         self.mutate(lane, change)
 
     def test_gains_in_other_rounds_do_not_pay_for_a_large_loss(self):
-        self.native_tasks(2, [self.ONE_LOSS, self.GAIN])
-        self.assert_only_the_loss(self.check(), "0.0833", "0.0000")
+        self.scores(2, [1.0, 0.0, 1.0], [0.5, 0.5, 0.5], [True, False, True])
+        self.assert_only_the_loss(self.check(), "0.1667", "0.0000")
 
     def test_native_lane_loss_far_above_the_limit_fails(self):
         self.scores(2, [1.0, 0.5, 1.0], [1.0, 1.0, 1.0], [True, False, True])
@@ -154,14 +154,18 @@ class ReleaseGateTests(unittest.TestCase):
         self.assertIn(f"claude-code-mcp-candidate: gcx gross quality loss {loss} per sample above {allowed}, "
                       "the loss of the baseline against itself", errors[0])
 
-    def test_chance_loss_is_the_mean_loss_between_different_rounds(self):
+    def test_chance_loss_sums_the_mean_loss_between_different_rounds(self):
         for rounds, expected in [([1.0, 1.0, 1.0], 0.0), ([1.0, 0.5, 1.0], 0.5), ([0.0, 1.0, 0.0], 1.0),
-                                 ([1.0, 0.5, 0.0], 1.0), ([0.0, 1.0], 1.0), ([1.0], 0.0), ([], 0.0)]:
+                                 ([1.0, 0.5, 0.0], 1.0), ([1.0, 1.0, 0.0, 0.0], 4 / 3), ([0.0, 1.0], 1.0), ([1.0], 0.0), ([], 0.0)]:
             with self.subTest(rounds=rounds):
                 self.assertAlmostEqual(gate.chance_loss(rounds), expected)
 
     def test_loss_equal_to_the_chance_loss_passes(self):
         self.native_tasks(2, [self.ONE_LOSS] * 4 + [self.UNSTEADY] * 4 + [self.TIED] * 27)
+        self.assertEqual(self.check(), [])
+
+    def test_equal_losses_pass_despite_rounding(self):
+        self.native_tasks(2, [([0.9, 1.0, 1.0], [1.0, 1.0, 1.0]), ([1.0, 1.0, 1.0], [0.9, 1.0, 1.0]), self.TIED])
         self.assertEqual(self.check(), [])
 
     def test_loss_above_the_chance_loss_fails(self):
