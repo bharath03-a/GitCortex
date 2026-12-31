@@ -135,6 +135,74 @@ fn deep_callers_report_the_hop_a_possible_match_hangs_off() {
 }
 
 #[test]
+fn a_full_first_hop_leaves_room_for_the_second_but_not_for_chains_of_guesses() {
+    let _l = KUZU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let guesses: Vec<(String, String)> = (0..7)
+        .map(|i| {
+            let body = format!(
+                "pub fn guess{i}(x: &X) {{ x.leaf(); }}\npub fn beyond{i}() {{ guess{i}(todo!()); }}\n"
+            );
+            (format!("src/guess{i}.rs"), body)
+        })
+        .collect();
+    let mut files = vec![
+        (
+            "src/lib.rs",
+            "pub struct S;\nimpl S {\n    pub fn entry(&mut self) { self.leaf(); }\n    pub fn leaf(&self) {}\n}\n"
+                .to_owned(),
+        ),
+        (
+            "src/user.rs",
+            "pub fn user(x: &mut S) { x.entry(); }\n".to_owned(),
+        ),
+    ];
+    files.extend(
+        guesses
+            .iter()
+            .map(|(name, body)| (name.as_str(), body.clone())),
+    );
+    let (_t, store) = build_store(&files);
+    let r = agent::find_callers(&store, "main", "crate::S::leaf", 2, options(4000, false)).unwrap();
+
+    let confirmed: Vec<_> = r.evidence.iter().map(|e| &e.qualified_name).collect();
+    assert_eq!(confirmed, ["crate::S::entry"]);
+    let possible: Vec<_> = r
+        .possible_matches
+        .iter()
+        .map(|m| (m.qualified_name.as_str(), m.hop, m.via.as_deref()))
+        .collect();
+    assert_eq!(possible[0], ("crate::guess0", 1, None));
+    assert_eq!(possible[1], ("crate::user", 2, Some("crate::S::entry")));
+    assert_eq!(possible.len(), 8, "{possible:?}");
+    assert!(possible.iter().all(|row| !row.0.contains("beyond")));
+}
+
+#[test]
+fn deep_callees_name_the_confirmed_symbol_a_possible_match_hangs_off() {
+    let _l = KUZU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_t, store) = build_store(&[
+        (
+            "src/lib.rs",
+            "pub struct S;\nimpl S {\n    pub fn entry(&self, o: &O) { self.mid(o); }\n    fn mid(&self, o: &O) { o.far(); }\n}\n"
+                .to_owned(),
+        ),
+        (
+            "src/other.rs",
+            "pub struct O;\nimpl O {\n    pub fn far(&self) { x.farther(); }\n    pub fn farther(&self) {}\n}\n"
+                .to_owned(),
+        ),
+    ]);
+    let r =
+        agent::find_callees(&store, "main", "crate::S::entry", 3, options(4000, false)).unwrap();
+    let possible: Vec<_> = r
+        .possible_matches
+        .iter()
+        .map(|m| (m.qualified_name.as_str(), m.hop, m.via.as_deref()))
+        .collect();
+    assert_eq!(possible, [("crate::O::far", 2, Some("crate::S::mid"))]);
+}
+
+#[test]
 fn every_surface_separates_confirmed_from_possible() {
     let _l = KUZU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (_t, store) = mixed();

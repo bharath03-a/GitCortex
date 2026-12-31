@@ -10,6 +10,9 @@ the benchmark section is settled. Date and tag: to be set at tagging.
 - **Answers are stricter.** A match by name alone is no longer counted as a
   caller or callee; up to ten are listed apart as possible matches, and you can
   ask for all of them. An ambiguous name gets you a list to choose from.
+- **Rust calls through `self` are confirmed.** They were only name matches
+  before. A question about callers two hops away now also shows possible matches
+  from the second hop.
 - **The graph stays trustworthy.** An unreadable file no longer stops indexing,
   a half-written graph is refused and then repaired by itself, and each graph
   store is compacted automatically.

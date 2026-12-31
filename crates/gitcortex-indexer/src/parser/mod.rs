@@ -1,4 +1,7 @@
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 
 use gitcortex_core::{
     error::Result,
@@ -13,10 +16,13 @@ pub mod markdown;
 mod nesting;
 pub mod python;
 pub mod rust;
+mod rust_self_calls;
 pub mod typescript;
 
 #[cfg(test)]
 mod method_identity_tests;
+#[cfg(test)]
+mod self_calls_tests;
 
 pub(crate) use complexity::cyclomatic_complexity;
 
@@ -91,6 +97,8 @@ pub(crate) struct OwnedMethods {
     /// unknown or variadic).
     defs: HashMap<(String, String), Vec<MethodDef>>,
     receiver_calls: Vec<ReceiverCall>,
+    /// Owners known to inherit no methods, hence no overloads.
+    without_supertype: HashSet<String>,
 }
 
 type MethodDef = (NodeId, Option<usize>);
@@ -124,6 +132,10 @@ impl OwnedMethods {
         id
     }
 
+    pub(crate) fn has_no_supertype(&mut self, owner: &str) {
+        self.without_supertype.insert(owner.to_owned());
+    }
+
     pub(crate) fn receiver_call(&mut self, caller: NodeId, owner: &str, name: String, line: u32) {
         self.receiver_call_with_arity(caller, owner, name, None, line);
     }
@@ -145,9 +157,10 @@ impl OwnedMethods {
         });
     }
 
-    /// Bind receiver calls to the owner's method. A redefined or overloaded
-    /// name binds only when the call's arity picks exactly one fixed-arity
-    /// definition; everything else (ambiguous, inherited, dynamic) stays
+    /// Bind receiver calls to the owner's method. A sole definition binds
+    /// when the argument count is unknown or the owner inherits nothing;
+    /// otherwise the count must pick exactly one of only fixed-arity
+    /// definitions; everything else (ambiguous, inherited, dynamic) stays
     /// deferred rather than becoming an Extracted edge to a guessed target.
     pub(crate) fn resolve_into(
         self,
@@ -155,20 +168,22 @@ impl OwnedMethods {
         deferred_calls: &mut Vec<(NodeId, String, u32)>,
     ) {
         for call in self.receiver_calls {
+            let inherits = !self.without_supertype.contains(&call.owner);
             let defs = self
                 .defs
                 .get(&(call.owner, call.name.clone()))
                 .map(Vec::as_slice)
                 .unwrap_or_default();
-            match Self::pick(defs, call.arity) {
+            match Self::pick(defs, call.arity, inherits) {
                 Some(callee) => edges.push(Edge::call(call.caller, callee.clone(), call.line)),
                 None => deferred_calls.push((call.caller, call.name, call.line)),
             }
         }
     }
 
-    fn pick(defs: &[MethodDef], arity: Option<usize>) -> Option<&NodeId> {
-        if let [(only, _)] = defs {
+    fn pick(defs: &[MethodDef], arity: Option<usize>, inherits: bool) -> Option<&NodeId> {
+        // An inherited overload can fit better than a sole definition.
+        if let ([(only, _)], true) = (defs, arity.is_none() || !inherits) {
             return Some(only);
         }
         let arity = arity?;

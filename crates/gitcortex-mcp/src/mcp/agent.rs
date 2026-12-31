@@ -18,7 +18,7 @@ use serde::Serialize;
 use super::{
     guidance::hint_is_redundant,
     helpers::{confidence_rank, is_test_file, sig_line},
-    possible::{self, next_trim, PossibleMatch, Trim},
+    possible::{self, next_trim, Hidden, PossibleMatch, Trim},
     search::SearchHit,
 };
 
@@ -429,13 +429,16 @@ pub fn find_callers<S: GraphStore + ?Sized>(
     let mut frontier = vec![target.id.as_str()];
     let mut hop_pairs: Vec<Vec<(Node, EdgeConfidence)>> = Vec::new();
     let mut mix = ConfidenceMix::default();
-    let mut omitted: Vec<(Node, u8)> = Vec::new();
+    let mut omitted: Vec<Hidden> = Vec::new();
+    let mut hidden_via = HiddenVia::default();
 
     for hop in 1..=depth {
         let mut pairs = Vec::new();
         let mut hop_omitted = Vec::new();
         for target_id in &frontier {
-            pairs.extend(store.find_callers_by_id_with_confidence(branch, target_id)?);
+            let found = store.find_callers_by_id_with_confidence(branch, target_id)?;
+            hidden_via.record(target_id, &found);
+            pairs.extend(found);
         }
         frontier = collect_hop(
             &target.id.as_str(),
@@ -445,7 +448,7 @@ pub fn find_callers<S: GraphStore + ?Sized>(
             &mut hop_omitted,
             options.include_inferred,
         );
-        omitted.extend(hop_omitted.into_iter().map(|node| (node, hop)));
+        omitted.extend(hidden_via.rows(hop_omitted, hop));
         hop_pairs.push(pairs);
         if frontier.is_empty() {
             break;
@@ -1046,7 +1049,7 @@ pub fn select_symbol<S: GraphStore + ?Sized>(
             &mut omitted,
             include_inferred,
         );
-        let omitted = omitted.into_iter().map(|node| (node, 1)).collect();
+        let omitted = HiddenVia::default().rows(omitted, 1);
         inferred_omitted += still_hidden(omitted, &best).len();
         pairs.into_iter().map(|(node, _)| node).collect()
     };
@@ -1166,7 +1169,8 @@ pub fn find_callees<S: GraphStore + ?Sized>(
 
     let mut best: HashMap<String, EdgeConfidence> = HashMap::new();
     let mut visited: HashSet<String> = HashSet::from([target.id.as_str()]);
-    let mut omitted: Vec<(Node, u8)> = Vec::new();
+    let mut omitted: Vec<Hidden> = Vec::new();
+    let mut hidden_via = HiddenVia::default();
     let mut frontier = vec![target.id.as_str()];
     let mut mix = ConfidenceMix::default();
     let mut hops: Vec<Vec<(Node, EdgeConfidence)>> = Vec::new();
@@ -1174,7 +1178,9 @@ pub fn find_callees<S: GraphStore + ?Sized>(
         let mut pairs = Vec::new();
         let mut hop_omitted = Vec::new();
         for id in &frontier {
-            pairs.extend(store.find_callees_by_id_with_confidence(branch, id)?);
+            let found = store.find_callees_by_id_with_confidence(branch, id)?;
+            hidden_via.record(id, &found);
+            pairs.extend(found);
         }
         frontier = collect_hop(
             &target.id.as_str(),
@@ -1184,7 +1190,7 @@ pub fn find_callees<S: GraphStore + ?Sized>(
             &mut hop_omitted,
             options.include_inferred,
         );
-        omitted.extend(hop_omitted.into_iter().map(|node| (node, hop)));
+        omitted.extend(hidden_via.rows(hop_omitted, hop));
         hops.push(pairs);
         if frontier.is_empty() {
             break;
@@ -1852,16 +1858,49 @@ fn collect_hop(
     next
 }
 
+/// Remembers which confirmed symbol a hidden edge hangs off.
+#[derive(Default)]
+struct HiddenVia {
+    /// Qualified names of the confirmed nodes found so far.
+    names: HashMap<String, String>,
+    /// Hidden node → name of the confirmed node next to it.
+    via: HashMap<String, String>,
+}
+
+impl HiddenVia {
+    fn record(&mut self, from: &str, found: &[(Node, EdgeConfidence)]) {
+        let via = self.names.get(from).cloned();
+        for (node, confidence) in found {
+            let id = node.id.as_str();
+            if *confidence != EdgeConfidence::Inferred {
+                self.names.insert(id, node.qualified_name.clone());
+            } else if let Some(via) = &via {
+                self.via.entry(id).or_insert_with(|| via.clone());
+            }
+        }
+    }
+
+    fn rows(&self, nodes: Vec<Node>, hop: u8) -> Vec<Hidden> {
+        nodes
+            .into_iter()
+            .map(|node| Hidden {
+                via: (hop > 1)
+                    .then(|| self.via.get(&node.id.as_str()).cloned())
+                    .flatten(),
+                node,
+                hop,
+            })
+            .collect()
+    }
+}
+
 /// Nodes seen only through hidden name-only edges, once each at their nearest hop.
-fn still_hidden(
-    omitted: Vec<(Node, u8)>,
-    best: &HashMap<String, EdgeConfidence>,
-) -> Vec<(Node, u8)> {
+fn still_hidden(omitted: Vec<Hidden>, best: &HashMap<String, EdgeConfidence>) -> Vec<Hidden> {
     let mut seen = HashSet::new();
     omitted
         .into_iter()
-        .filter(|(node, _)| {
-            let id = node.id.as_str();
+        .filter(|hidden| {
+            let id = hidden.node.id.as_str();
             !best.contains_key(&id) && seen.insert(id)
         })
         .collect()

@@ -616,6 +616,14 @@ impl<'src> FileVisitor<'src> {
         let arity = node
             .child_by_field_name("parameters")
             .and_then(Self::fixed_arity);
+        let class = node.parent().and_then(|body| body.parent());
+        if class.is_some_and(|class| {
+            class.kind() == "class_declaration"
+                && class.child_by_field_name("superclass").is_none()
+                && class.child_by_field_name("interfaces").is_none()
+        }) {
+            self.methods.has_no_supertype(&owner);
+        }
         let id = self.methods.define_with_arity(Some(&owner), &name, arity);
         let kind = if node.kind() == "constructor_declaration" {
             NodeKind::Function

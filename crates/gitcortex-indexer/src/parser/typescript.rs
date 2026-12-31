@@ -574,7 +574,13 @@ impl<'src> FileVisitor<'src> {
         let name = self.text(name_node).to_owned();
         // Interface signatures have no body to call into and their scope omits
         // the interface name, so they are never receiver-call targets.
-        let owner = in_class.then(|| scope.join("."));
+        let owner = in_class.then(|| {
+            // `this` is the class itself in a static method.
+            let mut cursor = node.walk();
+            let is_static = node.children(&mut cursor).any(|c| c.kind() == "static");
+            let side = if is_static { "static " } else { "" };
+            format!("{side}{}", scope.join("."))
+        });
         let id = self.methods.define(owner.as_deref(), &name);
         let mut graph_node = self.make_node(id.clone(), NodeKind::Method, name, scope, node);
         if let Some(body) = node.child_by_field_name("body") {
