@@ -91,6 +91,8 @@ struct FileVisitor<'src> {
     methods: OwnedMethods,
     /// Qualified class of the method whose body is being visited.
     method_owner: Option<String>,
+    /// `self` or `cls` of the method being visited, unless it is bound again.
+    receiver: Option<String>,
     /// Top-level `def` / `class` names declared in this module (shadow imports).
     top_level_defs: HashSet<String>,
     /// `from pkg.mod import sym [as alias]` → `alias -> pkg.mod.sym`.
@@ -147,6 +149,7 @@ impl<'src> FileVisitor<'src> {
             fn_index: HashMap::new(),
             methods: OwnedMethods::default(),
             method_owner: None,
+            receiver: None,
             top_level_defs: HashSet::new(),
             from_imports: HashMap::new(),
             module_aliases: HashMap::new(),
@@ -402,9 +405,14 @@ impl<'src> FileVisitor<'src> {
             let saved_aliases = self.module_aliases.clone();
             let saved_modules = self.imported_modules.clone();
             self.collect_body_imports(body);
+            let receiver = (!has_staticmethod)
+                .then(|| self.receiver_name(node))
+                .flatten();
+            let saved_receiver = std::mem::replace(&mut self.receiver, receiver);
             let saved_owner = std::mem::replace(&mut self.method_owner, owner);
             self.collect_calls(body, &id);
             self.method_owner = saved_owner;
+            self.receiver = saved_receiver;
             self.local_names = saved_locals;
             self.from_imports = saved_from;
             self.module_aliases = saved_aliases;
@@ -758,13 +766,22 @@ impl<'src> FileVisitor<'src> {
                     let is_attr = child
                         .child_by_field_name("function")
                         .is_some_and(|func| func.kind() == "attribute");
-                    self.record_call(
-                        caller_id.clone(),
-                        callee,
-                        line,
-                        is_self_or_cls_attr,
-                        is_attr,
-                    );
+                    let owner = self
+                        .method_owner
+                        .as_ref()
+                        .filter(|_| is_self_or_cls_attr && self.is_receiver_call(child));
+                    if let Some(owner) = owner {
+                        self.methods
+                            .receiver_call(caller_id.clone(), owner, callee, line);
+                    } else {
+                        self.record_call(
+                            caller_id.clone(),
+                            callee,
+                            line,
+                            is_self_or_cls_attr,
+                            is_attr,
+                        );
+                    }
                 }
                 if let Some(func) = child.child_by_field_name("function") {
                     self.collect_calls(func, caller_id);
@@ -774,6 +791,10 @@ impl<'src> FileVisitor<'src> {
                 }
             } else if matches!(child.kind(), "function_definition" | "class_definition") {
                 // A nested def or class may bind its own `self`.
+                let saved_owner = self.method_owner.take();
+                self.collect_calls(child, caller_id);
+                self.method_owner = saved_owner;
+            } else if child.kind() == "lambda" && self.rebinds_receiver(child) {
                 let saved_owner = self.method_owner.take();
                 self.collect_calls(child, caller_id);
                 self.method_owner = saved_owner;
@@ -854,25 +875,29 @@ impl<'src> FileVisitor<'src> {
         if let Some(params) = fn_node.child_by_field_name("parameters") {
             self.collect_pattern_identifiers(params, &mut names);
         }
-        let Some(body) = fn_node.child_by_field_name("body") else {
-            return names;
-        };
+        if let Some(body) = fn_node.child_by_field_name("body") {
+            self.collect_body_names(body, &mut names);
+        }
+        names
+    }
+
+    fn collect_body_names(&self, body: TsNode<'_>, names: &mut HashSet<String>) {
         let mut stack = vec![body];
         while let Some(current) = stack.pop() {
             match current.kind() {
-                "assignment" | "for_statement" | "for_in_clause" => {
+                "assignment" | "augmented_assignment" | "for_statement" | "for_in_clause" => {
                     if let Some(left) = current.child_by_field_name("left") {
-                        self.collect_pattern_identifiers(left, &mut names);
+                        self.collect_pattern_identifiers(left, names);
                     }
                 }
                 "named_expression" => {
                     if let Some(name) = current.child_by_field_name("name") {
-                        self.collect_pattern_identifiers(name, &mut names);
+                        self.collect_pattern_identifiers(name, names);
                     }
                 }
-                "as_pattern" => {
+                "as_pattern" | "except_clause" => {
                     if let Some(alias) = current.child_by_field_name("alias") {
-                        self.collect_pattern_identifiers(alias, &mut names);
+                        self.collect_pattern_identifiers(alias, names);
                     }
                 }
                 "function_definition" | "class_definition" => {
@@ -885,7 +910,39 @@ impl<'src> FileVisitor<'src> {
             let mut cursor = current.walk();
             stack.extend(current.named_children(&mut cursor));
         }
-        names
+    }
+
+    /// First parameter of a method when it is `self` or `cls` and the body
+    /// never binds that name again.
+    fn receiver_name(&self, method: TsNode<'_>) -> Option<String> {
+        let params = method.child_by_field_name("parameters")?;
+        let mut cursor = params.walk();
+        let first = params
+            .named_children(&mut cursor)
+            .find(|param| param.kind() != "comment")
+            .filter(|param| !self.text(*param).starts_with('*'))?;
+        let mut names = HashSet::new();
+        self.collect_pattern_identifiers(first, &mut names);
+        let name = names
+            .into_iter()
+            .find(|name| matches!(name.as_str(), "self" | "cls"))?;
+        let mut bound = HashSet::new();
+        self.collect_body_names(method.child_by_field_name("body")?, &mut bound);
+        (!bound.contains(&name)).then_some(name)
+    }
+
+    fn rebinds_receiver(&self, lambda: TsNode<'_>) -> bool {
+        let Some(params) = lambda.child_by_field_name("parameters") else {
+            return false;
+        };
+        let mut names = HashSet::new();
+        let mut cursor = params.walk();
+        for param in params.named_children(&mut cursor) {
+            self.collect_pattern_identifiers(param, &mut names);
+        }
+        self.receiver
+            .as_ref()
+            .is_some_and(|name| names.contains(name))
     }
 
     fn collect_pattern_identifiers(&self, node: TsNode<'_>, out: &mut HashSet<String>) {
@@ -933,6 +990,14 @@ impl<'src> FileVisitor<'src> {
         obj.kind() == "identifier" && matches!(self.text(obj), "self" | "cls")
     }
 
+    /// Whether `x.m()` is a call on the receiver of the method being visited.
+    fn is_receiver_call(&self, call_node: TsNode<'_>) -> bool {
+        call_node
+            .child_by_field_name("function")
+            .and_then(|func| func.child_by_field_name("object"))
+            .is_some_and(|object| self.receiver.as_deref() == Some(self.text(object)))
+    }
+
     fn record_call(
         &mut self,
         caller_id: NodeId,
@@ -943,13 +1008,6 @@ impl<'src> FileVisitor<'src> {
     ) {
         if callee_name.is_empty() {
             return;
-        }
-        if is_self_or_cls_attr {
-            if let Some(owner) = &self.method_owner {
-                self.methods
-                    .receiver_call(caller_id, owner, callee_name, line);
-                return;
-            }
         }
         // Attribute calls never bind by bare name to a module-level function.
         let local = (!is_attr)

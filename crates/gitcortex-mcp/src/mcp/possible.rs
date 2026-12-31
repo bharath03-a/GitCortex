@@ -32,8 +32,19 @@ pub struct PossibleMatch {
     pub line: u32,
     /// Hops from the queried symbol; all hops before the last are confirmed.
     pub hop: u8,
+    /// Confirmed symbol this row was reached through, for rows past hop 1.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub is_test: bool,
+}
+
+/// A node behind a hidden name-only edge of a hop-by-hop walk.
+#[derive(Debug, Clone)]
+pub(super) struct Hidden {
+    pub(super) node: Node,
+    pub(super) hop: u8,
+    pub(super) via: Option<String>,
 }
 
 impl PossibleMatch {
@@ -44,6 +55,7 @@ impl PossibleMatch {
             file: node.file.display().to_string(),
             line,
             hop,
+            via: None,
             is_test: is_test_file(&node.file),
         }
     }
@@ -52,13 +64,16 @@ impl PossibleMatch {
 /// Rows for edges hidden during a hop-by-hop walk.
 pub(super) fn from_hops(
     relation: &str,
-    hidden: Vec<(Node, u8)>,
+    hidden: Vec<Hidden>,
     target_file: &str,
     confirmed: usize,
 ) -> Vec<PossibleMatch> {
     let rows = hidden
-        .iter()
-        .map(|(node, hop)| PossibleMatch::new(relation, node, node.span.start_line, *hop))
+        .into_iter()
+        .map(|Hidden { node, hop, via }| PossibleMatch {
+            via,
+            ..PossibleMatch::new(relation, &node, node.span.start_line, hop)
+        })
         .collect();
     rank(rows, target_file, confirmed)
 }
@@ -110,8 +125,10 @@ pub(super) fn from_edges(
     rank(rows, &target.file.display().to_string(), confirmed)
 }
 
-/// Nearest first, production before tests, other files before the target's
-/// own; every file gets one row before any file gets a second.
+/// Production before tests, other files before the target's own; every file
+/// gets one row before any file gets a second. Each row rests on a single
+/// unverified link whatever its hop, so within those groups a direct match
+/// alternates with one farther away instead of hiding it.
 fn rank(mut rows: Vec<PossibleMatch>, target_file: &str, confirmed: usize) -> Vec<PossibleMatch> {
     rows.sort_by_cached_key(|row| {
         (
@@ -133,7 +150,19 @@ fn rank(mut rows: Vec<PossibleMatch>, target_file: &str, confirmed: usize) -> Ve
             (*nth, row)
         })
         .collect();
-    ranked.sort_by_key(|(nth, row)| (row.hop, row.is_test, row.file == target_file, *nth));
+    let group = |row: &PossibleMatch| (row.is_test, row.file == target_file);
+    ranked.sort_by_key(|(nth, row)| (group(row), row.hop, *nth));
+    let mut places: HashMap<((bool, bool), bool), usize> = HashMap::new();
+    let mut ranked: Vec<_> = ranked
+        .into_iter()
+        .map(|(_, row)| {
+            let (group, farther) = (group(&row), row.hop > 1);
+            let place = places.entry((group, farther)).or_insert(0);
+            *place += 1;
+            ((group, *place, farther), row)
+        })
+        .collect();
+    ranked.sort_by_key(|(order, _)| *order);
     ranked.truncate(POSSIBLE_LIMIT.max(COMBINED_TARGET.saturating_sub(confirmed)));
     ranked.into_iter().map(|(_, row)| row).collect()
 }
@@ -177,6 +206,7 @@ mod tests {
             file: file.to_owned(),
             line: 1,
             hop,
+            via: None,
             is_test,
         }
     }
@@ -195,7 +225,18 @@ mod tests {
             .into_iter()
             .map(|r| r.qualified_name)
             .collect();
-        assert_eq!(names, ["a1", "b1", "a2", "own", "t"]);
+        assert_eq!(names, ["a1", "far", "b1", "a2", "own"]);
+    }
+
+    #[test]
+    fn direct_matches_keep_every_second_place() {
+        let direct = (0..6).map(|i| row(&format!("d{i}.rs"), "direct", 1, false));
+        let second = (0..6).map(|i| row(&format!("s{i}.rs"), "second", 2, false));
+        let third = (0..6).map(|i| row(&format!("t{i}.rs"), "third", 3, false));
+        let tests = (0..6).map(|i| row(&format!("tests/{i}.rs"), "test", 1, true));
+        let rows = tests.chain(third).chain(second).chain(direct).collect();
+        let hops: Vec<_> = rank(rows, "own.rs", 5).iter().map(|r| r.hop).collect();
+        assert_eq!(hops, [1, 2, 1, 2, 1]);
     }
 
     #[test]

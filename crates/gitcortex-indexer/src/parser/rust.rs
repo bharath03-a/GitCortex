@@ -11,7 +11,12 @@ use gitcortex_core::{
 };
 use tree_sitter::{Node as TsNode, Parser};
 
-use super::{capture_definition, nesting::with_stack, LanguageParser, ParseResult};
+use super::{
+    capture_definition,
+    nesting::with_stack,
+    rust_self_calls::{ImplScope, SelfCaller, SelfCalls},
+    LanguageParser, ParseResult,
+};
 
 // ── Public parser ─────────────────────────────────────────────────────────────
 
@@ -68,6 +73,8 @@ impl LanguageParser for RustParser {
             visitor.mod_scope = root_scope.clone();
             // Pass 3 — full walk: create nodes and edges.
             visitor.visit_items(tree.root_node(), &root_scope, None);
+            std::mem::take(&mut visitor.self_calls)
+                .resolve_into(&mut visitor.edges, &mut visitor.deferred_calls);
 
             ParseResult {
                 nodes: visitor.nodes,
@@ -133,6 +140,11 @@ struct FileVisitor<'src> {
     parent_glob_safe_in_body: bool,
     /// Local value bindings inside the current function (shadow bare calls).
     local_names: HashSet<String>,
+    self_calls: SelfCalls,
+    /// Impl block whose methods are being visited.
+    impl_scope: Option<ImplScope>,
+    /// Method that `self` belongs to in the body being walked.
+    self_caller: Option<SelfCaller>,
     deferred_calls: Vec<(NodeId, String, u32)>,
     deferred_uses: Vec<(NodeId, String)>,
     deferred_implements: Vec<(NodeId, String)>,
@@ -184,6 +196,9 @@ impl<'src> FileVisitor<'src> {
             parent_glob_safe_in_module: true,
             parent_glob_safe_in_body: false,
             local_names: HashSet::new(),
+            self_calls: SelfCalls::default(),
+            impl_scope: None,
+            self_caller: None,
             deferred_calls: Vec::new(),
             deferred_uses: Vec::new(),
             deferred_implements: Vec::new(),
@@ -406,6 +421,7 @@ impl<'src> FileVisitor<'src> {
     fn visit_items(&mut self, parent: TsNode<'_>, scope: &[String], container_id: Option<NodeId>) {
         let mut cursor = parent.walk();
         let children: Vec<TsNode<'_>> = parent.named_children(&mut cursor).collect();
+        self.self_calls.note_cfg(&children, self.source);
         for child in children {
             self.visit_item(child, scope, container_id.clone());
         }
@@ -447,6 +463,9 @@ impl<'src> FileVisitor<'src> {
                 .map(|function| function.id.clone())
                 .unwrap_or_default()
         };
+        let self_caller = self
+            .self_calls
+            .define(self.impl_scope, node, &name, &id, self.source);
         let mut graph_node = self.make_node(id.clone(), kind, name, scope, node);
 
         if let Some(body) = node.child_by_field_name("body") {
@@ -483,7 +502,9 @@ impl<'src> FileVisitor<'src> {
             let saved_glob_safe = std::mem::replace(&mut self.parent_glob_safe_in_body, glob_safe);
             let saved_imports = self.current_imports.clone();
             self.collect_body_imports(body);
+            let saved_caller = std::mem::replace(&mut self.self_caller, self_caller);
             self.collect_calls(body, &id, scope);
+            self.self_caller = saved_caller;
             self.current_imports = saved_imports;
             self.local_names = saved_locals;
             self.parent_glob_safe_in_body = saved_glob_safe;
@@ -544,12 +565,14 @@ impl<'src> FileVisitor<'src> {
         match node.kind() {
             "call_expression" => {
                 if let Some((callee, is_field_call)) = self.callee_name(node, item_scope) {
-                    self.record_call(
-                        caller_id.clone(),
-                        callee,
-                        Self::span(node).start_line,
-                        is_field_call,
-                    );
+                    let line = Self::span(node).start_line;
+                    match self.self_caller.filter(|_| Self::is_on_self(node)) {
+                        Some(caller) => {
+                            self.self_calls
+                                .call(caller_id.clone(), caller, callee, line)
+                        }
+                        None => self.record_call(caller_id.clone(), callee, line, is_field_call),
+                    }
                 }
                 if let Some(args) = node.child_by_field_name("arguments") {
                     self.collect_calls(args, caller_id, item_scope);
@@ -579,13 +602,39 @@ impl<'src> FileVisitor<'src> {
                 }
             }
             _ => {
+                // An item inside the body has its own `self`.
+                let own_self = matches!(node.kind(), "function_item" | "impl_item" | "trait_item");
+                if node.kind() == "trait_item" || node.child_by_field_name("trait").is_some() {
+                    if let Some(body) = node.child_by_field_name("body") {
+                        self.self_calls.trait_body(body, self.source);
+                    }
+                }
+                let saved_caller = own_self.then(|| self.self_caller.take());
                 let mut cursor = node.walk();
                 let children: Vec<TsNode<'_>> = node.named_children(&mut cursor).collect();
                 for child in children {
                     self.collect_calls(child, caller_id, item_scope);
                 }
+                if let Some(saved) = saved_caller {
+                    self.self_caller = saved;
+                }
             }
         }
+    }
+
+    /// Whether a call is `self.m()`, with or without type arguments.
+    fn is_on_self(call_expr: TsNode<'_>) -> bool {
+        let function =
+            call_expr
+                .child_by_field_name("function")
+                .and_then(|func| match func.kind() {
+                    "generic_function" => func.child_by_field_name("function"),
+                    _ => Some(func),
+                });
+        function
+            .filter(|func| func.kind() == "field_expression")
+            .and_then(|func| func.child_by_field_name("value"))
+            .is_some_and(|value| value.kind() == "self")
     }
 
     /// Extract `(callee_name, is_field_call)` from a `call_expression` function field.
@@ -801,6 +850,7 @@ impl<'src> FileVisitor<'src> {
         self.nodes.push(graph_node);
 
         if let Some(body) = node.child_by_field_name("body") {
+            self.self_calls.trait_body(body, self.source);
             let mut new_scope = scope.to_vec();
             new_scope.push(name);
             self.visit_items(body, &new_scope, Some(id));
@@ -845,12 +895,18 @@ impl<'src> FileVisitor<'src> {
             let children: Vec<TsNode<'_>> = body.named_children(&mut cursor).collect();
             let mut impl_scope = scope.to_vec();
             impl_scope.push(type_name);
+            if node.child_by_field_name("trait").is_some() {
+                self.self_calls.trait_body(body, self.source);
+            }
 
+            self.self_calls.note_cfg(&children, self.source);
+            self.impl_scope = self.self_calls.impl_scope(node, scope, self.source);
             for child in children {
                 if child.kind() == "function_item" {
                     self.visit_function(child, &impl_scope, type_id.clone(), NodeKind::Method);
                 }
             }
+            self.impl_scope = None;
         }
     }
 

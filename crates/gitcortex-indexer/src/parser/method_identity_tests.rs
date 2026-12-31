@@ -10,7 +10,7 @@ use gitcortex_core::{
 
 use crate::IncrementalIndexer;
 
-fn index(file: &str, source: &str) -> GraphDiff {
+pub(super) fn index(file: &str, source: &str) -> GraphDiff {
     let repo = tempfile::tempdir().expect("repo");
     let path = repo.path().join(file);
     fs::write(&path, source).expect("fixture");
@@ -172,7 +172,7 @@ fn typescript_this_calls_bind_to_the_class_not_a_free_function() {
 
 /// `(callee qualified name, callee start line, call line)` of every Extracted
 /// call out of `caller`.
-fn extracted_calls(diff: &GraphDiff, caller: &str) -> BTreeSet<(String, u32, u32)> {
+pub(super) fn extracted_calls(diff: &GraphDiff, caller: &str) -> BTreeSet<(String, u32, u32)> {
     let src = id_of(diff, caller);
     diff.added_edges
         .iter()
@@ -193,7 +193,7 @@ fn extracted_calls(diff: &GraphDiff, caller: &str) -> BTreeSet<(String, u32, u32
         .collect()
 }
 
-fn lines(source: &[&str]) -> String {
+pub(super) fn lines(source: &[&str]) -> String {
     source.join("\n") + "\n"
 }
 

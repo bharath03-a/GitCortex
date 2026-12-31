@@ -7,14 +7,14 @@ use serde_json::Value;
 
 /// `(INDEX_DERIVATION_VERSION, blake3 of canonical output)` last accepted.
 const GOLDEN: (u32, &str) = (
-    2,
-    "5823a7386e5f50aaf85e1c2a15569c5ece794ad3e10b9e3cb3aab58434604623",
+    3,
+    "26b241dbb53e2b36f617e3feaa97bfdc5574b3a02e0c1e0ccd6e010ae2802425",
 );
 
 const FIXTURE: &[(&str, &str)] = &[
     (
         "src/lib.rs",
-        "pub mod shapes;\n\npub trait Area {\n    fn area(&self) -> f64;\n}\n\npub struct Square {\n    pub side: f64,\n}\n\nimpl Area for Square {\n    fn area(&self) -> f64 {\n        scale(self.side * self.side)\n    }\n}\n\nimpl Square {\n    pub fn new(side: f64) -> Self {\n        Self { side }\n    }\n}\n\nfn scale(value: f64) -> f64 {\n    value\n}\n",
+        "pub mod shapes;\n\npub trait Area {\n    fn area(&self) -> f64;\n}\n\npub struct Square {\n    pub side: f64,\n}\n\nimpl Area for Square {\n    fn area(&self) -> f64 {\n        scale(self.side * self.side)\n    }\n}\n\nimpl Square {\n    pub fn new(side: f64) -> Self {\n        Self { side }\n    }\n\n    pub fn doubled(&mut self) -> f64 {\n        self.times(2.0)\n    }\n\n    fn times(&self, by: f64) -> f64 {\n        self.side * by\n    }\n}\n\nfn scale(value: f64) -> f64 {\n    value\n}\n",
     ),
     (
         "src/shapes.rs",

@@ -489,12 +489,15 @@ fn print_possible(matches: &[gitcortex_mcp::mcp::possible::PossibleMatch]) {
         )
     );
     for item in matches {
+        let via = item.via.as_deref().map(|via| format!("  via {via}"));
+        let via = via.unwrap_or_default();
         println!(
-            "    {} {} {}  {}",
+            "    {} {} {}  {}{}",
             paint(hint_style(), &format!("hop {}", item.hop)),
             paint(hint_style(), &item.relation),
             paint(name_style(), &item.qualified_name),
             paint(path_style(), &format!("{}:{}", item.file, item.line)),
+            paint(hint_style(), &via),
         );
     }
 }

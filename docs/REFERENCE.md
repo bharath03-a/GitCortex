@@ -1174,9 +1174,13 @@ While such matches are hidden, a response has:
 
 | Field | Description |
 |-------|-------------|
-| `possible_matches` | Unverified rows, up to 5, or as many as bring a list of fewer than 5 confirmed rows to 10 in total: `relation` (`possible_called_by`, `possible_calls`, …), `qualified_name`, `file`, `line`, `hop`, and `is_test` for tests. Nearest first, production code before tests, spread over files. When the token budget is tight, `body` is left out first, then these rows; a confirmed list longer than 5 rows can lose rows so that 3 of these stay |
+| `possible_matches` | Unverified rows, up to 5, or as many as bring a list of fewer than 5 confirmed rows to 10 in total: `relation` (`possible_called_by`, `possible_calls`, …), `qualified_name`, `file`, `line`, `hop`, `via` past hop 1, and `is_test` for tests. Production code before tests, spread over files; direct matches alternate with ones farther away. When the token budget is tight, `body` is left out first, then these rows; a confirmed list longer than 5 rows can lose rows so that 3 of these stay |
 | `coverage.confidence_mix.inferred_omitted` | How many name-only matches are hidden. For `get_subgraph` this also counts edges further from the symbol than the direct ones listed |
 | `evidence_complete` | `false` |
+
+With `depth` above 1, only confirmed links are followed. A row at hop 2 or more therefore rests on one unverified link, the last one; `via` names the confirmed symbol it was reached through. Matches behind another possible match are not listed.
+
+A call on the object itself (`self.m()`, `this.m()`, a Go method's receiver) is confirmed when its own type defines the method in the same file and nothing in that file leaves the target open. It stays a possible match when the method comes from a base class, a trait impl or default method, an embedded type, or another file, when several definitions fit (Python `@overload`, `cfg` variants), or when `self` is bound again. For Rust, a trait defined in another file is not checked: its method can win when it takes `self` differently from the type's own.
 
 Check a possible match in source before relying on it. `include_inferred=true` (CLI: `--include-inferred`) returns them as rows with `confidence: "inferred"` instead, within the usual row and token limits. `trace_path` sets `inferred_excluded: true` when it found no path without name-only edges.
 

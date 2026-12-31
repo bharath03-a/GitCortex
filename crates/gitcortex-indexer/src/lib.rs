@@ -6,7 +6,7 @@ pub use go_modules::is_go_module_file;
 pub use indexer::IncrementalIndexer;
 
 /// Bump by hand whenever unchanged source would extract to different nodes or edges.
-pub const INDEX_DERIVATION_VERSION: u32 = 2;
+pub const INDEX_DERIVATION_VERSION: u32 = 3;
 
 /// Whether a graph recorded under `recorded` needs no rebuild; unrecorded
 /// graphs come from gcx 0.8.1 or earlier.

@@ -348,7 +348,8 @@ impl<'src> FileVisitor<'src> {
         let receiver = scope
             .first()
             .cloned()
-            .and_then(|owner| Some((self.receiver_name(node)?, owner)));
+            .and_then(|owner| Some((self.receiver_name(node)?, owner)))
+            .filter(|receiver| !self.redeclares(node, receiver));
         let mut graph_node = self.make_node(id.clone(), NodeKind::Method, name, &scope, node);
 
         if let Some(body) = node.child_by_field_name("body") {
@@ -389,6 +390,34 @@ impl<'src> FileVisitor<'src> {
             .find(|param| param.kind() == "parameter_declaration")?;
         let name = param.child_by_field_name("name")?;
         Some(self.text(name).to_owned())
+    }
+
+    /// Whether a method or function literal declares the receiver variable again
+    /// other than as a parameter of the same type, or reuses the type's name, not
+    /// counting the literals inside it, which are checked when they are walked.
+    fn redeclares(&self, function: TsNode<'_>, (var, owner): &(String, String)) -> bool {
+        let same_type = |node: TsNode<'_>| {
+            node.kind() == "parameter_declaration"
+                && node.child_by_field_name("type").is_some_and(|ty| {
+                    let ty = self.text(ty);
+                    ty.strip_prefix('*').unwrap_or(ty) == owner
+                })
+        };
+        let mut stack: Vec<TsNode<'_>> = ["parameters", "result", "body"]
+            .into_iter()
+            .filter_map(|field| function.child_by_field_name(field))
+            .collect();
+        let mut names = HashSet::new();
+        while let Some(node) = stack.pop() {
+            if node.kind() != "func_literal" {
+                if !same_type(node) {
+                    self.collect_declared(node, &mut names);
+                }
+                let mut cursor = node.walk();
+                stack.extend(node.named_children(&mut cursor));
+            }
+        }
+        names.contains(var) || names.contains(owner)
     }
 
     /// Owner type when `call_expr` is `r.M()` on the current method's receiver.
@@ -848,6 +877,14 @@ impl<'src> FileVisitor<'src> {
                         }
                     }
                 }
+            } else if child.kind() == "func_literal" {
+                let shadowed = self
+                    .receiver
+                    .as_ref()
+                    .is_some_and(|receiver| self.redeclares(child, receiver));
+                let saved = shadowed.then(|| self.receiver.take()).flatten();
+                self.collect_calls(child, caller_id);
+                self.receiver = saved.or_else(|| self.receiver.take());
             } else {
                 self.collect_calls(child, caller_id);
             }
@@ -886,27 +923,32 @@ impl<'src> FileVisitor<'src> {
         let mut names = HashSet::new();
         let mut stack = vec![node];
         while let Some(current) = stack.pop() {
-            let field = match current.kind() {
-                "parameter_declaration"
-                | "variadic_parameter_declaration"
-                | "var_spec"
-                | "const_spec"
-                | "type_spec"
-                | "type_alias" => Some("name"),
-                "short_var_declaration" | "range_clause" | "receive_statement" => Some("left"),
-                "type_switch_statement" => Some("alias"),
-                _ => None,
-            };
-            if let Some(field) = field {
-                let mut cursor = current.walk();
-                for declared in current.children_by_field_name(field, &mut cursor) {
-                    self.collect_identifiers(declared, &mut names);
-                }
-            }
+            self.collect_declared(current, &mut names);
             let mut cursor = current.walk();
             stack.extend(current.named_children(&mut cursor));
         }
         names
+    }
+
+    /// Names that `node` itself declares, without its children's.
+    fn collect_declared(&self, node: TsNode<'_>, names: &mut HashSet<String>) {
+        let field = match node.kind() {
+            "parameter_declaration"
+            | "variadic_parameter_declaration"
+            | "var_spec"
+            | "const_spec"
+            | "type_spec"
+            | "type_alias" => Some("name"),
+            "short_var_declaration" | "range_clause" | "receive_statement" => Some("left"),
+            "type_switch_statement" => Some("alias"),
+            _ => None,
+        };
+        if let Some(field) = field {
+            let mut cursor = node.walk();
+            for declared in node.children_by_field_name(field, &mut cursor) {
+                self.collect_identifiers(declared, names);
+            }
+        }
     }
 
     fn collect_identifiers(&self, node: TsNode<'_>, out: &mut HashSet<String>) {
