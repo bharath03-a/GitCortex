@@ -244,14 +244,8 @@ fn a_cut_confirmed_list_says_how_many_rows_are_missing_and_where_they_are() {
             "context" => "symbol-context <name> --limit 100 --budget-tokens 8000",
             _ => "get-subgraph <name> --depth 2 --direction in --limit 100 --budget-tokens 8000",
         };
-        let each = if name == "context" {
-            " of each kind"
-        } else {
-            ""
-        };
-        let note = format!(
-            "{cut} confirmed row(s) not shown: `gcx query {command}` lists up to 100{each}. "
-        );
+        let note =
+            format!("{cut} confirmed row(s) not shown: `gcx query {command}` lists up to 100. ");
         assert!(action.starts_with(&note), "{action}");
         assert!(action.ends_with(" Verify name-only matches in source."));
         assert_eq!(action.matches("not shown").count(), 1, "{action}");
@@ -341,16 +335,13 @@ fn no_command_is_named_when_it_lists_no_more_rows() {
 }
 
 #[test]
-fn the_note_about_cut_rows_goes_before_the_last_row() {
-    for (name, data) in answers(2, 0) {
-        let smallest = size(&fit_to(&data, 1));
-        let one_row = (smallest..size(&data))
-            .map(|bytes| (bytes, fit_to(&data, bytes)))
-            .inspect(|(bytes, fitted)| assert!(size(fitted) <= *bytes, "{name} {bytes}"))
-            .map(|(_, fitted)| fitted)
-            .find(|fitted| confirmed_rows(fitted).len() == 1)
-            .unwrap();
-        assert!(!one_row.contains_key("next_action"), "{one_row:?}");
-        assert_eq!(one_row["coverage"]["truncated"], true);
+fn the_note_about_cut_rows_never_exceeds_the_limit() {
+    let (_, data) = answers(1, 0).remove(0);
+    let mut empty = data.clone();
+    empty["evidence"] = json!([]);
+    let empty = fit_to(&fit_to(&empty, 1), usize::MAX);
+    let base = size(&empty);
+    for bytes in base..base + 200 {
+        assert!(size(&fit_to(&data, bytes)) <= bytes, "{bytes}");
     }
 }

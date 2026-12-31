@@ -1195,7 +1195,7 @@ Answers of `find_callers`, `pre_edit_impact`, `find_callees`, `symbol_context` a
 3. `id` (unless you asked by ID), `name` and `visibility` in `symbol`, and `query` or `function` when it equals `symbol.qualified_name`.
 4. In each row: `symbol` or `name`, `direction`, and `is_test` when it is `false`; then `signature` and `kind`.
 5. `body`.
-6. Rows. Possible matches go down to 3, confirmed rows to 5, possible matches to 1, confirmed rows to 1. When one of each is left, `next_action` goes first, then the possible match.
+6. Rows. Possible matches go down to 3, confirmed rows to 5, possible matches to 1, confirmed rows to 1. The last row to go is a confirmed one.
 
 So a missing `is_test` means `false`, and a missing `checkout_revision` or `target_revision` means the same as `indexed_revision`. When rows are missing, `coverage.truncated` is `true`, and `next_action` says how many and which `gcx query` command lists them.
 
