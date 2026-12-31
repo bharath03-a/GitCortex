@@ -141,11 +141,13 @@ fn cut_note(data: &Data, total: usize, returned: usize, shape: &Shape) -> String
     }
     let cut = total - returned;
     let confirmed = confirmed_word(omitted_inferred(data));
-    if returned >= MAX_ROWS {
+    let one_list = shape.lists.len() == 1;
+    if one_list && returned >= MAX_ROWS {
         return format!("{cut} {confirmed}row(s) not shown: {MAX_ROWS} is the most.");
     }
     let command = full_command(data, shape);
-    format!("{cut} {confirmed}row(s) not shown: `{command}` lists up to {MAX_ROWS}.")
+    let each = if one_list { "" } else { " of each kind" };
+    format!("{cut} {confirmed}row(s) not shown: `{command}` lists up to {MAX_ROWS}{each}.")
 }
 
 /// Brings the row counts, and the note about cut rows in `next_action`, in
@@ -291,10 +293,12 @@ pub(super) fn fit(data: &mut Data, budget_bytes: usize, trailing_bytes: usize) {
             .iter()
             .find(|floor| confirmed > floor.0 || possible > floor.1)
         else {
-            // `coverage` still says that rows are missing.
-            data.remove("next_action");
             return;
         };
+        // `coverage` still says that rows are missing.
+        if confirmed <= 1 && possible <= 1 && data.remove("next_action").is_some() {
+            continue;
+        }
         if possible > floor.1 {
             pop_possible(data);
         } else {
