@@ -14,10 +14,13 @@ use super::{
 type Data = Map<String, Value>;
 
 /// Rows kept as (confirmed, possible) while the other list still has more.
-/// Three possible rows show the nearest other files next to one farther hop;
-/// two are the least that shows both a direct and a farther match. A confirmed
-/// row is a certain break, so the very last row is a confirmed one.
-const ROW_FLOORS: [(usize, usize); 5] = [(5, 3), (1, 2), (1, 1), (1, 0), (0, 0)];
+/// Three possible rows show the nearest other files next to one farther hop.
+/// A confirmed row is a certain break, so a short confirmed list goes before
+/// all possible rows but one: that one says there is more than the list shows.
+const ROW_FLOORS: [(usize, usize); 5] = [(5, 3), (5, 1), (1, 1), (1, 0), (0, 0)];
+
+/// The highest `--limit` that `gcx query` takes.
+const MAX_ROWS: usize = 100;
 
 const POSSIBLE: &str = "possible_matches";
 
@@ -27,34 +30,31 @@ struct Shape {
     lists: &'static [&'static str],
     /// Rows sit one level down, in the `callees` of each entry of `hops`.
     by_hop: bool,
-    /// CLI form without a row budget of its own, for the rows that are cut.
-    full_list: &'static str,
+    /// The `gcx query` command that answers the same question.
+    command: &'static str,
 }
 
 fn shape(data: &Data) -> Option<Shape> {
     let has = |key: &str| data.get(key).is_some_and(Value::is_array);
-    let (lists, by_hop, full_list): (&'static [_], _, _) = if has("evidence") {
-        let command = if data.contains_key("relation_counts") {
-            "get-subgraph <name> --limit 100 --budget-tokens 8000"
+    let (lists, by_hop, command): (&'static [_], _, _) = if has("evidence") {
+        let subgraph = data.contains_key("relation_counts");
+        let command = if subgraph {
+            "get-subgraph"
         } else {
-            "find-callers <name> --limit 100 --budget-tokens 8000"
+            "find-callers"
         };
         (&["evidence"], false, command)
     } else if has("hops") {
-        (&["hops"], true, "find-callees <name>")
+        (&["hops"], true, "find-callees")
     } else if has("callers") && has("callees") && has("used_by") {
-        (
-            &["used_by", "callees", "callers"],
-            false,
-            "symbol-context <name> --limit 100 --budget-tokens 8000",
-        )
+        (&["used_by", "callees", "callers"], false, "symbol-context")
     } else {
         return None;
     };
     Some(Shape {
         lists,
         by_hop,
-        full_list,
+        command,
     })
 }
 
@@ -113,23 +113,46 @@ fn pop_possible(data: &mut Data) {
     }
 }
 
-fn cut_note(cut: usize, hidden: usize, shape: &Shape) -> String {
-    if cut == 0 {
+/// The options that make `gcx query` list the rows of this answer in full.
+fn full_command(data: &Data, shape: &Shape) -> String {
+    let mut command = format!("gcx query {} <name>", shape.command);
+    let depth = data.get("depth").and_then(Value::as_u64);
+    if let Some(depth) = depth.filter(|depth| *depth > 1) {
+        command.push_str(&format!(" --depth {depth}"));
+    }
+    if let Some(direction) = data.get("direction").and_then(Value::as_str) {
+        command.push_str(&format!(" --direction {direction}"));
+    }
+    let mix = data.get("coverage").and_then(|c| c.get("confidence_mix"));
+    let guesses = mix.and_then(|mix| mix.get("inferred")?.as_u64());
+    if guesses.is_some_and(|count| count > 0) {
+        command.push_str(" --include-inferred");
+    }
+    // `find-callees` has no budget and lists the most rows by itself.
+    if !shape.by_hop {
+        command.push_str(&format!(" --limit {MAX_ROWS} --budget-tokens 8000"));
+    }
+    command
+}
+
+fn cut_note(data: &Data, total: usize, returned: usize, shape: &Shape) -> String {
+    if returned >= total {
         return String::new();
     }
-    format!(
-        "{cut} {}row(s) not shown: `gcx query {}` lists up to 100.",
-        confirmed_word(hidden),
-        shape.full_list
-    )
+    let cut = total - returned;
+    let confirmed = confirmed_word(omitted_inferred(data));
+    if returned >= MAX_ROWS {
+        return format!("{cut} {confirmed}row(s) not shown: {MAX_ROWS} is the most.");
+    }
+    let command = full_command(data, shape);
+    format!("{cut} {confirmed}row(s) not shown: `{command}` lists up to {MAX_ROWS}.")
 }
 
 /// Brings the row counts, and the note about cut rows in `next_action`, in
 /// step with the rows that are left.
 fn sync_counts(data: &mut Data, shape: &Shape) {
     let returned = confirmed_len(data, shape);
-    let hidden = omitted_inferred(data);
-    let Some(coverage) = data.get_mut("coverage").and_then(Value::as_object_mut) else {
+    let Some(coverage) = data.get("coverage").and_then(Value::as_object) else {
         return;
     };
     let count = |coverage: &Data, key: &str| coverage.get(key).and_then(Value::as_u64);
@@ -137,11 +160,12 @@ fn sync_counts(data: &mut Data, shape: &Shape) {
         .or_else(|| count(coverage, "direct_relations"))
         .unwrap_or(0) as usize;
     let before = count(coverage, "returned").unwrap_or(0) as usize;
-    coverage.insert("returned".to_owned(), json!(returned));
-    coverage.insert("truncated".to_owned(), json!(returned < total));
-
-    let old_note = cut_note(total.saturating_sub(before), hidden, shape);
-    let note = cut_note(total.saturating_sub(returned), hidden, shape);
+    let old_note = cut_note(data, total, before, shape);
+    let note = cut_note(data, total, returned, shape);
+    if let Some(coverage) = data.get_mut("coverage").and_then(Value::as_object_mut) {
+        coverage.insert("returned".to_owned(), json!(returned));
+        coverage.insert("truncated".to_owned(), json!(returned < total));
+    }
     let action = data.get("next_action").and_then(Value::as_str);
     let action = action.unwrap_or_default();
     let rest = action.strip_prefix(&old_note).unwrap_or(action).trim();
@@ -267,6 +291,8 @@ pub(super) fn fit(data: &mut Data, budget_bytes: usize, trailing_bytes: usize) {
             .iter()
             .find(|floor| confirmed > floor.0 || possible > floor.1)
         else {
+            // `coverage` still says that rows are missing.
+            data.remove("next_action");
             return;
         };
         if possible > floor.1 {

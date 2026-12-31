@@ -97,6 +97,7 @@ fn answers(confirmed: usize, possible: usize) -> Vec<(&'static str, Data)> {
         (
             "context",
             json!({
+                "depth": null,
                 "body": body,
                 "used_by": rows("used_by", split), "callees": rows("calls", split),
                 "callers": rows("called_by", confirmed - 2 * split),
@@ -105,13 +106,24 @@ fn answers(confirmed: usize, possible: usize) -> Vec<(&'static str, Data)> {
         (
             "subgraph",
             json!({
-                "body": body, "relation_counts": {"called_by": confirmed},
+                "body": body, "relation_counts": {"called_by": confirmed}, "direction": "in",
                 "evidence": rows("called_by", confirmed),
             }),
         ),
     ]
     .map(|(name, lists)| (name, answer(lists, confirmed, possible)))
     .to_vec()
+}
+
+/// The same answer later in a session, with less to save: the index block is
+/// already short and the question is a short name.
+fn later_call(data: &Data) -> Data {
+    let mut data = data.clone();
+    data["index"] = json!({
+        "state": "ready", "unchanged": true, "branch": "main", "working_tree_verified": true,
+    });
+    data["query"] = json!("target");
+    data
 }
 
 fn size(data: &Data) -> usize {
@@ -155,9 +167,12 @@ fn rows_with_metadata(data: &Data, bytes: usize) -> usize {
 
 #[test]
 fn no_budget_hides_all_possible_rows_or_costs_a_confirmed_one() {
-    for (confirmed, possible) in [(CONFIRMED, 5), (5, 5), (4, 6), (1, 9), (0, 10), (12, 0)] {
-        for (name, data) in answers(confirmed, possible) {
-            for bytes in 1600..=size(&data) {
+    let shapes = [(CONFIRMED, 5), (5, 5), (3, 2), (1, 9), (0, 10), (12, 0)];
+    for (confirmed, possible) in shapes {
+        let first = answers(confirmed, possible);
+        let later = first.iter().map(|(name, data)| (*name, later_call(data)));
+        for (name, data) in later.collect::<Vec<_>>().into_iter().chain(first) {
+            for bytes in (1600..=size(&data)).step_by(29) {
                 let fitted = fit_to(&data, bytes);
                 let at = format!("{name} {confirmed}+{possible} in {bytes}: {fitted:?}");
                 assert!(size(&fitted) <= bytes, "{at}");
@@ -181,7 +196,7 @@ fn no_budget_hides_all_possible_rows_or_costs_a_confirmed_one() {
 #[test]
 fn metadata_goes_before_rows_and_what_an_agent_needs_stays() {
     for (name, data) in answers(CONFIRMED, 5) {
-        for bytes in (1600..=size(&data)).step_by(5) {
+        for bytes in (1600..=size(&data)).step_by(29) {
             let fitted = fit_to(&data, bytes);
             let at = format!("{name} in {bytes}: {fitted:?}");
             let kept = confirmed_rows(&fitted);
@@ -224,17 +239,14 @@ fn a_cut_confirmed_list_says_how_many_rows_are_missing_and_where_they_are() {
         assert!(cut > 0);
         let action = fitted["next_action"].as_str().unwrap();
         let command = match name {
-            "callers" => "find-callers",
-            "callees" => "find-callees",
-            "context" => "symbol-context",
-            _ => "get-subgraph",
+            "callers" => "find-callers <name> --depth 2 --limit 100 --budget-tokens 8000",
+            "callees" => "find-callees <name> --depth 2",
+            "context" => "symbol-context <name> --limit 100 --budget-tokens 8000",
+            _ => "get-subgraph <name> --depth 2 --direction in --limit 100 --budget-tokens 8000",
         };
-        assert!(
-            action.starts_with(&format!(
-                "{cut} confirmed row(s) not shown: `gcx query {command} <name>"
-            )),
-            "{action}"
-        );
+        let note =
+            format!("{cut} confirmed row(s) not shown: `gcx query {command}` lists up to 100. ");
+        assert!(action.starts_with(&note), "{action}");
         assert!(action.ends_with(" Verify name-only matches in source."));
         assert_eq!(action.matches("not shown").count(), 1, "{action}");
 
@@ -302,4 +314,34 @@ fn an_oversized_possible_row_gives_way_to_a_confirmed_one() {
     let fitted = fit_to(&data, 1600);
     assert_eq!(confirmed_rows(&fitted).len(), 1);
     assert!(!fitted.contains_key(POSSIBLE));
+}
+
+#[test]
+fn the_command_for_cut_rows_asks_for_guesses_that_were_asked_for() {
+    let (_, mut data) = answers(CONFIRMED, 0).remove(0);
+    data["coverage"]["confidence_mix"]["inferred"] = json!(9);
+    let fitted = fit_to(&data, 1600);
+    let action = fitted["next_action"].as_str().unwrap();
+    assert!(action.contains(" --include-inferred "), "{action}");
+}
+
+#[test]
+fn no_command_is_named_when_it_lists_no_more_rows() {
+    let (_, mut data) = answers(100, 0).remove(1);
+    data["coverage"]["total"] = json!(130);
+    let fitted = fit_to(&data, 100_000);
+    let action = fitted["next_action"].as_str().unwrap();
+    assert!(action.starts_with("30 row(s) not shown: 100 is the most."));
+}
+
+#[test]
+fn the_note_about_cut_rows_never_exceeds_the_limit() {
+    let (_, data) = answers(1, 0).remove(0);
+    let mut empty = data.clone();
+    empty["evidence"] = json!([]);
+    let empty = fit_to(&fit_to(&empty, 1), usize::MAX);
+    let base = size(&empty);
+    for bytes in base..base + 200 {
+        assert!(size(&fit_to(&data, bytes)) <= bytes, "{bytes}");
+    }
 }

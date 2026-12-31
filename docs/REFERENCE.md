@@ -1188,13 +1188,14 @@ Check a possible match in source before relying on it. `include_inferred=true` (
 
 #### What a full answer leaves out
 
-`find_callers`, `pre_edit_impact`, `find_callees`, `symbol_context` and `get_subgraph`, and the `agent-json` output of the same `gcx query` commands, have a token limit. An answer that is over it is shortened in this order, and only as far as needed:
+Answers of `find_callers`, `pre_edit_impact`, `find_callees`, `symbol_context` and `get_subgraph`, and the `agent-json` output of `gcx query find-callers`, `symbol-context` and `get-subgraph`, have a token limit. An answer that is over it is shortened in this order, and only as far as needed:
 
 1. General advice in `next`.
-2. Second copies: `checkout_revision` and `target_revision` when they equal `indexed_revision`, `checkout_branch` and the top-level `branch` when they equal `index.branch`, `query` or `function` when it equals `symbol.qualified_name`, and `index.next_action` when the index is `ready` or `warning` says the same.
-3. In `symbol`: `id` (unless you asked by ID), `name` and `visibility`. In each row: `symbol` or `name`, `direction`, and `is_test` when it is `false`.
-4. `signature` and `kind` of each row, then `body`.
-5. Rows. Possible matches go down to 3, confirmed rows to 5, possible matches to 2, confirmed rows to 1. The last row to go is a confirmed one.
+2. Second copies about the index: `checkout_revision` and `target_revision` when they equal `indexed_revision`, `checkout_branch` and the top-level `branch` when they equal `index.branch`, and `index.next_action` when the index is `ready` or `warning` says the same.
+3. `id` (unless you asked by ID), `name` and `visibility` in `symbol`, and `query` or `function` when it equals `symbol.qualified_name`.
+4. In each row: `symbol` or `name`, `direction`, and `is_test` when it is `false`; then `signature` and `kind`.
+5. `body`.
+6. Rows. Possible matches go down to 3, confirmed rows to 5, possible matches to 1, confirmed rows to 1. The last row to go is a confirmed one.
 
 So a missing `is_test` means `false`, and a missing `checkout_revision` or `target_revision` means the same as `indexed_revision`. When rows are missing, `coverage.truncated` is `true`, and `next_action` says how many and which `gcx query` command lists them.
 
