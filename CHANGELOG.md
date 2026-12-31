@@ -11,9 +11,11 @@ are tag dates.
 
 ### Added
 - **Stores of deleted checkouts and worktrees are removed automatically (GCX-139):** once a day after a git hook, in the background, `gcx` removes a store whose recorded checkout was deleted, once it has been unused and its checkout missing for 7 days. The folder that held the checkout must still be the recorded one, except in the system's temporary folders, where it may be gone too. Stores on unmounted drives and network shares, of locked worktrees, in use, or without a recorded checkout are kept. `gcx storage auto-cleanup` shows what will be removed and why the rest is kept; `gcx storage auto-cleanup off` switches it off. Removals are logged, and `gcx status` mentions them for a week. The first run comes a day after the first hook. Only stores that this version or 0.8.3 has opened carry the needed evidence; for temporary folders, only this version.
+- **`gcx storage prune --unrecorded` finds stores that nobody needs among those without a recorded checkout (GCX-153):** gcx before 0.8.0 did not record it. The command searches the home and temporary folders for checkouts and lists only stores that match none, are not in use, and were not used for 30 days, with size, last use and branches. It cannot recognise a checkout elsewhere, such as on another drive: `--search <FOLDER>` adds a folder and `--keep <STORE>` keeps a store. `--apply` deletes only what a preview of the last 24 hours listed. It never runs automatically.
 
 ### Changed
 - **`gcx storage prune --orphaned` offers every store that automatic cleanup removes**, without the 7-day wait. New are checkouts in the system's temporary folders whose parent folder is gone too. No longer offered are checkouts whose parent folder was replaced by another one, as after ejecting a drive, and locked worktrees.
+- **`gcx storage prune --unknown-older-than` keeps stores of existing checkouts:** it went by age alone. It is now `--unrecorded` with another number of days, and `--apply` needs a preview first (GCX-153).
 
 ## [0.8.3]
 

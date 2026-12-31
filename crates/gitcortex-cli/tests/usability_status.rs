@@ -169,7 +169,7 @@ fn status_counts_stores_without_a_recorded_checkout() {
     exit(
         &f.run(&["status"]),
         0,
-        "1 store (2.0 KiB) has no recorded checkout and is never removed automatically; some may be in use. Preview: gcx storage prune --unknown-older-than 30",
+        "1 store (2.0 KiB) has no recorded checkout and is never removed automatically; some may be in use. Preview: gcx storage prune --unrecorded",
     );
     add("00000000000000dd", "graph.kuzu");
     f.git(&["branch", "other"]);

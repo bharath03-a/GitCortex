@@ -303,7 +303,7 @@ fn a_kill_at_any_step_of_a_prune_loses_nothing() {
     let policy = PrunePolicy {
         orphaned: false,
         backups: true,
-        unknown_older_than_days: None,
+        unrecorded: None,
     };
     let plan = plan_prune(root.path(), &policy).unwrap();
     assert_eq!(plan.items.len(), 2);

@@ -58,7 +58,7 @@ fn unrecorded_stores_line(stores: UnrecordedStores) -> String {
         ("stores", "have", "are")
     };
     format!(
-        "{} {noun} ({}) {have} no recorded checkout and {are} never removed automatically; some may be in use. Preview: gcx storage prune --unknown-older-than 30",
+        "{} {noun} ({}) {have} no recorded checkout and {are} never removed automatically; some may be in use. Preview: gcx storage prune --unrecorded",
         stores.count,
         format_bytes(stores.bytes),
     )

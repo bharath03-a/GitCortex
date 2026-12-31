@@ -790,7 +790,7 @@ note:       Verify source and tests; ignored, oversized, unsupported, and dynami
 If the data root holds stores with no recorded checkout (written by gcx 0.7 or earlier), a last line gives their count and size:
 
 ```
-31 stores (996.0 MiB) have no recorded checkout and are never removed automatically; some may be in use. Preview: gcx storage prune --unknown-older-than 30
+31 stores (996.0 MiB) have no recorded checkout and are never removed automatically; some may be in use. Preview: gcx storage prune --unrecorded
 ```
 
 For a week after automatic cleanup removed stores, another line gives their count, their size and the path of the log. Both are also printed when the index is not ready (exit `3`).
@@ -811,7 +811,7 @@ gcx storage <SUBCOMMAND>
 |------------|-------|-------------|
 | `list` | `[--all] [--json]` | Show disk usage, status, and branch inventory for the current repository (or every local store with `--all`). |
 | `summary` | | Emit path-free JSON totals by component across the local data root and model cache. |
-| `prune` | `[--orphaned] [--backups] [--unknown-older-than <DAYS>] [--apply]` | Plan or remove orphaned repo stores (those that [automatic cleanup](#automatic-cleanup) removes, without its 7-day wait, and stores of gcx before 0.8.4 with less evidence), historical `*.bak-*` / `graph.kuzu.pre-compact-*` backups, or metadata-less stores whose regular `graph.kuzu` file and WAL are both old. Unrecognized directories without a graph are preserved. A `graph.kuzu.pre-compact-*` backup or `*.bak-*` directory is removed only when its live graph can be read and returns the same rows; otherwise it is kept and the reason is printed. A store that another process has open or is about to open is skipped. `--apply` also deletes what an interrupted removal left behind. |
+| `prune` | `[--orphaned] [--backups] [--unrecorded \| --unknown-older-than <DAYS>] [--search <FOLDER>] [--keep <STORE>] [--apply]` | Plan or remove orphaned repo stores (those that [automatic cleanup](#automatic-cleanup) removes, without its 7-day wait, and stores of gcx before 0.8.4 with less evidence), historical `*.bak-*` / `graph.kuzu.pre-compact-*` backups, or [stores without a recorded checkout](#stores-without-a-recorded-checkout) that nothing speaks for. Unrecognized directories without a graph are preserved. `--keep` leaves out a listed store without a recorded checkout, given by its name or path. A `graph.kuzu.pre-compact-*` backup or `*.bak-*` directory is removed only when its live graph can be read and returns the same rows; otherwise it is kept and the reason is printed. A store that another process has open or is about to open is skipped. `--apply` also deletes what an interrupted removal left behind. |
 | `auto-cleanup` | `[on\|off]` | Show what [automatic cleanup](#automatic-cleanup) removes next and why other stores without a checkout are kept, or switch it on or off. |
 | `gc` | `[--apply]` | Plan or drop deleted branch tables and stale detached snapshots for the current repository. |
 | `compact` | `[--apply] [--if-needed]` | Report the graph payload size, or with `--apply` reclaim unused space inside `graph.kuzu` via atomic payload swap. `--if-needed` requires `--apply` and makes one conditional, nonblocking attempt. |
@@ -821,6 +821,9 @@ gcx storage list --all
 gcx storage summary                          # path-free support report
 gcx storage prune --orphaned --backups        # dry-run plan
 gcx storage prune --orphaned --backups --apply
+gcx storage prune --unrecorded                # dry-run plan; searches for checkouts
+gcx storage prune --unrecorded --search /Volumes/work --keep 1f2e3d4c5b6a7980
+gcx storage prune --unrecorded --search /Volumes/work --keep 1f2e3d4c5b6a7980 --apply
 gcx storage auto-cleanup                      # preview; changes nothing
 gcx storage auto-cleanup off
 gcx storage gc                                # dry-run plan
@@ -844,6 +847,19 @@ At most once a day, after a git hook, `gcx` starts a background process that rem
 All of it is checked again while the store is locked. The store is then moved to `.lifecycle/trash/` and deleted there. Any doubt keeps the store, including a folder that does not answer within 5 seconds. Stores without a recorded checkout are never removed automatically. Nothing is removed in containers, or if the data folder is on a network share or (on macOS) on another volume than `/Users`, because another machine could use it.
 
 The first run comes a day after the first hook. `gcx storage auto-cleanup` shows what the next run removes and why it keeps other stores without a checkout. `gcx storage auto-cleanup off` switches it off for the whole data root; `on` starts the 7 days again. Each removal is logged in `.lifecycle/cleanup.log`. A checkout that was moved has a new store at its new path, so the old one is removed. If a store is removed and its checkout comes back, the next index run builds it again.
+
+#### Stores without a recorded checkout
+
+gcx before 0.8.0 did not write down which checkout a store belongs to. The name of a store is a hash of that path, so `gcx storage prune --unrecorded` searches for checkouts and compares them. It lists a store for deletion only if all of this holds:
+
+- No folder that was found has the path that gives this name.
+- No file in the store changed in the last 30 days. gcx 0.7 and later change one at every open. `--unknown-older-than <DAYS>` does the same with another number of days.
+- No process has the store open. This includes daemons of gcx 0.7 and later. gcx 0.6 and earlier did not lock stores, so for them only the last change counts.
+- The store holds a graph and no files that `gcx` does not know.
+
+It searches the home folder, the temporary folders, and the worktrees that the repositories there know, also those that are locked or whose drive is not connected. A checkout anywhere else, such as on another drive or in another folder, cannot be recognised, and its store is listed: add `--search <FOLDER>` (repeatable) for such a folder. A folder given with `--search` is searched completely, with the drives mounted in it, so `--search /Volumes` covers all connected drives on macOS. Folders that cannot be read are shown as `not searched`, and so are parts of the home and temporary folders that are left out: other drives, and on macOS the data of other apps (`~/Library/Containers`, `~/Library/Group Containers`). The search can take a minute. A network share that does not answer can stop it; nothing is deleted then, and Ctrl-C ends it.
+
+The list shows the size, last use and branches of each store, and why other stores without a recorded checkout are kept. Nothing is deleted without `--apply`. It searches again and deletes only stores that the last preview listed, at most 24 hours ago, so run the preview first. Each preview counts for one `--apply`, and a new preview cancels the one before, even if it does not finish. The preview keeps that list in `.lifecycle/offered`. This never runs automatically. Opening a store with gcx 0.8.0 or later records its checkout, and from then on `--orphaned` and automatic cleanup apply to it.
 
 The backup comparison scans graph tables. It does not check Kuzu's index pages,
 so it cannot detect every kind of damage. Some damaged graphs also make Kuzu

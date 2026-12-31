@@ -630,6 +630,7 @@ fn runs_are_claimed_once_a_day() {
     assert!(!claim_run(root, T0 + 5 * DAY).unwrap());
     assert_eq!(last_run(root), Some(T0 + 4 * DAY));
     assert!(!claim_run(&root.join("missing"), T0).unwrap());
+    run(&root.join("missing"), T0).unwrap();
     assert!(!root.join("missing").exists());
 }
 
@@ -827,7 +828,7 @@ fn prune_offers_the_stores_that_runs_remove() {
     let policy = PrunePolicy {
         orphaned: true,
         backups: false,
-        unknown_older_than_days: None,
+        unrecorded: None,
     };
     let offered = || {
         plan_prune(&branch::data_root(), &policy)

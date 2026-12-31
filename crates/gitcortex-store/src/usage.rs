@@ -12,6 +12,7 @@ use crate::{
     lifecycle::{self, LIFECYCLE_DIR},
     meta::{self, BranchEntry, RepoMeta},
     swap::{self, SwapFiles, BACKUP_PREFIX, DISCARD_PREFIX},
+    unrecorded::{self, Kept, Why},
 };
 
 /// Classification of an on-disk entry inside a repository data directory.
@@ -371,8 +372,7 @@ pub fn unrecorded_stores(root: &Path) -> Result<UnrecordedStores> {
         let dir = entry.path();
         if !entry.file_type()?.is_dir()
             || is_backup_dir_name(&entry.file_name().to_string_lossy())
-            || swap::exists(&dir.join("repo.json"))
-            || !regular_file(&dir.join("graph.kuzu"))
+            || !unrecorded::is_unrecorded(&dir)
         {
             continue;
         }
@@ -491,15 +491,15 @@ pub fn summarize_storage_roots(data_root: &Path, cache_root: &Path) -> Result<St
 // ── Storage pruning (`gcx storage prune`) ────────────────────────────────────
 
 /// Policy controlling which store entries [`plan_prune`] selects for removal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrunePolicy {
     /// Remove [`RepoStatus::Orphaned`] stores.
     pub orphaned: bool,
     /// Remove historical `*.bak-*` dirs and leftover `graph.kuzu.pre-compact-*` payloads.
     pub backups: bool,
-    /// Remove `Unknown` (metadata-less) stores whose graph and WAL were last
-    /// modified at least this many days old. `None` never selects `Unknown` stores.
-    pub unknown_older_than_days: Option<u32>,
+    /// Remove `Unknown` (metadata-less) stores that nothing speaks for. `None` never
+    /// selects `Unknown` stores.
+    pub unrecorded: Option<unrecorded::Policy>,
 }
 
 impl Default for PrunePolicy {
@@ -507,7 +507,7 @@ impl Default for PrunePolicy {
         Self {
             orphaned: true,
             backups: true,
-            unknown_older_than_days: None,
+            unrecorded: None,
         }
     }
 }
@@ -515,10 +515,56 @@ impl Default for PrunePolicy {
 /// Dry-run plan produced by [`plan_prune`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrunePlan {
-    unknown_older_than_days: Option<u32>,
+    unused_days: Option<u32>,
     identities: std::collections::HashMap<PathBuf, TargetIdentity>,
     pub items: Vec<(RepoUsage, &'static str)>,
     pub bytes: u64,
+    /// Unrecorded stores that are not in `items`, if the policy asks for them, and
+    /// what the user asked to keep.
+    pub kept: Vec<Kept>,
+}
+
+impl PrunePlan {
+    /// The same plan without `stores`, given by name or by path. Fails if one of
+    /// them is not in the plan, because a typing error would delete it.
+    pub fn keeping(self, stores: &[PathBuf]) -> Result<Self> {
+        let is_it = |usage: &RepoUsage, store: &PathBuf| usage.dir.file_name() == store.file_name();
+        for store in stores {
+            let listed = self.items.iter().any(|(usage, _)| is_it(usage, store))
+                || self.kept.iter().any(|kept| is_it(&kept.store, store));
+            if store.file_name().is_none() || !listed {
+                return Err(GitCortexError::Store(format!(
+                    "{} is not one of the listed stores; nothing was deleted",
+                    store.display()
+                )));
+            }
+        }
+        Ok(self.without(Why::Asked, |usage| {
+            stores.iter().any(|store| is_it(usage, store))
+        }))
+    }
+
+    /// The same plan without unrecorded stores that are not in `offered`.
+    pub fn only_offered(self, offered: &std::collections::HashSet<String>) -> Self {
+        self.without(Why::NotOffered, |usage| {
+            usage.status == RepoStatus::Unknown && !offered.contains(&usage.repo_id)
+        })
+    }
+
+    fn without(self, why: Why, keep: impl Fn(&RepoUsage) -> bool) -> Self {
+        let (kept, items): (Vec<_>, Vec<_>) =
+            self.items.into_iter().partition(|(usage, _)| keep(usage));
+        let kept = kept.into_iter().map(|(store, _)| Kept {
+            store,
+            why: why.clone(),
+        });
+        Self {
+            bytes: items.iter().map(|(usage, _)| usage.bytes).sum(),
+            items,
+            kept: self.kept.into_iter().chain(kept).collect(),
+            ..self
+        }
+    }
 }
 
 /// Outcome returned by [`apply_prune`].
@@ -643,48 +689,12 @@ fn is_swap_leftover(file_name: &str) -> bool {
     })
 }
 
-/// When the graph or its WAL last changed. A store in use can go a long time
-/// without a checkpoint, and only the WAL shows it.
-fn unknown_dir_reference_mtime(dir: &Path) -> Option<std::time::SystemTime> {
-    // A directory timestamp alone is not evidence of a GCX store. Avoid
-    // following symlinks or treating unreadable metadata as missing.
-    if !matches!(fs::symlink_metadata(dir.join("repo.json")), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-    {
-        return None;
-    }
-    let [db, wal] = branch::payload_files_in_dir(dir);
-    let graph = fs::symlink_metadata(db).ok()?;
-    if !graph.is_file() {
-        return None;
-    }
-    let graph_modified = graph.modified().ok()?;
-    match fs::symlink_metadata(wal) {
-        Ok(wal) if wal.is_file() => Some(graph_modified.max(wal.modified().ok()?)),
-        Ok(_) => None,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(graph_modified),
-        Err(_) => None,
-    }
-}
-
-fn is_older_than_days(mtime: std::time::SystemTime, days: u32, now: std::time::SystemTime) -> bool {
-    let threshold = std::time::Duration::from_secs(u64::from(days).saturating_mul(86_400));
-    match now.duration_since(mtime) {
-        Ok(age) => age >= threshold,
-        Err(_) => false,
-    }
-}
-
-fn is_still_old(dir: &Path, days: Option<u32>) -> bool {
-    days.zip(unknown_dir_reference_mtime(dir))
-        .is_some_and(|(days, mtime)| is_older_than_days(mtime, days, std::time::SystemTime::now()))
-}
-
 /// Compute a dry-run [`PrunePlan`] for `root` under `policy`. Never deletes files.
 pub fn plan_prune(root: &Path, policy: &PrunePolicy) -> Result<PrunePlan> {
-    let now = std::time::SystemTime::now();
     let repos = scan_store_root(root)?;
     let mut items: Vec<(RepoUsage, &'static str)> = Vec::new();
     let mut bytes = 0u64;
+    let mut kept = Vec::new();
 
     for repo in repos {
         match repo.status {
@@ -699,14 +709,18 @@ pub fn plan_prune(root: &Path, policy: &PrunePolicy) -> Result<PrunePlan> {
                 continue;
             }
             RepoStatus::Unknown => {
-                if let Some(days) = policy.unknown_older_than_days {
-                    if let Some(mtime) = unknown_dir_reference_mtime(&repo.dir) {
-                        if is_older_than_days(mtime, days, now) {
-                            bytes = bytes.saturating_add(repo.bytes);
-                            items.push((repo, "unknown"));
-                            continue;
-                        }
-                    }
+                let asked = policy
+                    .unrecorded
+                    .as_ref()
+                    .filter(|_| unrecorded::is_unrecorded(&repo.dir));
+                if let Some(policy) = asked {
+                    let Some(why) = unrecorded::why_kept(&repo, policy) else {
+                        bytes = bytes.saturating_add(repo.bytes);
+                        items.push((repo, "unrecorded"));
+                        continue;
+                    };
+                    let store = repo.clone();
+                    kept.push(Kept { store, why });
                 }
             }
             RepoStatus::Unreachable => {
@@ -760,9 +774,10 @@ pub fn plan_prune(root: &Path, policy: &PrunePolicy) -> Result<PrunePlan> {
         identities.insert(usage.dir.clone(), target_identity(&usage.dir, &metadata));
     }
     Ok(PrunePlan {
-        unknown_older_than_days: policy.unknown_older_than_days,
+        unused_days: policy.unrecorded.as_ref().map(|policy| policy.unused_days),
         items,
         bytes,
+        kept,
         identities,
     })
 }
@@ -842,7 +857,7 @@ pub fn apply_prune(plan: &PrunePlan) -> Result<PruneReport> {
             // including Git reachability, before removing a directory.
             if inspect_repo_dir(target)? != *usage
                 || (usage.status == RepoStatus::Unknown
-                    && !is_still_old(target, plan.unknown_older_than_days))
+                    && !unrecorded::is_still_removable(target, plan.unused_days))
             {
                 report.skipped_changed.push(target.clone());
                 continue;
