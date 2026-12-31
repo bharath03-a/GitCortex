@@ -306,6 +306,7 @@ impl<'src> FileVisitor<'src> {
 
         let mut class_scope = scope.to_vec();
         class_scope.push(name.clone());
+        self.note_supertypes(node, &class_scope);
 
         // Visit class body
         if let Some(body) = node.child_by_field_name("body") {
@@ -394,6 +395,7 @@ impl<'src> FileVisitor<'src> {
 
         let mut nested_scope = scope.to_vec();
         nested_scope.push(name);
+        self.note_supertypes(node, &nested_scope);
         if let Some(body) = node.child_by_field_name("body") {
             let mut c = body.walk();
             for child in body.named_children(&mut c).collect::<Vec<_>>() {
@@ -607,6 +609,14 @@ impl<'src> FileVisitor<'src> {
         Some(id)
     }
 
+    fn note_supertypes(&mut self, class: TsNode<'_>, scope: &[String]) {
+        if class.child_by_field_name("superclass").is_none()
+            && class.child_by_field_name("interfaces").is_none()
+        {
+            self.methods.has_no_supertype(&scope.join("."));
+        }
+    }
+
     fn visit_method(&mut self, node: TsNode<'_>, scope: &[String], container_id: NodeId) {
         let Some(name_node) = node.child_by_field_name("name") else {
             return;
@@ -616,14 +626,6 @@ impl<'src> FileVisitor<'src> {
         let arity = node
             .child_by_field_name("parameters")
             .and_then(Self::fixed_arity);
-        let class = node.parent().and_then(|body| body.parent());
-        if class.is_some_and(|class| {
-            class.kind() == "class_declaration"
-                && class.child_by_field_name("superclass").is_none()
-                && class.child_by_field_name("interfaces").is_none()
-        }) {
-            self.methods.has_no_supertype(&owner);
-        }
         let id = self.methods.define_with_arity(Some(&owner), &name, arity);
         let kind = if node.kind() == "constructor_declaration" {
             NodeKind::Function

@@ -15,14 +15,15 @@ enum SelfMode {
     Mut,
 }
 
-/// The impl block being visited.
-#[derive(Clone)]
+/// The impl block being visited. Texts are interned, since a file can repeat a
+/// long one for every block and call.
+#[derive(Clone, Copy)]
 pub(super) struct ImplScope {
-    owner: String,
+    owner: usize,
     /// Identity of the block within the file.
     block: usize,
     /// Type parameters, type and where clause, whitespace-normalized.
-    header: String,
+    header: usize,
     /// Type arguments written; a missing one means the parameter's default.
     arity: usize,
     /// Applies to every instance of the owner with `arity` sized arguments.
@@ -34,7 +35,7 @@ pub(super) struct ImplScope {
 }
 
 /// The method whose body is being visited.
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 pub(super) struct SelfCaller {
     scope: ImplScope,
     mode: SelfMode,
@@ -56,17 +57,61 @@ struct SelfCall {
 
 #[derive(Default)]
 pub(super) struct SelfCalls {
+    texts: HashMap<String, usize>,
+    /// Items under a `cfg` attribute, by node.
+    cfg_items: HashSet<usize>,
     /// `(owner, name)` → inherent definitions.
-    inherent: HashMap<(String, String), Vec<InherentMethod>>,
+    inherent: HashMap<(usize, String), Vec<InherentMethod>>,
     /// Method names of the traits declared and implemented in the file.
     trait_methods: HashSet<String>,
     calls: Vec<SelfCall>,
 }
 
 impl ImplScope {
+    /// Whether a method of this block exists wherever `caller`'s block applies.
+    fn covers(&self, caller: &Self) -> bool {
+        self.block == caller.block
+            || (!self.cfg
+                && (self.header == caller.header
+                    || (self.unconditional && self.arity == caller.arity && !caller.unsized_args)))
+    }
+}
+
+impl SelfCalls {
+    fn intern(&mut self, text: String) -> usize {
+        let next = self.texts.len();
+        *self.texts.entry(text).or_insert(next)
+    }
+
+    /// Note which of these siblings an outer attribute can remove or rewrite.
+    /// Walking back from each item instead is quadratic.
+    pub(super) fn note_cfg(&mut self, siblings: &[TsNode<'_>], source: &[u8]) {
+        let mut gated = false;
+        for sibling in siblings {
+            match sibling.kind() {
+                "attribute_item" => {
+                    gated |= sibling
+                        .utf8_text(source)
+                        .is_ok_and(|text| text.contains("cfg"));
+                }
+                "line_comment" | "block_comment" => {}
+                _ => {
+                    if std::mem::take(&mut gated) {
+                        self.cfg_items.insert(sibling.id());
+                    }
+                }
+            }
+        }
+    }
+
     /// `None` when the impl is not for one named type, e.g. `impl Tr for &T`
     /// or `impl<T> Tr for T`.
-    pub(super) fn of(impl_item: TsNode<'_>, module: &[String], source: &[u8]) -> Option<Self> {
+    pub(super) fn impl_scope(
+        &mut self,
+        impl_item: TsNode<'_>,
+        module: &[String],
+        source: &[u8],
+    ) -> Option<ImplScope> {
         let text = |node: TsNode<'_>| node.utf8_text(source).unwrap_or_default();
         let ty = impl_item.child_by_field_name("type")?;
         let (path, args) = match ty.kind() {
@@ -95,35 +140,26 @@ impl ImplScope {
             .flat_map(|part| text(part).split_whitespace())
             .collect::<Vec<_>>()
             .join(" ");
-        Some(Self {
-            owner: format!("{}::{}", module.join("::"), text(path)),
+        let unsized_args =
+            args.is_some_and(|args| has_unsized(args, source)) || header.contains("Sized");
+        Some(ImplScope {
+            owner: self.intern(format!("{}::{}", module.join("::"), text(path))),
             block: impl_item.id(),
             arity: args.map_or(0, |args| args.named_child_count()),
             unconditional: !bounded
                 && where_clause.is_none()
                 && args.is_none_or(|args| arguments_are_free(args, &names, source)),
-            unsized_args: args.is_some_and(|args| has_unsized(args, source))
-                || header.contains("Sized"),
-            header,
-            cfg: has_cfg(impl_item, source),
+            unsized_args,
+            header: self.intern(header),
+            cfg: self.cfg_items.contains(&impl_item.id()),
             inherent: impl_item.child_by_field_name("trait").is_none(),
         })
     }
 
-    /// Whether a method of this block exists wherever `caller`'s block applies.
-    fn covers(&self, caller: &Self) -> bool {
-        self.block == caller.block
-            || (!self.cfg
-                && (self.header == caller.header
-                    || (self.unconditional && self.arity == caller.arity && !caller.unsized_args)))
-    }
-}
-
-impl SelfCalls {
     /// Record a method of `scope` and return what its body needs to bind calls.
     pub(super) fn define(
         &mut self,
-        scope: Option<&ImplScope>,
+        scope: Option<ImplScope>,
         method: TsNode<'_>,
         name: &str,
         id: &NodeId,
@@ -133,19 +169,16 @@ impl SelfCalls {
         let mode = self_mode(method, source);
         if scope.inherent {
             self.inherent
-                .entry((scope.owner.clone(), name.to_owned()))
+                .entry((scope.owner, name.to_owned()))
                 .or_default()
                 .push(InherentMethod {
                     id: id.clone(),
-                    scope: scope.clone(),
+                    scope,
                     mode,
-                    cfg: has_cfg(method, source),
+                    cfg: self.cfg_items.contains(&method.id()),
                 });
         }
-        Some(SelfCaller {
-            scope: scope.clone(),
-            mode: mode?,
-        })
+        Some(SelfCaller { scope, mode: mode? })
     }
 
     /// Record the names a trait declaration or trait impl gives to methods.
@@ -183,7 +216,7 @@ impl SelfCalls {
     }
 
     fn target(&self, call: &SelfCall) -> Option<&NodeId> {
-        let key = (call.caller.scope.owner.clone(), call.name.clone());
+        let key = (call.caller.scope.owner, call.name.clone());
         let [method] = self.inherent.get(&key)?.as_slice() else {
             return None;
         };
@@ -259,23 +292,6 @@ fn self_mode(method: TsNode<'_>, source: &[u8]) -> Option<SelfMode> {
     })
 }
 
-/// Whether an outer attribute can remove or rewrite `item`.
-fn has_cfg(item: TsNode<'_>, source: &[u8]) -> bool {
-    std::iter::successors(item.prev_named_sibling(), TsNode::prev_named_sibling)
-        .take_while(|sibling| {
-            matches!(
-                sibling.kind(),
-                "attribute_item" | "line_comment" | "block_comment"
-            )
-        })
-        .filter(|sibling| sibling.kind() == "attribute_item")
-        .any(|attribute| {
-            attribute
-                .utf8_text(source)
-                .is_ok_and(|text| text.contains("cfg"))
-        })
-}
-
 /// Methods of std traits that std implements for references or for every type.
 /// Such a trait can apply to `&mut T` or `T` without any impl in the file.
 fn is_std_trait_method(name: &str) -> bool {
@@ -314,4 +330,16 @@ fn is_std_trait_method(name: &str) -> bool {
         | "is_sorted_by" | "is_sorted_by_key" | "next_back" | "advance_back_by"
         | "nth_back" | "try_rfold" | "rfold" | "rfind" | "len" | "is_empty"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    /// One is kept per call and method, so it may not own any text.
+    #[test]
+    fn a_recorded_call_does_not_copy_the_impl_header() {
+        fn plain_data<T: Copy>() -> usize {
+            std::mem::size_of::<T>()
+        }
+        assert!(plain_data::<super::SelfCaller>() <= 64);
+    }
 }

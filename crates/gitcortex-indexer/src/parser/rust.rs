@@ -421,6 +421,7 @@ impl<'src> FileVisitor<'src> {
     fn visit_items(&mut self, parent: TsNode<'_>, scope: &[String], container_id: Option<NodeId>) {
         let mut cursor = parent.walk();
         let children: Vec<TsNode<'_>> = parent.named_children(&mut cursor).collect();
+        self.self_calls.note_cfg(&children, self.source);
         for child in children {
             self.visit_item(child, scope, container_id.clone());
         }
@@ -462,9 +463,9 @@ impl<'src> FileVisitor<'src> {
                 .map(|function| function.id.clone())
                 .unwrap_or_default()
         };
-        let self_caller =
-            self.self_calls
-                .define(self.impl_scope.as_ref(), node, &name, &id, self.source);
+        let self_caller = self
+            .self_calls
+            .define(self.impl_scope, node, &name, &id, self.source);
         let mut graph_node = self.make_node(id.clone(), kind, name, scope, node);
 
         if let Some(body) = node.child_by_field_name("body") {
@@ -565,7 +566,7 @@ impl<'src> FileVisitor<'src> {
             "call_expression" => {
                 if let Some((callee, is_field_call)) = self.callee_name(node, item_scope) {
                     let line = Self::span(node).start_line;
-                    match self.self_caller.clone().filter(|_| Self::is_on_self(node)) {
+                    match self.self_caller.filter(|_| Self::is_on_self(node)) {
                         Some(caller) => {
                             self.self_calls
                                 .call(caller_id.clone(), caller, callee, line)
@@ -898,7 +899,8 @@ impl<'src> FileVisitor<'src> {
                 self.self_calls.trait_body(body, self.source);
             }
 
-            self.impl_scope = ImplScope::of(node, scope, self.source);
+            self.self_calls.note_cfg(&children, self.source);
+            self.impl_scope = self.self_calls.impl_scope(node, scope, self.source);
             for child in children {
                 if child.kind() == "function_item" {
                     self.visit_function(child, &impl_scope, type_id.clone(), NodeKind::Method);

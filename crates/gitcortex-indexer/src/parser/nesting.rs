@@ -337,4 +337,73 @@ mod tests {
             }
         }
     }
+
+    /// Four times the input may not take much more than four times as long;
+    /// quadratic work takes sixteen times.
+    #[test]
+    fn a_hostile_impl_grows_with_its_size() {
+        let calls = |n: usize| "self.m();".repeat(n);
+        let methods = |n: usize| -> String {
+            (0..n)
+                .map(|i| format!("#[a]fn m{i}(&self){{}}\n"))
+                .collect()
+        };
+        let user = "fn m(&self){} fn r(&self){self.m();}";
+        type Case<'a> = (&'a str, &'a str, Box<dyn Fn(usize) -> String>);
+        let cases: [Case<'_>; 6] = [
+            (
+                "header with many calls",
+                "a.rs",
+                Box::new(move |n| {
+                    format!(
+                        "struct A<T>(T);impl<T> A<T> where T:{}C{{fn m(&self){{}} fn r(&self){{{}}}}}",
+                        "B+".repeat(12 * n),
+                        calls(3 * n)
+                    )
+                }),
+            ),
+            (
+                "comments before an impl",
+                "a.rs",
+                Box::new(move |n| format!("struct A;\n{}impl A{{{user}}}", "//\n".repeat(5 * n))),
+            ),
+            (
+                "comments before a method",
+                "a.rs",
+                Box::new(move |n| format!("struct A;impl A{{\n{}{user}}}", "//\n".repeat(5 * n))),
+            ),
+            (
+                "attributes before a method",
+                "a.rs",
+                Box::new(move |n| format!("struct A;impl A{{\n{}{user}}}", "#[a]\n".repeat(5 * n))),
+            ),
+            (
+                "attributed methods",
+                "a.rs",
+                Box::new(move |n| format!("struct A;impl A{{\n{}}}", methods(2 * n))),
+            ),
+            (
+                "methods of one class",
+                "A.java",
+                Box::new(|n| format!("class A{{{}}}", "void m(){}\n".repeat(4 * n))),
+            ),
+        ];
+        let fastest = |file: &str, source: &str| {
+            let path = Path::new(file);
+            let parser = parser_for_path(path).expect("parser");
+            (0..3)
+                .map(|_| {
+                    let started = std::time::Instant::now();
+                    parser.parse(path, source).expect("parse");
+                    started.elapsed()
+                })
+                .min()
+                .expect("three runs")
+        };
+        for (name, file, source) in cases {
+            let small = fastest(file, &source(1_000)).max(std::time::Duration::from_millis(50));
+            let large = fastest(file, &source(4_000));
+            assert!(large < small * 10, "{name}: {small:?} then {large:?}");
+        }
+    }
 }
