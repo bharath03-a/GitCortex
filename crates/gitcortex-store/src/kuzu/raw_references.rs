@@ -7,7 +7,8 @@ use gitcortex_core::{
     graph::Node,
     resolution::{
         database_candidate_count_is_resolvable, qualified_call_falls_back_to_name,
-        qualified_call_target_matches, target_kind_is_valid, MAX_RESOLVE_FANOUT,
+        qualified_call_target_matches, split_rust_receiver_target, target_kind_is_valid,
+        MAX_RESOLVE_FANOUT,
     },
     schema::{EdgeKind, NodeKind},
 };
@@ -60,7 +61,7 @@ impl Definition {
     }
 
     /// A re-export can rename the module in a qualifier, but not the type that
-    /// owns a method.
+    /// owns a method. A method called on a value need not belong to its type.
     fn may_be_reexported_as(&self, fact: &RawReference) -> bool {
         let Some(qualifier) = fact.target().0 else {
             return false;
@@ -71,7 +72,10 @@ impl Definition {
             .strip_suffix(self.name.as_str())
             .and_then(|path| last(path.trim_end_matches([':', '.'])));
         qualified_call_falls_back_to_name(&fact.src_file)
-            && (self.kind != NodeKind::Method || last(qualifier) == owner)
+            && (self.kind != NodeKind::Method
+                || last(qualifier) == owner
+                || (fact.src_file.ends_with(".rs")
+                    && split_rust_receiver_target(&fact.target_name).is_some()))
     }
 }
 

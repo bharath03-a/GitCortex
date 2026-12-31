@@ -73,6 +73,20 @@ pub fn go_package_target(dir: &str, name: &str) -> String {
     format!("{GO_PACKAGE}{dir}.{name}")
 }
 
+/// Marks a Rust method call on a receiver of a stated type.
+const RUST_RECEIVER: char = '.';
+
+/// Call target for `method` on a receiver of the type at `type_path`. The method
+/// may come from a trait or through `Deref`, not only from the type itself.
+pub fn rust_receiver_target(type_path: &str, method: &str) -> String {
+    format!("{RUST_RECEIVER}{type_path}::{method}")
+}
+
+/// `(type path, method)` of a target made by [`rust_receiver_target`].
+pub fn split_rust_receiver_target(target: &str) -> Option<(&str, &str)> {
+    target.strip_prefix(RUST_RECEIVER)?.rsplit_once("::")
+}
+
 /// Returns `(qualifier, name)` for Go targets encoded by [`go_package_target`],
 /// Python module paths, and Rust module paths. Other targets are unqualified.
 pub fn split_call_target<'a>(caller_file: &str, target: &'a str) -> (Option<&'a str>, &'a str) {
@@ -81,7 +95,7 @@ pub fn split_call_target<'a>(caller_file: &str, target: &'a str) -> (Option<&'a 
     {
         target.rsplit_once('.')
     } else if caller_file.ends_with(".rs") {
-        target.rsplit_once("::")
+        split_rust_receiver_target(target).or_else(|| target.rsplit_once("::"))
     } else {
         None
     };
@@ -525,6 +539,15 @@ mod tests {
         assert_eq!(
             split_call_target("src/a.rs", "validate"),
             (None, "validate")
+        );
+        let receiver = rust_receiver_target("crate::auth::Token", "check");
+        assert_eq!(
+            split_call_target("src/a.rs", &receiver),
+            (Some("crate::auth::Token"), "check")
+        );
+        assert_eq!(
+            split_rust_receiver_target("crate::auth::Token::check"),
+            None
         );
         assert_eq!(split_call_target("a.ts", "os.path"), (None, "os.path"));
         assert_eq!(split_call_target("a.java", "a.b"), (None, "a.b"));

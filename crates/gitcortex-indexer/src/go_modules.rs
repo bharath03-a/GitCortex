@@ -62,17 +62,7 @@ impl GoModules {
     /// Modules of HEAD, matching the commit an index is certified against. An
     /// uncommitted `go.mod` takes effect when it is committed.
     pub(crate) fn from_head(root: &Path) -> Result<Self> {
-        let repo = match Repository::discover(root) {
-            Ok(repo) => repo,
-            Err(e) if e.code() == git2::ErrorCode::NotFound => return Ok(Self::default()),
-            Err(e) => return Err(git(e)),
-        };
-        let tree = match repo.head() {
-            Ok(head) => head.peel_to_tree().map_err(git)?,
-            Err(e) if e.code() == git2::ErrorCode::UnbornBranch => return Ok(Self::default()),
-            Err(e) => return Err(git(e)),
-        };
-        Self::from_tree(&repo, &tree)
+        read_head(root, Self::from_tree)
     }
 
     /// Whether any import may map differently in `to`: unchanged Go files then
@@ -194,6 +184,24 @@ impl GoModules {
             .filter(|module| module.dir.is_empty() || has_path_prefix(dir, &module.dir))
             .max_by_key(|module| module.dir.len())
     }
+}
+
+/// `read` applied to the tree of HEAD, or the default without a commit.
+pub(crate) fn read_head<T: Default>(
+    root: &Path,
+    read: fn(&Repository, &Tree<'_>) -> Result<T>,
+) -> Result<T> {
+    let repo = match Repository::discover(root) {
+        Ok(repo) => repo,
+        Err(e) if e.code() == git2::ErrorCode::NotFound => return Ok(T::default()),
+        Err(e) => return Err(git(e)),
+    };
+    let tree = match repo.head() {
+        Ok(head) => head.peel_to_tree().map_err(git)?,
+        Err(e) if e.code() == git2::ErrorCode::UnbornBranch => return Ok(T::default()),
+        Err(e) => return Err(git(e)),
+    };
+    read(&repo, &tree)
 }
 
 /// Entries whose path is the longest one covering `import`.

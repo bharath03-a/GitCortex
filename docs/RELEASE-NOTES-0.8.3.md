@@ -10,8 +10,9 @@ the benchmark section is settled. Date and tag: to be set at tagging.
 - **Answers are stricter.** A match by name alone is no longer counted as a
   caller or callee; up to ten are listed apart as possible matches, and you can
   ask for all of them. An ambiguous name gets you a list to choose from.
-- **Rust calls through `self` are confirmed.** They were only name matches
-  before. A question about callers two hops away now also shows possible matches
+- **Rust method calls are confirmed** through `self` and on parameters, fields
+  and variables whose type the source states, also across crates of a workspace.
+  They were only name matches before. A question about callers two hops away now also shows possible matches
   from the second hop.
 - **Impact answers keep their rows.** Over the token limit, repeated names and
   revisions go first, and a few possible matches in other files stay listed.
@@ -42,7 +43,8 @@ you to run `gcx init`.
   preview with `gcx storage prune --unknown-older-than 30`.
 - Native Windows is not supported.
 - The graph comes from syntax, not type inference, so some links are inferred by
-  name or missing.
+  name or missing. Rust calls inside macros such as `debug_assert!` are not
+  recorded.
 
 ## Validation and evidence
 
