@@ -16,8 +16,6 @@ NATIVE_CLIENTS = {"codex-graph-cli": "codex", "claude-code-mcp": "claude", "agy-
 COMPETITOR_URLS = {"graphify": "https://github.com/Graphify-Labs/graphify", "codegraph": "https://github.com/colbymchenry/codegraph"}
 CRATES = {"gitcortex", "gitcortex-core", "gitcortex-indexer", "gitcortex-store", "gitcortex-mcp", "gitcortex-viz"}
 NPM_PACKAGES = {"gitcortex", "gitcortex-darwin-arm64", "gitcortex-darwin-x64", "gitcortex-linux-arm64", "gitcortex-linux-x64"}
-# Native agent lanes: quality lost to the baseline, summed over lower samples and divided by all samples. Gains do not offset it.
-LANE_LOSS_CAP = 0.02
 # Absolute, so a task the baseline also fails cannot ship a mostly missing answer. Task mean and majority of rounds, not every sample.
 QUALITY_FLOOR = 0.5
 EPSILON = 1e-9
@@ -51,6 +49,12 @@ def native_task_quality(label, rounds):
     if not_below * 2 <= len(rounds):
         errors.append(f"{label}: gcx not below baseline in only {not_below}/{len(rounds)} rounds; strict majority required")
     return errors
+
+
+def chance_loss(baseline_rounds):
+    """Quality the baseline loses to itself between rounds, summed over a task's rounds: the gross loss of an equally good arm."""
+    pairs = sum(max(0.0, a - b) for a in baseline_rounds for b in baseline_rounds)
+    return pairs / (len(baseline_rounds) - 1) if len(baseline_rounds) > 1 else 0.0
 
 
 def sha256(path):
@@ -208,6 +212,7 @@ def validate(root, manifest, versions, dirty):
         # but a per-task or lane-wide regression does.
         native_agent = native_client is not None and not competitor
         gcx_scores, baseline_scores = [], []
+        lane_chance = 0.0
         ids = set()
         supported_tasks = 0
         for task in tasks:
@@ -249,12 +254,14 @@ def validate(root, manifest, versions, dirty):
                     baseline_scores.append(b)
             if native_agent:
                 errors.extend(native_task_quality(f"{identifier}/{task['id']}", task_rounds))
+                lane_chance += chance_loss([b for _, b in task_rounds])
             if type(rounds) is not int or not 1 <= rounds <= 100 or sample_rounds != set(range(1, rounds + 1)):
                 errors.append(f"{identifier}/{task['id']}: incomplete round coverage")
         if native_agent and gcx_scores:
             loss = sum(max(0.0, b - g) for g, b in zip(gcx_scores, baseline_scores)) / len(gcx_scores)
-            if loss > LANE_LOSS_CAP + EPSILON:
-                errors.append(f"{identifier}: gcx gross quality loss {loss:.4f} per sample above the cap {LANE_LOSS_CAP}")
+            allowed = lane_chance / len(gcx_scores)
+            if loss > allowed + EPSILON:
+                errors.append(f"{identifier}: gcx gross quality loss {loss:.4f} per sample above {allowed:.4f}, the loss of the baseline against itself")
         if ids != expected_tasks:
             errors.append(f"{identifier}: task coverage differs from pinned suite")
         if competitor and not supported_tasks:

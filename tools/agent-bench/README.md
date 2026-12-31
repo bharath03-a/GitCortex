@@ -177,7 +177,7 @@ wins and the replaced sample is listed under `superseded_samples`. Every trace
 becomes a checksummed artifact, and incomplete round or task coverage is an
 error rather than a partial summary:
 
-Quality rule for native agent lanes, with `LANE_LOSS_CAP = 0.02`
+Quality rule for native agent lanes
 ([why](../../docs/benchmarks/RELEASE-GATE.md#how-these-thresholds-differ-from-v081)):
 
 - Per task, `gcx_quality_score >= baseline_quality_score` in a strict majority
@@ -185,8 +185,9 @@ Quality rule for native agent lanes, with `LANE_LOSS_CAP = 0.02`
 - Per task, gcx quality must be at least `QUALITY_FLOOR = 0.5`, both as the
   mean and in a strict majority of rounds, even when the baseline scores no
   higher.
-- Per lane, `sum(max(0, baseline - gcx)) / samples` must not exceed
-  `LANE_LOSS_CAP`. Gains do not offset losses.
+- Per lane, `sum(max(0, baseline - gcx)) / samples` must not exceed the chance
+  loss: what the baseline loses in the same way against its own other rounds.
+  Gains do not offset losses.
 - The gate lists every sample below its baseline under `lower_samples`.
 - Non-inferiority is derived from the scores. Each score must be a finite
   number in [0, 1], and a `quality_non_inferior` flag that disagrees with
