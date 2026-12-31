@@ -87,6 +87,18 @@ pub fn split_rust_receiver_target(target: &str) -> Option<(&str, &str)> {
     target.strip_prefix(RUST_RECEIVER)?.rsplit_once("::")
 }
 
+/// Whether the method `qualified_name` belongs to a type with the same name as
+/// the one in a target made by [`rust_receiver_target`]. Such a method outside
+/// the type's module may come from another impl of it, so the target is open.
+pub fn may_extend_receiver_type(target: &str, qualified_name: &str) -> bool {
+    fn owner(path: &str) -> &str {
+        path.rsplit_once("::").map_or(path, |(_, name)| name)
+    }
+    split_rust_receiver_target(target)
+        .zip(qualified_name.rsplit_once("::"))
+        .is_some_and(|((ty, _), (scope, _))| owner(ty) == owner(scope))
+}
+
 /// Returns `(qualifier, name)` for Go targets encoded by [`go_package_target`],
 /// Python module paths, and Rust module paths. Other targets are unqualified.
 pub fn split_call_target<'a>(caller_file: &str, target: &'a str) -> (Option<&'a str>, &'a str) {
@@ -549,6 +561,12 @@ mod tests {
             split_rust_receiver_target("crate::auth::Token::check"),
             None
         );
+        assert!(may_extend_receiver_type(&receiver, "crate::Token::check"));
+        assert!(!may_extend_receiver_type(&receiver, "crate::Key::check"));
+        assert!(!may_extend_receiver_type(
+            "crate::auth::Token::check",
+            "crate::Token::check"
+        ));
         assert_eq!(split_call_target("a.ts", "os.path"), (None, "os.path"));
         assert_eq!(split_call_target("a.java", "a.b"), (None, "a.b"));
     }

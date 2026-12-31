@@ -135,6 +135,20 @@ fn a_name_with_a_second_binding_stays_possible() {
             "fn run(a: &A) { let (a, b) = pair(); a.m(); }",
             "fn run() { let a: A = one(); let a: B = two(); a.m(); }",
             "fn run(a: &A) { rebind!(a, two()); a.m(); }",
+            "fn run(a: &A, b: B) { let r#a = b; a.m(); }",
+        ],
+        &[],
+    );
+}
+
+/// `a` is a static where the variable does not reach.
+#[test]
+fn a_variable_is_only_known_where_it_is_in_scope() {
+    assert_confirmed(
+        &[
+            "fn run(a: &A) { fn inner() { a.m(); } }",
+            "fn run() { if c() { let a: A = one(); } else { a.m(); } }",
+            "fn run() { a.m(); let a: A = one(); }",
         ],
         &[],
     );
@@ -166,6 +180,9 @@ fn types_that_do_not_settle_the_method_stay_possible() {
             "impl Tr for A { fn m(&self) {} } fn run(a: &T) { a.m(); }",
             "use other::*; fn run(a: &Unknown) { a.m(); }",
             "fn run(a: &other::A) { a.m(); }",
+            "mod other { pub struct A; impl A { pub fn m(&self) {} } } fn run(a: &::other::A) { a.m(); }",
+            "mod other { pub struct Z; impl Z { pub fn m(&self) {} } } use ::other::Z; fn run(a: &Z) { a.m(); }",
+            "enum E<T = u8> { V(T) } impl E<u16> { fn m(&self) {} } fn run(a: &E) { a.m(); }",
             "struct S { a: A } impl S { fn run(self: std::rc::Rc<Self>) { self.a.m(); } }",
             "struct S { #[cfg(x)] a: A, #[cfg(not(x))] a: B } fn run(s: S) { s.a.m(); }",
             "#[cfg(x)] struct S { a: A } #[cfg(not(x))] struct S { a: B } fn run(s: S) { s.a.m(); }",
@@ -205,6 +222,84 @@ fn two_imports_of_one_name_stay_possible() {
         ("src/app.rs", app),
     ]);
     assert_eq!(calls(&store), ["run -> src/a.rs:A::m?"; 2]);
+}
+
+#[test]
+fn a_cfg_import_next_to_a_glob_stays_possible() {
+    let with_m = "pub struct A; impl A { pub fn m(&self) {} }";
+    for app in [
+        "#[cfg(x)]\nuse crate::a::A;\nuse crate::b::*;\nfn run(a: &A) { a.m(); }",
+        "use crate::b::*;\n#[cfg(x)]\nstruct A;\n#[cfg(x)]\nimpl A { fn m(&self) {} }\nfn run(a: &A) { a.m(); }",
+    ] {
+        let (_repo, store) = indexed(&[
+            ("src/lib.rs", "mod a; mod b; mod app;"),
+            ("src/a.rs", with_m),
+            ("src/b.rs", "pub struct A;"),
+            ("src/app.rs", app),
+        ]);
+        let found = calls(&store);
+        assert!(!found.is_empty() && found.iter().all(|c| c.ends_with('?')), "{found:?}");
+    }
+}
+
+/// The impl of the type's own file may be of a trait that is not in scope.
+#[test]
+fn an_impl_in_another_file_leaves_the_method_open() {
+    let types = "pub struct A; pub trait T { fn m(&self); } impl T for A { fn m(&self) {} }";
+    let (repo, mut store) = indexed(&[
+        ("src/lib.rs", "mod app; mod ops; mod types;"),
+        ("src/types.rs", types),
+        ("src/ops.rs", ""),
+        (
+            "src/app.rs",
+            "use crate::types::A;\nfn run(a: &A) { a.m(); }",
+        ),
+    ]);
+    let (own, other) = ("run -> src/types.rs:A::m", "run -> src/ops.rs:A::m");
+    assert_eq!(calls(&store), [own]);
+    let both = [format!("{other}?"), format!("{own}?")];
+    let steps = [
+        (
+            "src/ops.rs",
+            "use crate::types::A; impl A { pub fn m(&self) {} }",
+            &both[..],
+        ),
+        ("src/types.rs", &format!("{types} pub struct N;"), &both[..]),
+        (
+            "src/app.rs",
+            "use crate::types::A;\n\nfn run(a: &A) { a.m(); }",
+            &both[..],
+        ),
+        ("src/ops.rs", "", &[own.to_owned()][..]),
+    ];
+    for (file, text, expected) in steps {
+        repo.write(file, text);
+        if file == "src/app.rs" {
+            repo.write("src/types.rs", types);
+        }
+        repo.commit("not all files");
+        index_hook_path(&repo, &mut store, "main");
+        assert_eq!(calls(&store), expected, "{file}: {text}");
+        assert_matches_rebuild(&repo, &store, "main");
+    }
+}
+
+#[test]
+fn a_call_on_self_stays_confirmed_next_to_one_on_a_value() {
+    let source = "trait Tr { fn m(&self); } struct L; impl Tr for L { fn m(&self) {} }\n\
+        impl L { fn m(&self) {}\nfn run(&self, o: &Self) {\nself.m();\no.m(); } }";
+    let (repo, mut store) = indexed(&[("src/lib.rs", source)]);
+    let own = "run -> src/lib.rs:L::m";
+    assert!(
+        calls(&store).iter().any(|call| call == own),
+        "{:?}",
+        calls(&store)
+    );
+    repo.write("src/lib.rs", &format!("{source}\nstruct N;"));
+    repo.commit("one file");
+    index_hook_path(&repo, &mut store, "main");
+    assert!(calls(&store).iter().any(|call| call == own));
+    assert_matches_rebuild(&repo, &store, "main");
 }
 
 #[test]

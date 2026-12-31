@@ -20,8 +20,8 @@ use super::{
 
 mod receivers;
 
-pub(crate) use receivers::crate_exports;
-use receivers::Receivers;
+pub(crate) use receivers::{crate_exports, MAX_PATH_BYTES};
+use receivers::{owned, Receivers};
 
 // ── Public parser ─────────────────────────────────────────────────────────────
 
@@ -635,6 +635,8 @@ impl<'src> FileVisitor<'src> {
                     }
                 }
                 let saved_caller = own_self.then(|| self.self_caller.take());
+                let is_item = node.kind().ends_with("_item");
+                let saved_variables = is_item.then(|| self.receivers.take_variables());
                 let mut cursor = node.walk();
                 let children: Vec<TsNode<'_>> = node.named_children(&mut cursor).collect();
                 for child in children {
@@ -642,6 +644,9 @@ impl<'src> FileVisitor<'src> {
                 }
                 if let Some(saved) = saved_caller {
                     self.self_caller = saved;
+                }
+                if let Some(saved) = saved_variables {
+                    self.receivers.restore_variables(saved);
                 }
             }
         }
@@ -834,7 +839,7 @@ impl<'src> FileVisitor<'src> {
             .get(&name)
             .cloned()
             .unwrap_or_else(NodeId::new);
-        if kind == NodeKind::Struct {
+        if matches!(kind, NodeKind::Struct | NodeKind::Enum) {
             self.declare_struct(node, &name);
         }
         let graph_node = self.make_node(id.clone(), kind, name, scope, node);
@@ -1192,9 +1197,12 @@ impl<'src> FileVisitor<'src> {
         mod_scope: &[String],
         parent_imports: Option<&RustScopeImports>,
     ) -> RustScopeImports {
-        let mut out = RustScopeImports::default();
         let mut cursor = parent.walk();
         let children: Vec<TsNode<'_>> = parent.named_children(&mut cursor).collect();
+        let mut out = RustScopeImports {
+            conflicts: owned(self.unclear_names(&children)),
+            ..RustScopeImports::default()
+        };
         for child in &children {
             if matches!(
                 child.kind(),

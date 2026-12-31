@@ -7,7 +7,11 @@ use git2::{Delta, DiffOptions, Repository, Tree};
 use gitcortex_core::error::{GitCortexError, Result};
 use toml::Table;
 
-use crate::{indexer::MAX_PARSE_BYTES, parser::rust::crate_exports, tree_source::read_blob};
+use crate::{
+    indexer::MAX_PARSE_BYTES,
+    parser::rust::{crate_exports, MAX_PATH_BYTES},
+    tree_source::read_blob,
+};
 
 const MANIFEST: &str = "Cargo.toml";
 const LIBRARY: &str = "src/lib.rs";
@@ -31,6 +35,8 @@ struct Package {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct RustCrates {
     packages: BTreeMap<String, Package>,
+    /// Packages per directory name, as [`library_name`] spells it.
+    same_name: HashMap<String, usize>,
 }
 
 impl RustCrates {
@@ -38,7 +44,9 @@ impl RustCrates {
         let manifests = changed_files(repo, None, tree, MANIFEST)?
             .into_iter()
             .filter_map(|(path, id)| {
-                let text = String::from_utf8(read_blob(repo, id).ok()?).ok()?;
+                let text = read_blob(repo, id).ok()?;
+                (text.len() <= MAX_PARSE_BYTES).then_some(())?;
+                let text = String::from_utf8(text).ok()?;
                 Some((parent(&path).to_owned(), text.parse::<Table>().ok()?))
             })
             .collect();
@@ -82,7 +90,14 @@ impl RustCrates {
                 package.exports = crate_exports(&source);
             }
         }
-        Self { packages }
+        let mut same_name = HashMap::new();
+        for dir in packages.keys() {
+            *same_name.entry(library_name(dir)).or_default() += 1;
+        }
+        Self {
+            packages,
+            same_name,
+        }
     }
 
     /// `path`, which starts with a crate name in `caller_file`, spelled from the
@@ -102,12 +117,11 @@ impl RustCrates {
                 path = export.iter().map(String::as_str).chain(rest).collect();
             }
             if path.first() == Some(&"crate") {
-                return Some(
-                    std::iter::once(self.unique_name(library)?)
-                        .chain(path[1..].iter().map(|segment| (*segment).to_owned()))
-                        .collect::<Vec<_>>()
-                        .join("::"),
-                );
+                let name = library_name(library);
+                let unique = !name.is_empty() && self.same_name.get(&name) == Some(&1);
+                path[0] = &name;
+                let path = path.join("::");
+                return (unique && path.len() <= MAX_PATH_BYTES).then_some(path);
             }
             dir = library;
         }
@@ -126,15 +140,11 @@ impl RustCrates {
             dir = parent(dir);
         }
     }
+}
 
-    /// Directory name of a library as the resolver spells it, if no other
-    /// package has the same one.
-    fn unique_name(&self, library: &str) -> Option<String> {
-        let name = |dir: &str| crate_name(dir.rsplit('/').next().unwrap_or_default());
-        let wanted = name(library);
-        let same = self.packages.keys().filter(|dir| name(dir) == wanted);
-        (!wanted.is_empty() && same.count() == 1).then_some(wanted)
-    }
+/// Crate name of the library in `dir` as the resolver spells it.
+fn library_name(dir: &str) -> String {
+    crate_name(dir.rsplit('/').next().unwrap_or_default())
 }
 
 fn dependencies(manifests: &BTreeMap<String, Table>, dir: &str) -> HashMap<String, String> {
@@ -353,6 +363,19 @@ mod tests {
             from_printer(dependency, "pub use regex::Searcher;", PATH),
             None
         );
+        let long = format!("pub use crate::{}::Searcher;", "a".repeat(300));
+        for library in [
+            "use crate::a::sub; pub use sub::Searcher;",
+            "pub use ::sub::Searcher;",
+            "#[cfg(a)]\npub use crate::a::Searcher;\npub use crate::b::*;",
+            &long,
+        ] {
+            assert_eq!(
+                from_printer(dependency, library, PATH).as_deref(),
+                Some("searcher::Searcher"),
+                "{library}"
+            );
+        }
     }
 
     #[test]

@@ -365,12 +365,12 @@ fn files_that_only_cut_rows_name_are_listed_nearest_first() {
         json!(["core/search.rs", "cli/main.rs", "a.rs"])
     );
     assert_eq!(fit_to(&fitted, 2400), fitted);
-    // A later, tighter pass keeps the names; rows go before names only down to five.
+    // A later, tighter pass keeps the names; they go before the last five rows.
     let tighter = fit_to(&fitted, size(&fitted) - 60);
     assert_eq!(tighter["coverage"][OMITTED_FILES][0], "core/search.rs");
     for bytes in (1600..=size(&data)).step_by(29) {
         let fitted = fit_to(&data, bytes);
         assert!(size(&fitted) <= bytes);
-        assert!(confirmed_rows(&fitted).len() >= rows_with_metadata(&data, bytes).min(5));
+        assert!(confirmed_rows(&fitted).len() >= rows_with_metadata(&data, bytes).min(6));
     }
 }

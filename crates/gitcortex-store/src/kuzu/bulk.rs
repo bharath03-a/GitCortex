@@ -275,7 +275,14 @@ pub(super) fn reconcile_full_index_edges(
             continue;
         };
         let (qualifier, target_name) = fact.target();
-        let targets = resolve_targets((qualifier, target_name), &fact.kind, &fact.src_file);
+        let mut targets = resolve_targets((qualifier, target_name), &fact.kind, &fact.src_file);
+        let open = fact.is_open_receiver(targets.len(), || {
+            let found = nodes_by_name.get(target_name).into_iter().flatten();
+            found.map(|&idx| dedup_nodes[idx].qualified_name)
+        });
+        if open {
+            targets.clear();
+        }
         if targets.is_empty() {
             let in_scope = |idx: &usize| {
                 let node = &dedup_nodes[*idx];
@@ -291,9 +298,10 @@ pub(super) fn reconcile_full_index_edges(
                         )
                 })
             };
-            let too_ambiguous = nodes_by_name
-                .get(target_name)
-                .is_some_and(|found| found.iter().any(in_scope));
+            let too_ambiguous = !open
+                && nodes_by_name
+                    .get(target_name)
+                    .is_some_and(|found| found.iter().any(in_scope));
             if qualifier.is_some()
                 && !too_ambiguous
                 && qualified_call_falls_back_to_name(&fact.src_file)

@@ -8,9 +8,9 @@ use gitcortex_core::{
     error::{GitCortexError, Result},
     graph::{Edge, GraphDiff, Node, NodeId, NodeMetadata, Span, UnindexedFile},
     resolution::{
-        candidate_count_is_resolvable, go_package_target, qualified_call_target_matches,
-        qualifier_match_is_proven, rust_receiver_target, split_call_target,
-        split_rust_receiver_target, target_kind_is_valid,
+        candidate_count_is_resolvable, go_package_target, may_extend_receiver_type,
+        qualified_call_target_matches, qualifier_match_is_proven, rust_receiver_target,
+        split_call_target, split_rust_receiver_target, target_kind_is_valid,
     },
     schema::{EdgeConfidence, EdgeKind, NodeKind, Visibility},
 };
@@ -1125,7 +1125,14 @@ fn resolve_calls(
                 )
             })
         });
-        if unproven {
+        let open = split_rust_receiver_target(target_name).is_some()
+            && dst_ids
+                .iter()
+                .filter_map(|id| id_to_qname.get(*id))
+                .filter(|qname| may_extend_receiver_type(target_name, qname))
+                .nth(1)
+                .is_some();
+        if unproven || open {
             unresolved.push((src_id.clone(), target_name.clone(), *line));
             continue;
         }

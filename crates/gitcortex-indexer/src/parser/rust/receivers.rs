@@ -2,7 +2,10 @@
 //! one becomes a path target, which the resolver confirms only when exactly one
 //! definition has that path. Everything else stays a name-only call.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Range,
+};
 
 use gitcortex_core::{graph::NodeId, resolution::rust_receiver_target};
 use tree_sitter::Node as TsNode;
@@ -13,7 +16,7 @@ use super::{
 };
 
 /// Every call repeats the path of its receiver's type.
-const MAX_PATH_BYTES: usize = 256;
+pub(crate) const MAX_PATH_BYTES: usize = 256;
 const MAX_FIELDS: usize = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -59,19 +62,27 @@ pub(super) struct Receivers<'src> {
     self_type: Option<TypeRef>,
     /// Type parameters of the impl or trait being visited.
     outer_generics: HashSet<&'src str>,
-    /// Variables of the function being visited.
-    variables: HashMap<&'src str, TypeRef>,
+    /// Variables of the function being visited, with the bytes they reach.
+    variables: Variables<'src>,
 }
+
+pub(super) type Variables<'src> = HashMap<&'src str, (TypeRef, Range<usize>)>;
 
 /// What `self` and the type parameters meant outside an impl or trait.
 pub(super) type OuterTypes<'src> = (Option<TypeRef>, HashSet<&'src str>);
+
+struct TypedLet<'src, 'tree> {
+    name: &'src str,
+    ty: TsNode<'tree>,
+    args_written: bool,
+    scope: Range<usize>,
+}
 
 #[derive(Default)]
 struct Bindings<'src, 'tree> {
     count: HashMap<&'src str, usize>,
     parameters: Vec<(&'src str, TsNode<'tree>)>,
-    /// Name, type and type arguments written.
-    lets: Vec<(&'src str, TsNode<'tree>, bool)>,
+    lets: Vec<TypedLet<'src, 'tree>>,
     /// Names that the body declares or imports.
     body_names: HashSet<&'src str>,
     body_glob: bool,
@@ -81,6 +92,15 @@ impl<'src> Receivers<'src> {
     fn intern(&mut self, path: String) -> usize {
         let next = self.paths.len();
         *self.paths.entry(path).or_insert(next)
+    }
+
+    /// An item inside a body does not see the variables around it.
+    pub(super) fn take_variables(&mut self) -> Variables<'src> {
+        std::mem::take(&mut self.variables)
+    }
+
+    pub(super) fn restore_variables(&mut self, variables: Variables<'src>) {
+        self.variables = variables;
     }
 
     fn type_of(&self, call: &ReceiverCall<'src>) -> Option<usize> {
@@ -172,7 +192,10 @@ impl<'src> FileVisitor<'src> {
         }
         fields.reverse();
         let base = match value.kind() {
-            "identifier" => *self.receivers.variables.get(self.text(value))?,
+            "identifier" => {
+                let (ty, scope) = self.receivers.variables.get(self.plain_name(value))?;
+                scope.contains(&value.start_byte()).then_some(*ty)?
+            }
             "self" => self.self_caller.and(self.receivers.self_type)?,
             _ => return None,
         };
@@ -203,6 +226,9 @@ impl<'src> FileVisitor<'src> {
                 name => vec![name.to_owned()],
             },
             "scoped_type_identifier" | "scoped_identifier" => {
+                if self.text(node).starts_with("::") {
+                    return None;
+                }
                 let mut path = self.extract_scoped_path(node.child_by_field_name("path")?)?;
                 path.push(self.text(node.child_by_field_name("name")?).to_owned());
                 path
@@ -249,7 +275,7 @@ impl<'src> FileVisitor<'src> {
         params
             .named_children(&mut cursor)
             .filter(|param| param.kind() != "lifetime_parameter")
-            .map(|param| self.text(param.child_by_field_name("name").unwrap_or(param)))
+            .map(|param| self.plain_name(param.child_by_field_name("name").unwrap_or(param)))
             .collect()
     }
 
@@ -330,23 +356,30 @@ impl<'src> FileVisitor<'src> {
         let mut variables = HashMap::new();
         for (name, ty) in &bindings.parameters {
             if once(name) {
-                variables.extend(self.type_ref(*ty, &generics).map(|ty| (*name, ty)));
+                let ty = self.type_ref(*ty, &generics);
+                variables.extend(ty.map(|ty| (*name, (ty, function.byte_range()))));
             }
         }
-        for (name, ty, args_written) in &bindings.lets {
+        for TypedLet {
+            name,
+            ty,
+            args_written,
+            scope,
+        } in bindings.lets
+        {
             let shadowed = bindings.body_glob
                 || self
-                    .leading_name(*ty)
+                    .leading_name(ty)
                     .is_none_or(|first| bindings.body_names.contains(first));
             if !once(name) || shadowed {
                 continue;
             }
-            variables.extend(self.type_ref(*ty, &generics).map(|ty| {
+            variables.extend(self.type_ref(ty, &generics).map(|ty| {
                 let args = match ty.args {
                     TypeArgs::None if !args_written => TypeArgs::Omitted,
                     args => args,
                 };
-                (*name, TypeRef { args, ..ty })
+                (name, (TypeRef { args, ..ty }, scope))
             }));
         }
         self.receivers.variables = variables;
@@ -381,7 +414,15 @@ impl<'src> FileVisitor<'src> {
                         }
                     }
                 }
-                "closure_parameters" => self.bind_all(node, &mut found.count),
+                "closure_parameters" => {
+                    let mut cursor = node.walk();
+                    for pattern in node.named_children(&mut cursor) {
+                        // Visited on its own, without its type.
+                        if pattern.kind() != "parameter" {
+                            self.bind_all(pattern, &mut found.count);
+                        }
+                    }
+                }
                 "match_arm" => {
                     if let Some(pattern) = node.child_by_field_name("pattern") {
                         let guard = pattern.child_by_field_name("condition").map(|c| c.id());
@@ -410,8 +451,8 @@ impl<'src> FileVisitor<'src> {
                 "function_item" | "const_item" | "static_item" | "struct_item" | "enum_item"
                 | "union_item" | "trait_item" | "type_item" | "mod_item" => {
                     if let Some(name) = node.child_by_field_name("name") {
-                        found.body_names.insert(self.text(name));
-                        *found.count.entry(self.text(name)).or_default() += 1;
+                        found.body_names.insert(self.plain_name(name));
+                        *found.count.entry(self.plain_name(name)).or_default() += 1;
                     }
                 }
                 _ => {}
@@ -437,7 +478,7 @@ impl<'src> FileVisitor<'src> {
             .filter_map(|parameter| {
                 let pattern = parameter.child_by_field_name("pattern")?;
                 let ty = parameter.child_by_field_name("type")?;
-                (pattern.kind() == "identifier").then(|| (self.text(pattern), ty))
+                (pattern.kind() == "identifier").then(|| (self.plain_name(pattern), ty))
             })
             .collect()
     }
@@ -446,18 +487,59 @@ impl<'src> FileVisitor<'src> {
         &self,
         declaration: TsNode<'tree>,
         pattern: TsNode<'_>,
-    ) -> Option<(&'src str, TsNode<'tree>, bool)> {
+    ) -> Option<TypedLet<'src, 'tree>> {
         if pattern.kind() != "identifier" {
             return None;
         }
-        let name = self.text(pattern);
-        if let Some(ty) = declaration.child_by_field_name("type") {
-            return Some((name, ty, true));
+        let (ty, args_written) = match declaration.child_by_field_name("type") {
+            Some(ty) => (ty, true),
+            None => {
+                let value = declaration
+                    .child_by_field_name("value")
+                    .filter(|value| value.kind() == "struct_expression")?;
+                (value.child_by_field_name("name")?, false)
+            }
+        };
+        Some(TypedLet {
+            name: self.plain_name(pattern),
+            ty,
+            args_written,
+            scope: declaration.end_byte()..declaration.parent()?.end_byte(),
+        })
+    }
+
+    /// `r#a` and `a` are one name.
+    fn plain_name(&self, node: TsNode<'_>) -> &'src str {
+        let text = self.text(node);
+        text.strip_prefix("r#").unwrap_or(text)
+    }
+
+    /// Names in one scope that a `cfg` may hand over to a glob import, or that
+    /// a leading `::` takes from another crate than this module's item.
+    pub(super) fn unclear_names(&self, items: &[TsNode<'_>]) -> HashSet<&'src str> {
+        let mut unclear = HashSet::new();
+        let is_use = |item: &TsNode<'_>| item.kind() == "use_declaration";
+        let glob = items
+            .iter()
+            .any(|item| is_use(item) && Self::contains_wildcard(*item));
+        for item in items {
+            let under_cfg = glob && Self::outer_attributes(*item).any(|a| self.is_cfg(a));
+            if is_use(item) {
+                let argument = item.child_by_field_name("argument");
+                if under_cfg || argument.is_some_and(|a| self.text(a).starts_with("::")) {
+                    self.collect_names_into(*item, &mut unclear);
+                }
+            } else if under_cfg {
+                let name = item.child_by_field_name("name");
+                unclear.extend(name.map(|name| self.text(name)));
+            }
         }
-        let value = declaration
-            .child_by_field_name("value")
-            .filter(|value| value.kind() == "struct_expression")?;
-        Some((name, value.child_by_field_name("name")?, false))
+        unclear
+    }
+
+    fn is_cfg(&self, attribute: TsNode<'_>) -> bool {
+        let text = self.text(attribute);
+        text.trim_start_matches(['#', '[', ' ']).starts_with("cfg")
     }
 
     /// Count every identifier below `node`: more than its bindings, never less.
@@ -465,7 +547,7 @@ impl<'src> FileVisitor<'src> {
         let mut stack = vec![node];
         while let Some(node) = stack.pop() {
             if matches!(node.kind(), "identifier" | "shorthand_field_identifier") {
-                *count.entry(self.text(node)).or_default() += 1;
+                *count.entry(self.plain_name(node)).or_default() += 1;
             }
             let mut cursor = node.walk();
             stack.extend(node.named_children(&mut cursor));
@@ -533,6 +615,10 @@ pub(crate) fn crate_exports(source: &str) -> HashMap<String, Vec<String>> {
     with_stack(path, root, || exports_of(root, path, source)).unwrap_or_default()
 }
 
+pub(super) fn owned(names: HashSet<&str>) -> HashSet<String> {
+    names.into_iter().map(str::to_owned).collect()
+}
+
 fn exports_of(
     root: TsNode<'_>,
     path: &std::path::Path,
@@ -540,10 +626,11 @@ fn exports_of(
 ) -> HashMap<String, Vec<String>> {
     let visitor = FileVisitor::new(path, source);
     let mut found = visitor.collect_scope_imports(root, &[], None);
-    found.bindings.clear();
-    found.conflicts.clear();
+    let imported = std::mem::take(&mut found.bindings);
     let mut cursor = root.walk();
-    for item in root.named_children(&mut cursor) {
+    let items: Vec<_> = root.named_children(&mut cursor).collect();
+    found.conflicts = owned(visitor.unclear_names(&items));
+    for item in items {
         let mut children = item.walk();
         let public = item
             .named_children(&mut children)
@@ -568,6 +655,13 @@ fn exports_of(
         local_items,
         conflicts,
     } = found;
-    bindings.retain(|name, _| !local_items.contains(name) && !conflicts.contains(name));
+    bindings.retain(|name, path| {
+        !local_items.contains(name)
+            && !conflicts.contains(name)
+            && !path
+                .first()
+                .is_some_and(|first| imported.contains_key(first))
+            && path.iter().map(|segment| segment.len() + 2).sum::<usize>() <= MAX_PATH_BYTES
+    });
     bindings
 }

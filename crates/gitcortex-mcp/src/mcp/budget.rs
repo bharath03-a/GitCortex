@@ -103,6 +103,12 @@ fn pop_confirmed(data: &mut Data, shape: &Shape) -> Option<Value> {
     lists[at?].pop()?.get("file").cloned()
 }
 
+fn drop_omitted_files(data: &mut Data) -> bool {
+    data.get_mut("coverage")
+        .and_then(Value::as_object_mut)
+        .is_some_and(|coverage| coverage.remove(OMITTED_FILES).is_some())
+}
+
 /// Names the files in `cut`, last cut row first, that no confirmed row shows.
 /// A list that is down to its floor keeps the space for its rows.
 fn name_omitted_files(data: &mut Data, shape: &Shape, cut: &[Value]) {
@@ -315,6 +321,10 @@ pub(super) fn fit(data: &mut Data, budget_bytes: usize, trailing_bytes: usize) {
     while !fits_byte_budget(data, budget_bytes, trailing_bytes) {
         let confirmed = confirmed_len(data, &shape);
         let possible = list_len(data, POSSIBLE);
+        let (few, some) = ROW_FLOORS[0];
+        if confirmed <= few && possible <= some && drop_omitted_files(data) {
+            continue;
+        }
         let Some(floor) = ROW_FLOORS
             .iter()
             .find(|floor| confirmed > floor.0 || possible > floor.1)
@@ -341,6 +351,15 @@ pub(super) fn fitted<T: Serialize>(response: &T, budget_tokens: usize) -> Option
     };
     fit(&mut data, budget_tokens.saturating_mul(4), 0);
     Some(data)
+}
+
+pub(super) fn omitted_files(data: &Data) -> Vec<String> {
+    data.get("coverage")
+        .and_then(|coverage| coverage.get(OMITTED_FILES)?.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|file| file.as_str().map(str::to_owned))
+        .collect()
 }
 
 pub(super) fn next_action(data: &Data) -> Option<String> {

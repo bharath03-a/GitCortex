@@ -223,7 +223,10 @@ impl KuzuGraphStore {
                 .copied()
                 .filter(|d| d.matches_qualifier(&fact))
                 .collect();
-            if targets.is_empty() && qualified_call_falls_back_to_name(&fact.src_file) {
+            let open = fact.is_open_receiver(targets.len(), || {
+                in_scope.iter().map(|d| d.qualified_name.as_str())
+            });
+            if (targets.is_empty() || open) && qualified_call_falls_back_to_name(&fact.src_file) {
                 targets = in_scope;
             }
             if !database_candidate_count_is_resolvable(targets.len() as i64) {

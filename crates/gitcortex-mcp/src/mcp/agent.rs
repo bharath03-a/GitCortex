@@ -65,6 +65,9 @@ pub struct Coverage {
     pub total: usize,
     pub returned: usize,
     pub truncated: bool,
+    /// Files that only rows left out for space name, nearest first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub omitted_files: Vec<String>,
     pub confidence_mix: ConfidenceMix,
 }
 
@@ -122,6 +125,9 @@ pub struct NeighborhoodCoverage {
     pub direct_relations: usize,
     pub returned: usize,
     pub truncated: bool,
+    /// Files that only rows left out for space name, nearest first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub omitted_files: Vec<String>,
     pub confidence_mix: ConfidenceMix,
 }
 
@@ -391,6 +397,7 @@ pub fn find_callers<S: GraphStore + ?Sized>(
                     total: 0,
                     returned: 0,
                     truncated: false,
+                    omitted_files: Vec::new(),
                     confidence_mix: ConfidenceMix::default(),
                 },
                 next_action: Some(
@@ -415,6 +422,7 @@ pub fn find_callers<S: GraphStore + ?Sized>(
                     total: 0,
                     returned: 0,
                     truncated: false,
+                    omitted_files: Vec::new(),
                     confidence_mix: ConfidenceMix::default(),
                 },
                 next_action: Some("Use search_code to find the exact qualified symbol.".to_owned()),
@@ -516,6 +524,7 @@ pub fn find_callers<S: GraphStore + ?Sized>(
             total,
             returned: 0,
             truncated: false,
+            omitted_files: Vec::new(),
             confidence_mix: mix,
         },
         next_action: omitted_next_action(omitted_count),
@@ -570,6 +579,7 @@ pub fn get_subgraph<S: GraphStore + ?Sized>(
                     direct_relations: 0,
                     returned: 0,
                     truncated: false,
+                    omitted_files: Vec::new(),
                     confidence_mix: ConfidenceMix::default(),
                 },
                 next_action: Some(
@@ -597,6 +607,7 @@ pub fn get_subgraph<S: GraphStore + ?Sized>(
                     direct_relations: 0,
                     returned: 0,
                     truncated: false,
+                    omitted_files: Vec::new(),
                     confidence_mix: ConfidenceMix::default(),
                 },
                 next_action: Some("Use search_code to find the exact qualified symbol.".to_owned()),
@@ -718,6 +729,7 @@ pub fn get_subgraph<S: GraphStore + ?Sized>(
             direct_relations,
             returned: 0,
             truncated: false,
+            omitted_files: Vec::new(),
             confidence_mix: mix,
         },
         next_action: omitted_next_action(inferred_omitted),
@@ -790,6 +802,7 @@ pub fn symbol_context<S: GraphStore + ?Sized>(
                     total: 0,
                     returned: 0,
                     truncated: false,
+                    omitted_files: Vec::new(),
                     confidence_mix: ConfidenceMix::default(),
                 },
                 next_action: Some(
@@ -814,6 +827,7 @@ pub fn symbol_context<S: GraphStore + ?Sized>(
                     total: 0,
                     returned: 0,
                     truncated: false,
+                    omitted_files: Vec::new(),
                     confidence_mix: ConfidenceMix::default(),
                 },
                 next_action: Some("Use search_code to find the exact qualified symbol.".to_owned()),
@@ -932,6 +946,7 @@ pub fn symbol_context<S: GraphStore + ?Sized>(
             total,
             returned: 0,
             truncated: false,
+            omitted_files: Vec::new(),
             confidence_mix: mix,
         },
         next_action,
@@ -1140,6 +1155,7 @@ pub fn find_callees<S: GraphStore + ?Sized>(
             total: 0,
             returned: 0,
             truncated: false,
+            omitted_files: Vec::new(),
             confidence_mix: ConfidenceMix::default(),
         },
         next_action: next,
@@ -1270,6 +1286,7 @@ pub fn find_callees<S: GraphStore + ?Sized>(
             total,
             returned,
             truncated: returned < total,
+            omitted_files: Vec::new(),
             confidence_mix: mix,
         },
         next_action,
@@ -1654,6 +1671,7 @@ fn apply_symbol_context_budget(response: &mut AgentSymbolContextResponse, budget
     response.coverage.returned =
         response.callers.len() + response.callees.len() + response.used_by.len();
     response.coverage.truncated = response.coverage.returned < response.coverage.total;
+    response.coverage.omitted_files = budget::omitted_files(&fitted);
     response.next_action = budget::next_action(&fitted);
 }
 
@@ -2225,6 +2243,7 @@ fn apply_subgraph_budget(response: &mut AgentSubgraphResponse, budget_tokens: us
     response.body = response.body.take().filter(|_| fitted.contains_key("body"));
     response.coverage.returned = response.evidence.len();
     response.coverage.truncated = response.coverage.returned < response.coverage.direct_relations;
+    response.coverage.omitted_files = budget::omitted_files(&fitted);
     response.next_action = budget::next_action(&fitted);
 }
 
@@ -2238,6 +2257,7 @@ fn apply_budget(response: &mut AgentCallersResponse, budget_tokens: usize) {
     response.possible_matches.truncate(kept("possible_matches"));
     response.coverage.returned = response.evidence.len();
     response.coverage.truncated = response.coverage.returned < response.coverage.total;
+    response.coverage.omitted_files = budget::omitted_files(&fitted);
     response.next_action = budget::next_action(&fitted);
 }
 
@@ -2275,6 +2295,7 @@ mod tests {
                 total: 3,
                 returned: 0,
                 truncated: false,
+                omitted_files: Vec::new(),
                 confidence_mix: ConfidenceMix::default(),
             },
             next_action: None,
@@ -2468,7 +2489,12 @@ mod tests {
                     symbol: format!("caller_{i}"),
                     qualified_name: format!("crate::tests::caller_{i}"),
                     kind: "function".to_owned(),
-                    file: "crates/searcher/src/searcher/glue.rs".to_owned(),
+                    file: if i == 24 {
+                        "crates/core/search.rs"
+                    } else {
+                        "crates/searcher/src/searcher/glue.rs"
+                    }
+                    .to_owned(),
                     line: 100 + i as u32,
                     signature: format!("fn caller_{i}(arg: &Searcher) -> Result<()>"),
                     confidence: "inferred".to_owned(),
@@ -2479,6 +2505,7 @@ mod tests {
                 total: 55,
                 returned: 0,
                 truncated: false,
+                omitted_files: Vec::new(),
                 confidence_mix: ConfidenceMix {
                     extracted: 1,
                     resolved: 0,
@@ -2506,6 +2533,9 @@ mod tests {
         assert!(returned >= 1, "minimum evidence must be preserved");
         assert_eq!(map["coverage"]["returned"], returned);
         assert_eq!(map["coverage"]["truncated"], true);
+        let mut short = callers.clone();
+        apply_budget(&mut short, 600);
+        assert_eq!(short.coverage.omitted_files, ["crates/core/search.rs"]);
 
         // 2. Subgraph at 400 tokens
         let mut subgraph = AgentSubgraphResponse {
@@ -2550,6 +2580,7 @@ mod tests {
                 direct_relations: 21,
                 returned: 0,
                 truncated: false,
+                omitted_files: Vec::new(),
                 confidence_mix: ConfidenceMix::default(),
             },
             next_action: None,
@@ -2626,6 +2657,7 @@ mod tests {
                 total: 20,
                 returned: 0,
                 truncated: false,
+                omitted_files: Vec::new(),
                 confidence_mix: ConfidenceMix::default(),
             },
             next_action: None,

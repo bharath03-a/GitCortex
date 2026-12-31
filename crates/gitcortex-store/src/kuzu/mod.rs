@@ -7,9 +7,10 @@ use gitcortex_core::{
     error::{GitCortexError, Result},
     graph::{Edge, GraphDiff, Node, NodeId, UnindexedFile},
     resolution::{
-        database_candidate_count_is_resolvable, qualified_call_falls_back_to_name,
-        qualified_call_target_matches, qualified_call_targets, qualifier_match_is_proven,
-        split_call_target, target_kind_labels,
+        database_candidate_count_is_resolvable, may_extend_receiver_type,
+        qualified_call_falls_back_to_name, qualified_call_target_matches, qualified_call_targets,
+        qualifier_match_is_proven, split_call_target, split_rust_receiver_target,
+        target_kind_labels,
     },
     schema::{EdgeConfidence, EdgeKind, NodeKind, SCHEMA_VERSION},
     store::{
@@ -688,7 +689,7 @@ fn resolve_calls_batch(
             let Some(found) = candidates.get(&name) else {
                 continue;
             };
-            let targets: Vec<&Candidate> = found
+            let mut targets: Vec<&Candidate> = found
                 .iter()
                 .filter(|candidate| {
                     qualifier.as_deref().is_none_or(|q| {
@@ -703,6 +704,11 @@ fn resolve_calls_batch(
                     })
                 })
                 .collect();
+            if is_open_receiver(src_file, tgt_name, targets.len(), || {
+                found.iter().map(|c| c.qualified_name.as_str())
+            }) {
+                targets.clear();
+            }
             if targets.is_empty()
                 && qualifier.is_some()
                 && qualified_call_falls_back_to_name(src_file)
@@ -803,6 +809,16 @@ pub(super) struct RawReference {
 }
 
 impl RawReference {
+    /// See [`is_open_receiver`].
+    fn is_open_receiver<'a, I: Iterator<Item = &'a str>>(
+        &self,
+        matches: usize,
+        same_name: impl FnOnce() -> I,
+    ) -> bool {
+        self.kind == EdgeKind::Calls
+            && is_open_receiver(&self.src_file, &self.target_name, matches, same_name)
+    }
+
     /// `(qualifier, name)` this reference resolves against.
     pub(super) fn target(&self) -> (Option<&str>, &str) {
         if self.kind == EdgeKind::Calls {
@@ -811,6 +827,23 @@ impl RawReference {
             (None, &self.target_name)
         }
     }
+}
+
+/// Whether one of several same-named types may define the method that a call on
+/// a Rust receiver names, although `matches` == 1 definition has the exact path.
+fn is_open_receiver<'a, I: Iterator<Item = &'a str>>(
+    src_file: &str,
+    target: &str,
+    matches: usize,
+    same_name: impl FnOnce() -> I,
+) -> bool {
+    matches == 1
+        && src_file.ends_with(".rs")
+        && split_rust_receiver_target(target).is_some()
+        && same_name()
+            .filter(|name| may_extend_receiver_type(target, name))
+            .nth(1)
+            .is_some()
 }
 
 /// Stored reference target names that may resolve to the definition `(file, qualified_name, name)`.
