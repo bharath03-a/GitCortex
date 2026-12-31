@@ -165,7 +165,7 @@ class ReleaseGateTests(unittest.TestCase):
         self.assertEqual(self.check(), [])
 
     def test_equal_losses_pass_despite_rounding(self):
-        self.native_tasks(2, [([0.9, 1.0, 1.0], [1.0, 1.0, 1.0]), ([1.0, 1.0, 1.0], [0.9, 1.0, 1.0]), self.TIED])
+        self.native_tasks(2, [([0.7, 1.0, 1.0], [0.8, 0.8, 0.8]), ([0.6, 1.0, 1.0], [0.8, 0.8, 0.8]), ([1.0, 1.0, 1.0], [0.7, 1.0, 1.0])])
         self.assertEqual(self.check(), [])
 
     def test_loss_above_the_chance_loss_fails(self):
