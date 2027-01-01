@@ -161,7 +161,7 @@ fn prune_finishes_an_interrupted_prune() {
     fs::write(left.join("graph.kuzu"), vec![0u8; 2048]).unwrap();
 
     let preview = f.run(&["storage", "prune"]);
-    assert!(message(&preview).contains("2.0 KiB left by an interrupted prune"));
+    assert!(message(&preview).contains("2.0 KiB left by an interrupted removal"));
     assert!(left.exists());
     let applied = f.run(&["storage", "prune", "--apply"]);
     assert!(

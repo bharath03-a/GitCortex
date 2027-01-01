@@ -4,14 +4,14 @@ use gitcortex_core::store::GraphStore;
 // GCX_STORE_PATH is process-global, so tests that redirect it run one at a time.
 static STORE_ROOT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-pub(super) struct StoreRoot {
+pub(crate) struct StoreRoot {
     _dir: tempfile::TempDir,
     prev: Option<std::ffi::OsString>,
     _serial: std::sync::MutexGuard<'static, ()>,
 }
 
 impl StoreRoot {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let serial = STORE_ROOT_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);

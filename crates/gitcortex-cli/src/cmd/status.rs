@@ -3,7 +3,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use gitcortex_core::store::GraphStore;
 use gitcortex_store::{
-    branch as store_branch,
+    branch as store_branch, cleanup,
     kuzu::KuzuGraphStore,
     usage::{unrecorded_stores, UnrecordedStores},
 };
@@ -25,6 +25,7 @@ pub fn run(branch: Option<String>) -> Result<()> {
     };
     if reported {
         print_unrecorded_stores();
+        print_removed_stores();
     }
     result
 }
@@ -34,6 +35,19 @@ fn print_unrecorded_stores() {
         Ok(stores) if stores.count > 0 => println!("{}", unrecorded_stores_line(stores)),
         Ok(_) => {}
         Err(error) => tracing::debug!("cannot count stores without a checkout: {error}"),
+    }
+}
+
+fn print_removed_stores() {
+    let root = store_branch::data_root();
+    let (count, bytes) = cleanup::removed_lately(&root);
+    if count > 0 {
+        println!(
+            "Automatic cleanup removed {count} store{} ({}) without a checkout in the last 7 days. Log: {}",
+            if count == 1 { "" } else { "s" },
+            format_bytes(bytes),
+            cleanup::log_path(&root).display(),
+        );
     }
 }
 

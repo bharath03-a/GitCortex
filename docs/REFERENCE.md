@@ -793,7 +793,7 @@ If the data root holds stores with no recorded checkout (written by gcx 0.7 or e
 31 stores (996.0 MiB) have no recorded checkout and are never removed automatically; some may be in use. Preview: gcx storage prune --unknown-older-than 30
 ```
 
-It is also printed when the index is not ready (exit `3`).
+For a week after automatic cleanup removed stores, another line gives their count, their size and the path of the log. Both are also printed when the index is not ready (exit `3`).
 
 **Exit codes:** `0` (`ready` or `unverified` — `unverified` prints a warning that counts are observed only and working-tree coverage is unverified), `1` operational/store/schema error, `2` invalid ref or CLI arguments, `3` not ready (`missing`, `stale`, `indexing`, or `degraded`).
 
@@ -811,7 +811,8 @@ gcx storage <SUBCOMMAND>
 |------------|-------|-------------|
 | `list` | `[--all] [--json]` | Show disk usage, status, and branch inventory for the current repository (or every local store with `--all`). |
 | `summary` | | Emit path-free JSON totals by component across the local data root and model cache. |
-| `prune` | `[--orphaned] [--backups] [--unknown-older-than <DAYS>] [--apply]` | Plan or remove orphaned repo stores, historical `*.bak-*` / `graph.kuzu.pre-compact-*` backups, or metadata-less stores whose regular `graph.kuzu` file and WAL are both old. Unrecognized directories without a graph are preserved. A `graph.kuzu.pre-compact-*` backup or `*.bak-*` directory is removed only when its live graph can be read and returns the same rows; otherwise it is kept and the reason is printed. A store that another process has open or is about to open is skipped. `--apply` also deletes what an interrupted prune left behind. |
+| `prune` | `[--orphaned] [--backups] [--unknown-older-than <DAYS>] [--apply]` | Plan or remove orphaned repo stores (those that [automatic cleanup](#automatic-cleanup) removes, without its 7-day wait, and stores of gcx before 0.8.4 with less evidence), historical `*.bak-*` / `graph.kuzu.pre-compact-*` backups, or metadata-less stores whose regular `graph.kuzu` file and WAL are both old. Unrecognized directories without a graph are preserved. A `graph.kuzu.pre-compact-*` backup or `*.bak-*` directory is removed only when its live graph can be read and returns the same rows; otherwise it is kept and the reason is printed. A store that another process has open or is about to open is skipped. `--apply` also deletes what an interrupted removal left behind. |
+| `auto-cleanup` | `[on\|off]` | Show what [automatic cleanup](#automatic-cleanup) removes next and why other stores without a checkout are kept, or switch it on or off. |
 | `gc` | `[--apply]` | Plan or drop deleted branch tables and stale detached snapshots for the current repository. |
 | `compact` | `[--apply] [--if-needed]` | Report the graph payload size, or with `--apply` reclaim unused space inside `graph.kuzu` via atomic payload swap. `--if-needed` requires `--apply` and makes one conditional, nonblocking attempt. |
 
@@ -820,11 +821,29 @@ gcx storage list --all
 gcx storage summary                          # path-free support report
 gcx storage prune --orphaned --backups        # dry-run plan
 gcx storage prune --orphaned --backups --apply
+gcx storage auto-cleanup                      # preview; changes nothing
+gcx storage auto-cleanup off
 gcx storage gc                                # dry-run plan
 gcx storage compact                           # dry-run report
 gcx storage compact --apply
 gcx storage compact --if-needed --apply       # conditional, for scheduled jobs
 ```
+
+#### Automatic cleanup
+
+At most once a day, after a git hook, `gcx` starts a background process that removes the stores of deleted checkouts and worktrees. The hook does not wait for it. A store is removed only if all of this holds:
+
+- `repo.json` names its checkout, and nothing exists at that path.
+- The folder that held the checkout is still the recorded one, by inode and creation time. An unmounted drive or network share leaves no folder or another one, so its stores are kept.
+- Or the checkout was in a temporary folder of the system, on the same volume: `/private/tmp`, `/private/var/tmp` or `/private/var/folders/*/*/T` on macOS, `/tmp` or `/var/tmp` on Linux. The folder that held it may then be gone too. `$TMPDIR` and other folders named `tmp` do not count. On Linux the temporary folder must itself be the recorded one, so stores are kept if it is recreated at every start (`tmpfs`). Nothing else may be mounted between the two.
+- It was not used for 7 days, and daily runs found the checkout missing for 7 days. Any use starts the wait again. A gap of more than 3 days between two runs counts as 3 days, so that a wrong clock cannot use up the wait.
+- No process has it open. This includes daemons of gcx 0.7 and later, which hold `serve.lock` while they run.
+- Its worktree is not locked with `git worktree lock`, and the repository of the worktree can be read or was in the same deleted folder.
+- It holds no files that `gcx` does not know.
+
+All of it is checked again while the store is locked. The store is then moved to `.lifecycle/trash/` and deleted there. Any doubt keeps the store, including a folder that does not answer within 5 seconds. Stores without a recorded checkout are never removed automatically. Nothing is removed in containers, or if the data folder is on a network share or (on macOS) on another volume than `/Users`, because another machine could use it.
+
+The first run comes a day after the first hook. `gcx storage auto-cleanup` shows what the next run removes and why it keeps other stores without a checkout. `gcx storage auto-cleanup off` switches it off for the whole data root; `on` starts the 7 days again. Each removal is logged in `.lifecycle/cleanup.log`. A checkout that was moved has a new store at its new path, so the old one is removed. If a store is removed and its checkout comes back, the next index run builds it again.
 
 The backup comparison scans graph tables. It does not check Kuzu's index pages,
 so it cannot detect every kind of damage. Some damaged graphs also make Kuzu
@@ -1892,10 +1911,14 @@ All graph data is machine-local and never committed.
     feat__auth.sha       # last indexed SHA for branch "feat/auth"
 <platform-data>/gitcortex/.lifecycle/
     locks/{repo_id}.lock # shared while the store is open, exclusive while it is removed; never deleted
-    trash/               # stores that `gcx storage prune --apply` is deleting
+    trash/               # stores that are being deleted
+    missing/{repo_id}    # for how long daily runs have found the checkout missing
+    last_run, run.lock   # automatic cleanup runs at most once a day, one at a time
+    cleanup.log          # one JSON line per step of a removal; cleanup.log.1 is the previous log
+    off                  # present while automatic cleanup is switched off
 ```
 
-`repo.json` also records the inode and creation time of the folder that held the checkout (`checkout_parent`), so that a deleted checkout can be told from an unmounted drive. It is absent if the checkout is itself a mount point, if the filesystem has no creation times, in containers with an overlay root filesystem, and on Windows. gcx does not remove any store by itself.
+`repo.json` also records the inode and creation time of the folder that held the checkout (`checkout_parent`), so that a deleted checkout can be told from an unmounted drive. It is absent if the checkout is itself a mount point, if the filesystem has no creation times, in containers, and on Windows. For a checkout in a temporary folder of the system, `temp_volume` identifies its volume in the same way. [Automatic cleanup](#automatic-cleanup) uses both.
 
 `{repo_id}` is a stable BLAKE3 digest of the absolute repository path (`identity_version: 1`, so each checkout or linked worktree maintains its own store; shared worktree store identity is not enabled in this release). Linux uses `$XDG_DATA_HOME` (default `~/.local/share`); macOS uses `~/Library/Application Support`. Existing macOS stores under `~/.local/share/gitcortex` remain supported.
 

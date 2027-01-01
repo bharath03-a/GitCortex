@@ -38,9 +38,9 @@ mod reclaim;
 mod reconcile_fault_tests;
 mod recovery;
 #[cfg(test)]
-mod recovery_tests;
+pub(crate) mod recovery_tests;
 #[cfg(test)]
-mod schema_cache_tests;
+pub(crate) mod schema_cache_tests;
 mod values;
 mod writer;
 

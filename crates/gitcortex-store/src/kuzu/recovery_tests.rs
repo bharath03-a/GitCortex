@@ -115,10 +115,10 @@ impl Store {
     }
 }
 
-pub(super) struct StepHook;
+pub(crate) struct StepHook;
 
 impl StepHook {
-    pub(super) fn set(hook: impl FnMut(&Path) -> Result<()> + 'static) -> Self {
+    pub(crate) fn set(hook: impl FnMut(&Path) -> Result<()> + 'static) -> Self {
         BEFORE_STEP.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
         Self
     }
@@ -131,7 +131,7 @@ impl Drop for StepHook {
 }
 
 /// Copies of `dir` before each file step `run` takes.
-pub(super) fn kill_points(dir: &Path, run: impl FnOnce()) -> Vec<TempDir> {
+pub(crate) fn kill_points(dir: &Path, run: impl FnOnce()) -> Vec<TempDir> {
     let copies = Rc::new(RefCell::new(Vec::new()));
     let hook = {
         let (copies, dir) = (Rc::clone(&copies), dir.to_owned());

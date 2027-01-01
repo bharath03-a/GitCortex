@@ -9,7 +9,7 @@ use gitcortex_mcp::mcp::{
 };
 use gitcortex_store::{branch as store_branch, kuzu::KuzuGraphStore, meta};
 
-use crate::cmd::{auto_compact, export, init::helpers::repo_root, serve_lock};
+use crate::cmd::{auto_cleanup, auto_compact, export, init::helpers::repo_root, serve_lock};
 
 const DAEMON_ANSWER_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -73,16 +73,21 @@ fn maybe_run_daily_branch_gc(
 
 pub fn run(branch_switch: bool) -> Result<()> {
     let repo_root = repo_root()?;
+    let result = synchronize(&repo_root, branch_switch);
+    auto_cleanup::start_if_due();
+    result
+}
 
+fn synchronize(repo_root: &std::path::Path, branch_switch: bool) -> Result<()> {
     // The long-lived MCP server owns the embedded Kuzu connection. Its watcher
     // synchronizes commits and branch changes, so a hook must not contend for
     // the same process-exclusive database lock.
-    if serve_lock::is_active(&repo_root)? {
+    if serve_lock::is_active(repo_root)? {
         // Any other owner will not index this commit.
         anyhow::ensure!(
-            daemon_answers(&repo_root)?,
+            daemon_answers(repo_root)?,
             "the graph store is in use ({}); the next hook indexes this commit",
-            store_branch::repository_lock_owner(&repo_root)
+            store_branch::repository_lock_owner(repo_root)
         );
         tracing::debug!(
             branch_switch,
@@ -91,8 +96,8 @@ pub fn run(branch_switch: bool) -> Result<()> {
         return Ok(());
     }
 
-    index_head(&repo_root, branch_switch)?;
-    auto_compact::run(&repo_root);
+    index_head(repo_root, branch_switch)?;
+    auto_compact::run(repo_root);
     Ok(())
 }
 

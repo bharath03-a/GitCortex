@@ -9,7 +9,10 @@ use std::{
 use gitcortex_core::error::{GitCortexError, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::branch::{self, BranchKind};
+use crate::{
+    branch::{self, BranchKind},
+    evidence, machine,
+};
 
 /// Current on-disk format version for `repo.json`.
 pub const META_FORMAT_VERSION: u32 = 1;
@@ -29,41 +32,55 @@ pub struct RepoMeta {
     /// Present only if it can later prove that the checkout was deleted and not
     /// unmounted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub checkout_parent: Option<CheckoutParent>,
+    pub checkout_parent: Option<FolderId>,
+    /// Present only for a checkout in a temporary folder of the system. Its parent
+    /// is often deleted with it, so this identifies the volume instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temp_volume: Option<FolderId>,
+    /// Set by gcx 0.8.4 and later. Then missing evidence means that there is none,
+    /// and not that an older version did not record it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub evidence_complete: bool,
 }
 
-/// Identity of the folder that held the checkout. Unlike a device number, it is
-/// the same after a reboot. The empty mount point of an ejected drive, or a
-/// folder created again at the same path, does not match it.
+/// Identity of a folder. Unlike a device number, it is the same after a reboot. The
+/// empty mount point of an ejected drive, or a folder created again at the same
+/// path, does not match it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CheckoutParent {
+pub struct FolderId {
     pub inode: u64,
     pub created_ns: u64,
 }
 
 #[cfg_attr(not(unix), allow(dead_code))]
-struct DirFacts {
-    device: u64,
+pub(crate) struct DirFacts {
+    pub device: u64,
     inode: u64,
     /// `None` if the filesystem does not record creation times.
     created_ns: Option<u64>,
 }
 
+impl DirFacts {
+    pub fn id(&self) -> Option<FolderId> {
+        Some(FolderId {
+            inode: self.inode,
+            created_ns: self.created_ns?,
+        })
+    }
+}
+
 /// None for a checkout that is a mount point: its parent stays when the drive is
 /// ejected.
 #[cfg_attr(not(unix), allow(dead_code))]
-fn parent_evidence(checkout: &DirFacts, parent: &DirFacts) -> Option<CheckoutParent> {
+fn parent_evidence(checkout: &DirFacts, parent: &DirFacts) -> Option<FolderId> {
     if checkout.device != parent.device {
         return None;
     }
-    Some(CheckoutParent {
-        inode: parent.inode,
-        created_ns: parent.created_ns?,
-    })
+    parent.id()
 }
 
 #[cfg(unix)]
-fn dir_facts(path: &Path) -> Option<DirFacts> {
+pub(crate) fn dir_facts(path: &Path) -> Option<DirFacts> {
     use std::os::unix::fs::MetadataExt;
     let metadata = fs::symlink_metadata(path)
         .ok()
@@ -81,36 +98,16 @@ fn dir_facts(path: &Path) -> Option<DirFacts> {
     })
 }
 
-/// Containers of one image can share a data volume while the same path is a
-/// different checkout in each. A missing checkout proves nothing there.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn has_overlay_root(mounts: &str) -> bool {
-    mounts
-        .lines()
-        .rev()
-        .filter_map(|line| {
-            let mut fields = line.split_whitespace().skip(1);
-            Some((fields.next()?, fields.next()?))
-        })
-        .find(|(mount_point, _)| *mount_point == "/")
-        .is_none_or(|(_, kind)| kind.contains("overlay") || kind == "aufs")
+#[cfg(not(unix))]
+pub(crate) fn dir_facts(_path: &Path) -> Option<DirFacts> {
+    None
 }
 
-#[cfg(unix)]
-fn checkout_parent(worktree_root: &Path) -> Option<CheckoutParent> {
-    #[cfg(target_os = "linux")]
-    if has_overlay_root(&fs::read_to_string("/proc/mounts").ok()?) {
-        return None;
-    }
+fn checkout_parent(worktree_root: &Path) -> Option<FolderId> {
     parent_evidence(
         &dir_facts(worktree_root)?,
         &dir_facts(worktree_root.parent()?)?,
     )
-}
-
-#[cfg(not(unix))]
-fn checkout_parent(_worktree_root: &Path) -> Option<CheckoutParent> {
-    None
 }
 
 /// Registered branch/snapshot entry persisted in `{data_dir}/branches.json`.
@@ -212,7 +209,14 @@ pub fn record_repo_open_at(repo_id: &str, repo_root: &Path, now: u64) -> Result<
     let worktree_root = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
     let git_common_dir = branch::resolve_git_common_dir(&worktree_root);
 
-    let checkout_parent = checkout_parent(&worktree_root);
+    let (checkout_parent, temp_volume) = if machine::in_container() {
+        (None, None)
+    } else {
+        (
+            checkout_parent(&worktree_root),
+            evidence::temp_volume(&worktree_root),
+        )
+    };
 
     let existing = read_repo_meta(repo_id)?;
     let current = RepoMeta {
@@ -223,6 +227,8 @@ pub fn record_repo_open_at(repo_id: &str, repo_root: &Path, now: u64) -> Result<
         created_at: existing.as_ref().map_or(now, |meta| meta.created_at),
         last_opened_at: now,
         checkout_parent,
+        temp_volume,
+        evidence_complete: true,
     };
     if let Some(existing) = existing {
         let unchanged = RepoMeta {
@@ -373,7 +379,7 @@ mod tests {
         let checkout = facts(1, 10, Some(5));
         assert_eq!(
             parent_evidence(&checkout, &facts(1, 20, Some(7))),
-            Some(CheckoutParent {
+            Some(FolderId {
                 inode: 20,
                 created_ns: 7
             })
@@ -381,21 +387,5 @@ mod tests {
         let mounted = facts(2, 10, Some(5));
         assert_eq!(parent_evidence(&mounted, &facts(1, 20, Some(7))), None);
         assert_eq!(parent_evidence(&checkout, &facts(1, 20, None)), None);
-    }
-
-    #[test]
-    fn containers_and_unreadable_mount_lists_give_no_evidence() {
-        assert!(!has_overlay_root(
-            "/dev/sda1 / ext4 rw 0 0\noverlay /var/lib/docker/x overlay rw 0 0\n"
-        ));
-        assert!(has_overlay_root("overlay / overlay rw 0 0\n"));
-        assert!(has_overlay_root(
-            "rootfs / rootfs rw 0 0\noverlay / overlay rw 0 0\n"
-        ));
-        assert!(has_overlay_root(
-            "fuse-overlayfs / fuse.fuse-overlayfs rw 0 0\n"
-        ));
-        assert!(has_overlay_root("none / aufs rw 0 0\n"));
-        assert!(has_overlay_root(""));
     }
 }

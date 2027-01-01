@@ -419,6 +419,8 @@ fn scan_classifies_orphaned() {
             created_at: 100,
             last_opened_at: 100,
             checkout_parent: None,
+            temp_volume: None,
+            evidence_complete: false,
         },
     )
     .expect("write meta");
@@ -448,6 +450,8 @@ fn missing_parent_is_unreachable() {
             created_at: 100,
             last_opened_at: 100,
             checkout_parent: None,
+            temp_volume: None,
+            evidence_complete: false,
         },
     )
     .expect("write meta");
