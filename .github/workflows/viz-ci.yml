@@ -88,7 +88,7 @@ jobs:
 
       - name: Upload visual diagnostics
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: viz-typography-diagnostics
           path: viz/test-results/diagnostics
