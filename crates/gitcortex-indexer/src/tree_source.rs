@@ -1,8 +1,9 @@
 use crate::{
     differ::FileChange,
-    go_modules::GoModules,
+    go_modules::{read_head, GoModules},
     indexer::{MAX_SOURCE_BYTES, SUPPORTED_EXTENSIONS},
     parse_cache::{CacheConfig, CacheSettings, LanguageOptions, ParseCache},
+    rust_crates::RustCrates,
     IncrementalIndexer,
 };
 use git2::{FileMode, Repository};
@@ -114,6 +115,8 @@ pub(crate) trait SourceProvider: Sync {
     fn read(&self, path: &Path) -> Result<Source>;
     /// Go modules of the commit being indexed.
     fn go_modules(&self) -> Result<GoModules>;
+    /// Rust packages of the commit being indexed.
+    fn rust_crates(&self) -> Result<RustCrates>;
     /// Only immutable committed blobs may be served from the parse cache.
     fn parse_cache(&self) -> Option<&ParseCache> {
         None
@@ -187,6 +190,9 @@ impl<'a> DiskSource<'a> {
 impl SourceProvider for DiskSource<'_> {
     fn go_modules(&self) -> Result<GoModules> {
         GoModules::from_head(&self.indexer.repo_root)
+    }
+    fn rust_crates(&self) -> Result<RustCrates> {
+        read_head(&self.indexer.repo_root, RustCrates::from_tree)
     }
     fn read(&self, path: &Path) -> Result<Source> {
         let lstat = fs::symlink_metadata(self.indexer.repo_root.join(path));
@@ -329,11 +335,16 @@ impl TreeSource {
                 FileChange::Modified(path.to_owned())
             });
         }
-        let go_modules_changed = match &old {
-            Some(old) if !rules_changed => GoModules::differ(&repo, old, &tree)?,
-            _ => false,
-        };
-        if go_modules_changed {
+        let mut remapped: Vec<&str> = Vec::new();
+        if let (Some(old), false) = (&old, rules_changed) {
+            if GoModules::differ(&repo, old, &tree)? {
+                remapped.push("go");
+            }
+            if RustCrates::differ(&repo, old, &tree)? {
+                remapped.push("rs");
+            }
+        }
+        if !remapped.is_empty() {
             let reported: HashSet<PathBuf> = changes.iter().map(|c| c.path().to_owned()).collect();
             let all = repo
                 .diff_tree_to_tree(None, Some(&tree), None)
@@ -341,7 +352,11 @@ impl TreeSource {
             changes.extend(
                 all.deltas()
                     .filter_map(|delta| delta.new_file().path().map(Path::to_owned))
-                    .filter(|path| path.extension().is_some_and(|ext| ext == "go"))
+                    .filter(|path| {
+                        path.extension()
+                            .and_then(|ext| ext.to_str())
+                            .is_some_and(|ext| remapped.contains(&ext))
+                    })
                     .filter(|path| !reported.contains(path) && !self.excluded(path))
                     .map(FileChange::Modified),
             );
@@ -369,6 +384,11 @@ impl SourceProvider for TreeSource {
         let repo = self.repo()?;
         let tree = repo.find_tree(self.tree).map_err(git)?;
         GoModules::from_tree(&repo, &tree)
+    }
+    fn rust_crates(&self) -> Result<RustCrates> {
+        let repo = self.repo()?;
+        let tree = repo.find_tree(self.tree).map_err(git)?;
+        RustCrates::from_tree(&repo, &tree)
     }
     fn read(&self, path: &Path) -> Result<Source> {
         let repo = self.repo()?;

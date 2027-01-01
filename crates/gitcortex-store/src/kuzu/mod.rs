@@ -7,9 +7,10 @@ use gitcortex_core::{
     error::{GitCortexError, Result},
     graph::{Edge, GraphDiff, Node, NodeId, UnindexedFile},
     resolution::{
-        database_candidate_count_is_resolvable, qualified_call_falls_back_to_name,
-        qualified_call_target_matches, qualified_call_targets, qualifier_match_is_proven,
-        split_call_target, target_kind_labels,
+        database_candidate_count_is_resolvable, may_extend_receiver_type,
+        qualified_call_falls_back_to_name, qualified_call_target_matches, qualified_call_targets,
+        qualifier_match_is_proven, split_call_target, split_rust_receiver_target,
+        target_kind_labels,
     },
     schema::{EdgeConfidence, EdgeKind, NodeKind, SCHEMA_VERSION},
     store::{
@@ -26,6 +27,8 @@ mod clears;
 mod compact;
 mod conv;
 mod escape;
+#[cfg(test)]
+mod in_list_tests;
 #[cfg(test)]
 mod lifecycle_tests;
 mod queries;
@@ -91,7 +94,7 @@ fn incoming_edges_to_node_ids(
             ("dst.id = $id", ("id", s(id.as_str())))
         } else {
             (
-                "dst.id IN $ids",
+                "(dst.id IN $ids) = true",
                 ("ids", str_list(chunk.iter().map(|id| id.as_str()))),
             )
         };
@@ -158,7 +161,7 @@ fn folder_edges(
             let mut rows = w.execute(
                 &format!(
                     "MATCH (s:{nt})-[e:{et}]->(d:{nt}) \
-                     WHERE s.kind = 'folder' AND d.id IN $ids \
+                     WHERE s.kind = 'folder' AND (d.id IN $ids) = true \
                      RETURN s.id, d.id, e.kind"
                 ),
                 vec![("ids", ids)],
@@ -500,7 +503,7 @@ fn target_candidates(
         let mut rows = w.execute(
             &format!(
                 "MATCH (tgt:{nt}) \
-                 WHERE tgt.name IN $names{kind_and}{scope_clause} \
+                 WHERE (tgt.name IN $names) = true{kind_and}{scope_clause} \
                  RETURN tgt.name, tgt.id, tgt.file, tgt.qualified_name, tgt.kind"
             ),
             vec![("names", names)],
@@ -537,7 +540,7 @@ fn imported_target_names_by_file(
         let mut rows = w.execute(
             &format!(
                 "MATCH (imp:{nt})-[:{et} {{kind:'imports'}}]->(tgt:{nt}) \
-                 WHERE imp.file IN $files \
+                 WHERE (imp.file IN $files) = true \
                  RETURN DISTINCT imp.file, tgt.name"
             ),
             vec![("files", files)],
@@ -688,7 +691,7 @@ fn resolve_calls_batch(
             let Some(found) = candidates.get(&name) else {
                 continue;
             };
-            let targets: Vec<&Candidate> = found
+            let mut targets: Vec<&Candidate> = found
                 .iter()
                 .filter(|candidate| {
                     qualifier.as_deref().is_none_or(|q| {
@@ -703,6 +706,11 @@ fn resolve_calls_batch(
                     })
                 })
                 .collect();
+            if is_open_receiver(src_file, tgt_name, targets.len(), || {
+                found.iter().map(|c| c.qualified_name.as_str())
+            }) {
+                targets.clear();
+            }
             if targets.is_empty()
                 && qualifier.is_some()
                 && qualified_call_falls_back_to_name(src_file)
@@ -803,6 +811,16 @@ pub(super) struct RawReference {
 }
 
 impl RawReference {
+    /// See [`is_open_receiver`].
+    fn is_open_receiver<'a, I: Iterator<Item = &'a str>>(
+        &self,
+        matches: usize,
+        same_name: impl FnOnce() -> I,
+    ) -> bool {
+        self.kind == EdgeKind::Calls
+            && is_open_receiver(&self.src_file, &self.target_name, matches, same_name)
+    }
+
     /// `(qualifier, name)` this reference resolves against.
     pub(super) fn target(&self) -> (Option<&str>, &str) {
         if self.kind == EdgeKind::Calls {
@@ -811,6 +829,23 @@ impl RawReference {
             (None, &self.target_name)
         }
     }
+}
+
+/// Whether one of several same-named types may define the method that a call on
+/// a Rust receiver names, although `matches` == 1 definition has the exact path.
+fn is_open_receiver<'a, I: Iterator<Item = &'a str>>(
+    src_file: &str,
+    target: &str,
+    matches: usize,
+    same_name: impl FnOnce() -> I,
+) -> bool {
+    matches == 1
+        && src_file.ends_with(".rs")
+        && split_rust_receiver_target(target).is_some()
+        && same_name()
+            .filter(|name| may_extend_receiver_type(target, name))
+            .nth(1)
+            .is_some()
 }
 
 /// Stored reference target names that may resolve to the definition `(file, qualified_name, name)`.
@@ -886,7 +921,7 @@ fn persist_reference_facts(w: &Writer, rt: &str, facts: &[RawReference]) -> Resu
     for chunk in unique.chunks(EDGE_INSERT_CHUNK) {
         let ids = str_list(chunk.iter().map(|fact| fact.id.as_str()));
         w.execute(
-            &format!("MATCH (ref:{rt}) WHERE ref.id IN $ids DELETE ref"),
+            &format!("MATCH (ref:{rt}) WHERE (ref.id IN $ids) = true DELETE ref"),
             vec![("ids", ids)],
             "replace reference facts",
         )?;
@@ -925,7 +960,7 @@ fn load_reference_facts(
     }
     let mut rows = w.execute(
         &format!(
-            "MATCH (ref:{rt}) WHERE ref.target_name IN $names \
+            "MATCH (ref:{rt}) WHERE (ref.target_name IN $names) = true \
              RETURN ref.id, ref.src_id, ref.src_file, ref.target_name, ref.kind, ref.line"
         ),
         vec![("names", str_list(names.iter().map(String::as_str)))],
@@ -953,18 +988,32 @@ fn qualified_facts_by_leaf(
     names: &HashSet<String>,
 ) -> Result<Vec<RawReference>> {
     let calls = esc(&EdgeKind::Calls.to_string());
-    let mut rows = w.execute(
+    // The leaf is compared here: a regular expression per row in Kuzu took
+    // most of the time of a commit hook.
+    let rows = w.execute(
         &format!(
             "MATCH (ref:{rt}) WHERE ref.kind = '{calls}' \
              AND ((ref.src_file ENDS WITH '.rs' AND ref.target_name CONTAINS '::') \
                OR (ref.src_file ENDS WITH '.py' AND ref.target_name CONTAINS '.')) \
-             AND regexp_extract(ref.target_name, '[^.:]+$') IN $names \
              RETURN ref.id, ref.src_id, ref.src_file, ref.target_name, ref.kind, ref.line"
         ),
-        vec![("names", str_list(names.iter().map(String::as_str)))],
+        Vec::new(),
         "load qualified reference facts",
     )?;
-    rows.by_ref().map(|row| reference_from_row(&row)).collect()
+    let mut facts = Vec::new();
+    for row in rows {
+        let is_wanted = match &row[3] {
+            Value::String(target) => target
+                .rsplit(['.', ':'])
+                .next()
+                .is_some_and(|leaf| names.contains(leaf)),
+            _ => true, // reference_from_row reports it
+        };
+        if is_wanted {
+            facts.push(reference_from_row(&row)?);
+        }
+    }
+    Ok(facts)
 }
 
 fn reference_from_row(row: &[kuzu::Value]) -> Result<RawReference> {
@@ -1002,7 +1051,7 @@ fn with_call_siblings(
     for chunk in sources.chunks(DEFERRED_CHUNK) {
         let mut rows = w.execute(
             &format!(
-                "MATCH (ref:{rt}) WHERE ref.src_id IN $ids AND ref.kind = '{calls}' \
+                "MATCH (ref:{rt}) WHERE (ref.src_id IN $ids) = true AND ref.kind = '{calls}' \
                  RETURN ref.id, ref.src_id, ref.src_file, ref.target_name, ref.kind, ref.line"
             ),
             vec![("ids", str_list(chunk.iter().copied()))],
@@ -1089,7 +1138,7 @@ fn edge_target_definitions(
     for chunk in stored.chunks(DEFERRED_CHUNK) {
         let mut rows = w.execute(
             &format!(
-                "MATCH (n:{nt}) WHERE n.id IN $ids \
+                "MATCH (n:{nt}) WHERE (n.id IN $ids) = true \
                  RETURN n.id, n.file, n.qualified_name, n.name"
             ),
             vec![("ids", str_list(chunk.iter().map(String::as_str)))],
@@ -1136,7 +1185,7 @@ fn clear_resolved_references(w: &Writer, nt: &str, et: &str, facts: &[RawReferen
     let owned_by_bare_name = "(r.k <> 'calls' \
          OR coalesce(src.file, '') = '' \
          OR coalesce(src.file, '') <> coalesce(dst.file, '') \
-         OR coalesce(e.confidence, '') IN ['resolved', 'inferred'])";
+         OR (coalesce(e.confidence, '') IN ['resolved', 'inferred']) = true)";
     for chunk in chunked(by_name, EDGE_INSERT_CHUNK) {
         if let [row] = chunk.as_slice() {
             // Scalar IDs let Kuzu use primary-key lookups.
@@ -1320,7 +1369,7 @@ fn id_filter<'a>(
             return ("n.id = $id", ("id", s(id)));
         }
     }
-    ("n.id IN $ids", ("ids", str_list(ids)))
+    ("(n.id IN $ids) = true", ("ids", str_list(ids)))
 }
 
 /// Incremental `apply_diff` against a non-empty branch, on the persistent
@@ -1348,7 +1397,7 @@ fn apply_incremental(
     if !replaced_files.is_empty() {
         let mut rows = w.execute(
             &format!(
-                "MATCH (node:{nt}) WHERE node.file IN $files AND node.kind <> 'folder' \
+                "MATCH (node:{nt}) WHERE (node.file IN $files) = true AND node.kind <> 'folder' \
                  RETURN node.id, node.name, node.kind, node.file, node.qualified_name"
             ),
             vec![("files", str_list(replaced_files.iter().map(String::as_str)))],
@@ -1371,7 +1420,7 @@ fn apply_incremental(
     if !skip_reference_work && !diff.removed_node_ids.is_empty() {
         let mut rows = w.execute(
             &format!(
-                "MATCH (node:{nt}) WHERE node.id IN $ids AND node.kind <> 'folder' \
+                "MATCH (node:{nt}) WHERE (node.id IN $ids) = true AND node.kind <> 'folder' \
                  RETURN node.id, node.name, node.kind, node.file, node.qualified_name"
             ),
             vec![(
@@ -1472,14 +1521,14 @@ fn apply_incremental(
             .chunks(DEFERRED_CHUNK)
         {
             w.execute(
-                &format!("MATCH (ref:{rt}) WHERE ref.src_file IN $files DELETE ref"),
+                &format!("MATCH (ref:{rt}) WHERE (ref.src_file IN $files) = true DELETE ref"),
                 vec![("files", str_list(chunk.iter().map(|file| file.as_str())))],
                 "delete stale reference facts",
             )?;
         }
         for chunk in diff.removed_node_ids.chunks(DEFERRED_CHUNK) {
             w.execute(
-                &format!("MATCH (ref:{rt}) WHERE ref.src_id IN $ids DELETE ref"),
+                &format!("MATCH (ref:{rt}) WHERE (ref.src_id IN $ids) = true DELETE ref"),
                 vec![("ids", str_list(chunk.iter().map(NodeId::as_str)))],
                 "delete removed-source references",
             )?;
@@ -1541,7 +1590,7 @@ fn apply_incremental(
     for chunk in candidate_folders.chunks(DEFERRED_CHUNK) {
         let mut rows = w.execute(
             &format!(
-                "MATCH (f:{nt}) WHERE f.file IN $paths AND f.kind = 'folder' \
+                "MATCH (f:{nt}) WHERE (f.file IN $paths) = true AND f.kind = 'folder' \
                  RETURN f.file, f.id"
             ),
             vec![("paths", str_list(chunk.iter().map(String::as_str)))],
@@ -1619,7 +1668,7 @@ fn apply_incremental(
         let paths = str_list(folder_nodes.iter().map(|n| n.file.to_string_lossy()));
         let mut rows = w.execute(
             &format!(
-                "MATCH (n:{nt}) WHERE n.file IN $paths AND n.kind = 'folder' \
+                "MATCH (n:{nt}) WHERE (n.file IN $paths) = true AND n.kind = 'folder' \
                  RETURN n.file, n.id"
             ),
             vec![("paths", paths)],
@@ -2536,7 +2585,7 @@ impl KuzuGraphStore {
         let result = conn
             .query(&format!(
                 "MATCH (n:{nt})-[e:{et} {{kind: 'calls'}}]->(callee:{nt}) \
-                 WHERE callee.id IN [{ids}] \
+                 WHERE (callee.id IN [{ids}]) = true \
                  RETURN {NODE_COLS}, e.confidence LIMIT {limit}"
             ))
             .map_err(|e| GitCortexError::Store(e.to_string()))?;
@@ -2685,7 +2734,7 @@ impl KuzuGraphStore {
             .join(", ");
         let edges = self.query_edges(
             branch,
-            &format!("s.id IN [{ids}] AND d.id IN [{ids}]{verified}"),
+            &format!("(s.id IN [{ids}]) = true AND (d.id IN [{ids}]) = true{verified}"),
         )?;
         let graph = SubGraph {
             nodes: all_nodes,
@@ -3288,7 +3337,7 @@ impl GraphStore for KuzuGraphStore {
             .join(", ");
         let mut result = conn
             .query(&format!(
-                "MATCH (n:{nt}) WHERE n.id IN [{id_list}] RETURN {NODE_COLS}"
+                "MATCH (n:{nt}) WHERE (n.id IN [{id_list}]) = true RETURN {NODE_COLS}"
             ))
             .map_err(|e| GitCortexError::Store(e.to_string()))?;
         rows_to_nodes(&mut result)
@@ -3895,7 +3944,7 @@ impl GraphStore for KuzuGraphStore {
             let result = conn4
                 .query(&format!(
                     "MATCH (s:{nt})-[e:{et}]->(d:{nt}) \
-                     WHERE s.id IN [{ids_str}] AND d.id IN [{ids_str}] \
+                     WHERE (s.id IN [{ids_str}]) = true AND (d.id IN [{ids_str}]) = true \
                      RETURN s.id, d.id, e.kind, e.line, e.confidence"
                 ))
                 .map_err(|e| GitCortexError::Store(e.to_string()))?;
@@ -3956,12 +4005,14 @@ impl GraphStore for KuzuGraphStore {
         };
         let reached: Vec<String> = graph.nodes.iter().map(|node| node.id.as_str()).collect();
         let (expanded, reached) = (list(&expanded), list(&reached));
-        let mut touching = vec![format!("(s.id IN [{reached}] AND d.id IN [{reached}])")];
+        let mut touching = vec![format!(
+            "((s.id IN [{reached}]) = true AND (d.id IN [{reached}]) = true)"
+        )];
         if direction != "in" {
-            touching.push(format!("s.id IN [{expanded}]"));
+            touching.push(format!("(s.id IN [{expanded}]) = true"));
         }
         if direction != "out" {
-            touching.push(format!("d.id IN [{expanded}]"));
+            touching.push(format!("(d.id IN [{expanded}]) = true"));
         }
         let non_code = NodeKind::NON_CODE
             .map(|kind| format!("'{kind}'"))
@@ -3969,8 +4020,8 @@ impl GraphStore for KuzuGraphStore {
         let hidden = self.query_edges(
             branch,
             &format!(
-                "e.confidence = 'inferred' AND NOT s.kind IN [{non_code}] \
-                 AND NOT d.kind IN [{non_code}] AND ({})",
+                "e.confidence = 'inferred' AND (s.kind IN [{non_code}]) = false \
+                 AND (d.kind IN [{non_code}]) = false AND ({})",
                 touching.join(" OR ")
             ),
         )?;

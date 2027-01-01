@@ -345,3 +345,32 @@ fn the_note_about_cut_rows_never_exceeds_the_limit() {
         assert!(size(&fit_to(&data, bytes)) <= bytes, "{bytes}");
     }
 }
+
+#[test]
+fn files_that_only_cut_rows_name_are_listed_nearest_first() {
+    let (_, mut data) = answers(CONFIRMED, 5).remove(0);
+    let files = [
+        (12, "core/search.rs"),
+        (13, "cli/main.rs"),
+        (14, "a.rs"),
+        (15, "b.rs"),
+    ];
+    for (row, file) in files {
+        data["evidence"][row]["file"] = json!(file);
+    }
+    let fitted = fit_to(&data, 2400);
+    assert!((5..12).contains(&confirmed_rows(&fitted).len()));
+    assert_eq!(
+        fitted["coverage"][OMITTED_FILES],
+        json!(["core/search.rs", "cli/main.rs", "a.rs"])
+    );
+    assert_eq!(fit_to(&fitted, 2400), fitted);
+    // A later, tighter pass keeps the names; they go before the last five rows.
+    let tighter = fit_to(&fitted, size(&fitted) - 60);
+    assert_eq!(tighter["coverage"][OMITTED_FILES][0], "core/search.rs");
+    for bytes in (1600..=size(&data)).step_by(29) {
+        let fitted = fit_to(&data, bytes);
+        assert!(size(&fitted) <= bytes);
+        assert!(confirmed_rows(&fitted).len() >= rows_with_metadata(&data, bytes).min(6));
+    }
+}

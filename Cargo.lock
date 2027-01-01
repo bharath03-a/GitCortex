@@ -1362,6 +1362,7 @@ dependencies = [
  "rayon",
  "serde_json",
  "tempfile",
+ "toml",
  "tracing",
  "tree-sitter",
  "tree-sitter-go",

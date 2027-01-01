@@ -7,8 +7,8 @@ use serde_json::Value;
 
 /// `(INDEX_DERIVATION_VERSION, blake3 of canonical output)` last accepted.
 const GOLDEN: (u32, &str) = (
-    3,
-    "26b241dbb53e2b36f617e3feaa97bfdc5574b3a02e0c1e0ccd6e010ae2802425",
+    4,
+    "6ae6ec5263e323795945a752237dbb7e5721b1ceca962617a0b5a79f981ec65d",
 );
 
 const FIXTURE: &[(&str, &str)] = &[
@@ -18,7 +18,7 @@ const FIXTURE: &[(&str, &str)] = &[
     ),
     (
         "src/shapes.rs",
-        "use crate::{Area, Square};\n\npub fn total(items: &[Square]) -> f64 {\n    items.iter().map(|s| s.area()).sum()\n}\n",
+        "use crate::{Area, Square};\n\npub fn total(items: &[Square]) -> f64 {\n    items.iter().map(|s| s.area()).sum()\n}\n\npub fn one(item: &Square) -> f64 {\n    item.area()\n}\n",
     ),
     (
         "py/service.py",

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use gitcortex_core::{
-    resolution::{name_fallback_owns_edge, target_matches_qualifier},
+    resolution::{name_fallback_owns_edge, split_rust_receiver_target, target_matches_qualifier},
     schema::{EdgeConfidence, EdgeKind},
 };
 
@@ -22,12 +22,14 @@ struct Owner<'a> {
     qualifier: Option<&'a str>,
     src_file: &'a str,
     line: i64,
+    on_receiver: bool,
 }
 
 /// The edges a set of reference facts re-resolves, and so must clear first:
 /// same source, kind and target name. A bare call preserves extracted edges
 /// within the source file. A qualified call owns targets in its qualifier's
-/// scope plus its own name-only fallback.
+/// scope plus its own name-only fallback, but a method call on a receiver
+/// preserves extracted edges like a bare one: they are calls on `self`.
 pub(super) struct ReferenceClears<'a> {
     owners: HashMap<(&'a str, &'a str, &'a EdgeKind), Vec<Owner<'a>>>,
 }
@@ -44,6 +46,9 @@ impl<'a> ReferenceClears<'a> {
                     qualifier,
                     src_file: &fact.src_file,
                     line: fact.line,
+                    on_receiver: qualifier.is_some()
+                        && fact.src_file.ends_with(".rs")
+                        && split_rust_receiver_target(&fact.target_name).is_some(),
                 });
         }
         Self { owners }
@@ -54,6 +59,13 @@ impl<'a> ReferenceClears<'a> {
             .get(&(edge.src_id, edge.dst_name, edge.kind))
             .is_some_and(|owners| {
                 owners.iter().any(|owner| match owner.qualifier {
+                    Some(_)
+                        if owner.on_receiver
+                            && edge.confidence == EdgeConfidence::Extracted
+                            && owner.src_file == edge.dst_file =>
+                    {
+                        false
+                    }
                     Some(qualifier) => {
                         target_matches_qualifier(
                             owner.src_file,

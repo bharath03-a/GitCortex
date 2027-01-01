@@ -1,9 +1,9 @@
 use std::path::{Path, PathBuf};
 
-use git2::{Delta, DiffOptions, Repository};
+use git2::{Delta, DiffOptions, Repository, Tree};
 use gitcortex_core::error::{GitCortexError, Result};
 
-use crate::go_modules::GoModules;
+use crate::{go_modules::GoModules, rust_crates::RustCrates};
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -77,6 +77,19 @@ impl Differ {
 
     /// Whether `go.mod` files map imports differently in `from_sha` and HEAD.
     pub(crate) fn go_modules_changed(&self, from_sha: Option<&str>) -> Result<bool> {
+        self.differs_from(from_sha, GoModules::differ)
+    }
+
+    /// Whether crate names lead elsewhere in HEAD than in `from_sha`.
+    pub(crate) fn rust_crates_changed(&self, from_sha: Option<&str>) -> Result<bool> {
+        self.differs_from(from_sha, RustCrates::differ)
+    }
+
+    fn differs_from(
+        &self,
+        from_sha: Option<&str>,
+        differ: fn(&Repository, &Tree<'_>, &Tree<'_>) -> Result<bool>,
+    ) -> Result<bool> {
         let Some(sha) = from_sha else {
             return Ok(false);
         };
@@ -90,7 +103,7 @@ impl Differ {
             .and_then(|oid| self.repo.find_commit(oid))
             .and_then(|commit| commit.tree())
             .map_err(git)?;
-        GoModules::differ(&self.repo, &from, &head)
+        differ(&self.repo, &from, &head)
     }
 
     /// Compute which files changed between `from_sha` (exclusive) and HEAD.

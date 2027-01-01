@@ -73,6 +73,32 @@ pub fn go_package_target(dir: &str, name: &str) -> String {
     format!("{GO_PACKAGE}{dir}.{name}")
 }
 
+/// Marks a Rust method call on a receiver of a stated type.
+const RUST_RECEIVER: char = '.';
+
+/// Call target for `method` on a receiver of the type at `type_path`. The method
+/// may come from a trait or through `Deref`, not only from the type itself.
+pub fn rust_receiver_target(type_path: &str, method: &str) -> String {
+    format!("{RUST_RECEIVER}{type_path}::{method}")
+}
+
+/// `(type path, method)` of a target made by [`rust_receiver_target`].
+pub fn split_rust_receiver_target(target: &str) -> Option<(&str, &str)> {
+    target.strip_prefix(RUST_RECEIVER)?.rsplit_once("::")
+}
+
+/// Whether the method `qualified_name` belongs to a type with the same name as
+/// the one in a target made by [`rust_receiver_target`]. Such a method outside
+/// the type's module may come from another impl of it, so the target is open.
+pub fn may_extend_receiver_type(target: &str, qualified_name: &str) -> bool {
+    fn owner(path: &str) -> &str {
+        path.rsplit_once("::").map_or(path, |(_, name)| name)
+    }
+    split_rust_receiver_target(target)
+        .zip(qualified_name.rsplit_once("::"))
+        .is_some_and(|((ty, _), (scope, _))| owner(ty) == owner(scope))
+}
+
 /// Returns `(qualifier, name)` for Go targets encoded by [`go_package_target`],
 /// Python module paths, and Rust module paths. Other targets are unqualified.
 pub fn split_call_target<'a>(caller_file: &str, target: &'a str) -> (Option<&'a str>, &'a str) {
@@ -81,7 +107,7 @@ pub fn split_call_target<'a>(caller_file: &str, target: &'a str) -> (Option<&'a 
     {
         target.rsplit_once('.')
     } else if caller_file.ends_with(".rs") {
-        target.rsplit_once("::")
+        split_rust_receiver_target(target).or_else(|| target.rsplit_once("::"))
     } else {
         None
     };
@@ -137,6 +163,19 @@ pub struct RustModuleScope {
 
 /// Directories whose top-level `.rs` files are each a separate Cargo target.
 const RUST_TARGET_DIRS: [&str; 3] = ["tests", "examples", "benches"];
+
+/// Whether `file` is the file `name` directly in a `src` directory.
+fn is_src_file(file: &str, name: &str) -> bool {
+    let mut parts = file.rsplit('/');
+    parts.next() == Some(name) && parts.next() == Some("src")
+}
+
+/// `src/lib.rs` and `src/main.rs` of one package are separate crates.
+fn are_two_crate_roots(one: &str, other: &str) -> bool {
+    let is_pair =
+        |lib: &str, main: &str| is_src_file(lib, "lib.rs") && is_src_file(main, "main.rs");
+    is_pair(one, other) || is_pair(other, one)
+}
 
 /// [`RustModuleScope`] for `file`, following Cargo's default target layout.
 /// `#[path]` attributes and non-default `[[bin]]`/`[lib]` paths are not
@@ -325,7 +364,9 @@ pub fn target_matches_qualifier(
         };
         if qualifier == "crate" || qualifier.starts_with("crate::") {
             let caller_root = rust_module_scope(Path::new(caller_file)).crate_root;
-            let same_crate = caller_root.is_some() && caller_root == dst.crate_root;
+            let same_crate = caller_root.is_some()
+                && caller_root == dst.crate_root
+                && !are_two_crate_roots(caller_file, dst_file);
             let path: Vec<&str> = qualifier
                 .split("::")
                 .skip(1)
@@ -334,7 +375,8 @@ pub fn target_matches_qualifier(
             same_crate && dst.segments.iter().map(String::as_str).eq(path)
         } else {
             let q_segs: Vec<&str> = qualifier.split("::").filter(|s| !s.is_empty()).collect();
-            ends_with_segments(&dst.segments, &q_segs) || names_workspace_crate(&dst, &q_segs)
+            ends_with_segments(&dst.segments, &q_segs)
+                || names_workspace_crate(dst_file, &dst, &q_segs)
         }
     } else {
         true
@@ -362,7 +404,10 @@ pub fn qualified_call_target_matches(
 /// Whether `qualifier` spells the exact path of a definition in a library
 /// crate of this repository: `core_lib::auth` for `crates/core-lib/src/auth.rs`.
 /// The crate name is taken from its directory, as manifests are not consulted.
-fn names_workspace_crate(dst: &RustModuleScope, qualifier: &[&str]) -> bool {
+fn names_workspace_crate(dst_file: &str, dst: &RustModuleScope, qualifier: &[&str]) -> bool {
+    if is_src_file(dst_file, "main.rs") {
+        return false;
+    }
     let Some((krate, path)) = qualifier.split_first() else {
         return false;
     };
@@ -402,7 +447,7 @@ pub fn qualifier_match_is_proven(
         let q_segs: Vec<&str> = qualifier.split("::").filter(|s| !s.is_empty()).collect();
         q_segs.first() == Some(&"crate")
             || rust_full_scope(dst_file, dst_qname, dst_name)
-                .is_some_and(|dst| names_workspace_crate(&dst, &q_segs))
+                .is_some_and(|dst| names_workspace_crate(dst_file, &dst, &q_segs))
     } else if caller_file.ends_with(".py") {
         let q_len = qualifier.split('.').filter(|s| !s.is_empty()).count();
         let module = python_file_module_segments(Path::new(dst_file));
@@ -526,6 +571,21 @@ mod tests {
             split_call_target("src/a.rs", "validate"),
             (None, "validate")
         );
+        let receiver = rust_receiver_target("crate::auth::Token", "check");
+        assert_eq!(
+            split_call_target("src/a.rs", &receiver),
+            (Some("crate::auth::Token"), "check")
+        );
+        assert_eq!(
+            split_rust_receiver_target("crate::auth::Token::check"),
+            None
+        );
+        assert!(may_extend_receiver_type(&receiver, "crate::Token::check"));
+        assert!(!may_extend_receiver_type(&receiver, "crate::Key::check"));
+        assert!(!may_extend_receiver_type(
+            "crate::auth::Token::check",
+            "crate::Token::check"
+        ));
         assert_eq!(split_call_target("a.ts", "os.path"), (None, "os.path"));
         assert_eq!(split_call_target("a.java", "a.b"), (None, "a.b"));
     }

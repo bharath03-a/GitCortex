@@ -18,6 +18,11 @@ use super::{
     LanguageParser, ParseResult,
 };
 
+mod receivers;
+
+pub(crate) use receivers::{crate_exports, MAX_PATH_BYTES};
+use receivers::{owned, Receivers};
+
 // ── Public parser ─────────────────────────────────────────────────────────────
 
 pub struct RustParser {
@@ -75,6 +80,8 @@ impl LanguageParser for RustParser {
             visitor.visit_items(tree.root_node(), &root_scope, None);
             std::mem::take(&mut visitor.self_calls)
                 .resolve_into(&mut visitor.edges, &mut visitor.deferred_calls);
+            std::mem::take(&mut visitor.receivers)
+                .resolve_into(&visitor.deferred_imports, &mut visitor.deferred_calls);
 
             ParseResult {
                 nodes: visitor.nodes,
@@ -102,6 +109,20 @@ struct RustScopeImports {
     /// Modules and types declared directly in this module. They shadow external
     /// crate names, so paths through them start at this module.
     local_items: HashSet<String>,
+    /// Names bound to different paths, e.g. under opposite `cfg`s.
+    conflicts: HashSet<String>,
+}
+
+impl RustScopeImports {
+    fn bind(&mut self, name: String, path: Vec<String>) {
+        if self
+            .bindings
+            .insert(name.clone(), path.clone())
+            .is_some_and(|known| known != path)
+        {
+            self.conflicts.insert(name);
+        }
+    }
 }
 
 struct FreeFunction {
@@ -141,6 +162,7 @@ struct FileVisitor<'src> {
     /// Local value bindings inside the current function (shadow bare calls).
     local_names: HashSet<String>,
     self_calls: SelfCalls,
+    receivers: Receivers<'src>,
     /// Impl block whose methods are being visited.
     impl_scope: Option<ImplScope>,
     /// Method that `self` belongs to in the body being walked.
@@ -197,6 +219,7 @@ impl<'src> FileVisitor<'src> {
             parent_glob_safe_in_body: false,
             local_names: HashSet::new(),
             self_calls: SelfCalls::default(),
+            receivers: Receivers::new(source),
             impl_scope: None,
             self_caller: None,
             deferred_calls: Vec::new(),
@@ -500,6 +523,7 @@ impl<'src> FileVisitor<'src> {
             let (locals, glob_safe) = self.function_scope(node);
             let saved_locals = std::mem::replace(&mut self.local_names, locals);
             let saved_glob_safe = std::mem::replace(&mut self.parent_glob_safe_in_body, glob_safe);
+            self.enter_variables(node);
             let saved_imports = self.current_imports.clone();
             self.collect_body_imports(body);
             let saved_caller = std::mem::replace(&mut self.self_caller, self_caller);
@@ -571,6 +595,7 @@ impl<'src> FileVisitor<'src> {
                             self.self_calls
                                 .call(caller_id.clone(), caller, callee, line)
                         }
+                        None if is_field_call && self.receiver_call(node, caller_id, line) => {}
                         None => self.record_call(caller_id.clone(), callee, line, is_field_call),
                     }
                 }
@@ -610,6 +635,8 @@ impl<'src> FileVisitor<'src> {
                     }
                 }
                 let saved_caller = own_self.then(|| self.self_caller.take());
+                let is_item = node.kind().ends_with("_item");
+                let saved_variables = is_item.then(|| self.receivers.take_variables());
                 let mut cursor = node.walk();
                 let children: Vec<TsNode<'_>> = node.named_children(&mut cursor).collect();
                 for child in children {
@@ -617,6 +644,9 @@ impl<'src> FileVisitor<'src> {
                 }
                 if let Some(saved) = saved_caller {
                     self.self_caller = saved;
+                }
+                if let Some(saved) = saved_variables {
+                    self.receivers.restore_variables(saved);
                 }
             }
         }
@@ -809,6 +839,9 @@ impl<'src> FileVisitor<'src> {
             .get(&name)
             .cloned()
             .unwrap_or_else(NodeId::new);
+        if matches!(kind, NodeKind::Struct | NodeKind::Enum) {
+            self.declare_struct(node, &name);
+        }
         let graph_node = self.make_node(id.clone(), kind, name, scope, node);
         if let Some(cid) = container_id {
             self.edges.push(Edge {
@@ -851,9 +884,12 @@ impl<'src> FileVisitor<'src> {
 
         if let Some(body) = node.child_by_field_name("body") {
             self.self_calls.trait_body(body, self.source);
+            self.declare_trait(body, &name);
             let mut new_scope = scope.to_vec();
             new_scope.push(name);
+            let outer = self.enter_types(node);
             self.visit_items(body, &new_scope, Some(id));
+            self.leave_types(outer);
         }
     }
 
@@ -894,6 +930,11 @@ impl<'src> FileVisitor<'src> {
             let mut cursor = body.walk();
             let children: Vec<TsNode<'_>> = body.named_children(&mut cursor).collect();
             let mut impl_scope = scope.to_vec();
+            for child in &children {
+                if child.kind() == "function_item" {
+                    self.declare_method(&type_name, *child);
+                }
+            }
             impl_scope.push(type_name);
             if node.child_by_field_name("trait").is_some() {
                 self.self_calls.trait_body(body, self.source);
@@ -901,11 +942,13 @@ impl<'src> FileVisitor<'src> {
 
             self.self_calls.note_cfg(&children, self.source);
             self.impl_scope = self.self_calls.impl_scope(node, scope, self.source);
+            let outer = self.enter_types(node);
             for child in children {
                 if child.kind() == "function_item" {
                     self.visit_function(child, &impl_scope, type_id.clone(), NodeKind::Method);
                 }
             }
+            self.leave_types(outer);
             self.impl_scope = None;
         }
     }
@@ -1159,9 +1202,12 @@ impl<'src> FileVisitor<'src> {
         mod_scope: &[String],
         parent_imports: Option<&RustScopeImports>,
     ) -> RustScopeImports {
-        let mut out = RustScopeImports::default();
         let mut cursor = parent.walk();
         let children: Vec<TsNode<'_>> = parent.named_children(&mut cursor).collect();
+        let mut out = RustScopeImports {
+            conflicts: owned(self.unclear_names(&children)),
+            ..RustScopeImports::default()
+        };
         for child in &children {
             if matches!(
                 child.kind(),
@@ -1195,8 +1241,8 @@ impl<'src> FileVisitor<'src> {
                 "use_declaration" => {
                     if let Some(arg) = current.child_by_field_name("argument") {
                         let mut extra = RustScopeImports {
-                            bindings: HashMap::new(),
                             local_items: self.current_imports.local_items.clone(),
+                            ..RustScopeImports::default()
                         };
                         self.collect_use_bindings(arg, &[], &mod_scope, None, &mut extra);
                         self.current_imports.bindings.extend(extra.bindings);
@@ -1226,7 +1272,7 @@ impl<'src> FileVisitor<'src> {
                     let mut raw = prefix.to_vec();
                     raw.push(seg.to_owned());
                     if let Some(norm) = self.normalize_rust_path(raw, mod_scope, &out.local_items) {
-                        out.bindings.insert(seg.to_owned(), norm);
+                        out.bind(seg.to_owned(), norm);
                     }
                 }
             }
@@ -1235,7 +1281,7 @@ impl<'src> FileVisitor<'src> {
                     if let Some(norm) =
                         self.normalize_rust_path(prefix.to_vec(), mod_scope, &out.local_items)
                     {
-                        out.bindings.insert(last, norm);
+                        out.bind(last, norm);
                     }
                 }
             }
@@ -1247,7 +1293,7 @@ impl<'src> FileVisitor<'src> {
                         if let Some(norm) =
                             self.normalize_rust_path(raw, mod_scope, &out.local_items)
                         {
-                            out.bindings.insert(local, norm);
+                            out.bind(local, norm);
                         }
                     }
                 }
@@ -1292,7 +1338,7 @@ impl<'src> FileVisitor<'src> {
                     return;
                 };
                 if let Some(norm) = self.normalize_rust_path(raw, mod_scope, &out.local_items) {
-                    out.bindings.insert(alias.to_owned(), norm);
+                    out.bind(alias.to_owned(), norm);
                 }
             }
             "use_wildcard" => {
@@ -1308,7 +1354,11 @@ impl<'src> FileVisitor<'src> {
                             out.bindings.entry(k.clone()).or_insert_with(|| v.clone());
                         }
                         let parent_scope = &mod_scope[..mod_scope.len().saturating_sub(1)];
+                        out.conflicts.extend(parent.conflicts.iter().cloned());
                         for item in &parent.local_items {
+                            if parent.bindings.contains_key(item) {
+                                out.conflicts.insert(item.clone());
+                            }
                             if !out.local_items.contains(item) {
                                 let mut path = vec!["crate".to_owned()];
                                 path.extend(parent_scope.iter().cloned());

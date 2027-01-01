@@ -8,8 +8,9 @@ use gitcortex_core::{
     error::{GitCortexError, Result},
     graph::{Edge, GraphDiff, Node, NodeId, NodeMetadata, Span, UnindexedFile},
     resolution::{
-        candidate_count_is_resolvable, go_package_target, qualified_call_target_matches,
-        qualifier_match_is_proven, split_call_target, target_kind_is_valid,
+        candidate_count_is_resolvable, go_package_target, may_extend_receiver_type,
+        qualified_call_target_matches, qualifier_match_is_proven, rust_receiver_target,
+        split_call_target, split_rust_receiver_target, target_kind_is_valid,
     },
     schema::{EdgeConfidence, EdgeKind, NodeKind, Visibility},
 };
@@ -20,6 +21,7 @@ use crate::{
     differ::{Differ, FileChange},
     go_modules::{is_go_module_file, GoModules},
     parser::{parser_for_path, ParseResult},
+    rust_crates::RustCrates,
     tree_source::{DiskSource, Source, SourceProvider, TreeSource},
 };
 
@@ -133,6 +135,11 @@ impl IncrementalIndexer {
         if !modules.is_empty() || differ.go_modules_changed(from_sha)? {
             let reported: HashSet<PathBuf> = changes.iter().map(|c| c.path().to_owned()).collect();
             let all = differ.changed_files(None, &["go"])?;
+            changes.extend(all.into_iter().filter(|c| !reported.contains(c.path())));
+        }
+        if differ.rust_crates_changed(from_sha)? {
+            let reported: HashSet<PathBuf> = changes.iter().map(|c| c.path().to_owned()).collect();
+            let all = differ.changed_files(None, &["rs"])?;
             changes.extend(all.into_iter().filter(|c| !reported.contains(c.path())));
         }
         if from_sha.is_some() {
@@ -256,11 +263,12 @@ impl IncrementalIndexer {
         } else {
             GoModules::default()
         };
+        let rust_crates = rust_crates_for(to_parse.iter().map(FileChange::path), source)?;
 
         // Parse added/modified files in parallel.
         let per_file: Vec<FileIndexResult> = to_parse
             .par_iter()
-            .map(|change| self.index_source(change.path(), source, &go_modules))
+            .map(|change| self.index_source(change.path(), source, &go_modules, &rust_crates))
             .collect();
         if timing {
             if let Some(cache) = source.parse_cache() {
@@ -526,9 +534,10 @@ impl IncrementalIndexer {
             GoModules::default()
         };
         let source = DiskSource::new(self);
+        let rust_crates = rust_crates_for(rel_paths.iter().map(PathBuf::as_path), &source)?;
         let per_file: Vec<FileIndexResult> = rel_paths
             .par_iter()
-            .map(|path| self.index_source(path, &source, &go_modules))
+            .map(|path| self.index_source(path, &source, &go_modules, &rust_crates))
             .collect();
 
         let mut merged = GraphDiff {
@@ -671,6 +680,7 @@ impl IncrementalIndexer {
         repo_relative_path: &Path,
         provider: &dyn SourceProvider,
         go_modules: &GoModules,
+        rust_crates: &RustCrates,
     ) -> FileIndexResult {
         let empty = || {
             (
@@ -751,6 +761,13 @@ impl IncrementalIndexer {
         if is_go(repo_relative_path) {
             for (_, target, _) in &mut parsed.deferred_calls {
                 *target = resolve_go_import(go_modules, repo_relative_path, target);
+            }
+        }
+        if is_rust(repo_relative_path) {
+            for (_, target, _) in &mut parsed.deferred_calls {
+                if let Some(resolved) = resolve_receiver(rust_crates, repo_relative_path, target) {
+                    *target = resolved;
+                }
             }
         }
         let ParseResult {
@@ -835,6 +852,38 @@ fn has_parser(path: &Path) -> bool {
 
 fn is_go(path: &Path) -> bool {
     path.extension().is_some_and(|extension| extension == "go")
+}
+
+fn is_rust(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| extension == "rs")
+}
+
+fn rust_crates_for<'a>(
+    mut paths: impl Iterator<Item = &'a Path>,
+    source: &dyn SourceProvider,
+) -> Result<RustCrates> {
+    if paths.any(is_rust) {
+        source.rust_crates()
+    } else {
+        Ok(RustCrates::default())
+    }
+}
+
+/// New target for a method call whose receiver has a type of another crate:
+/// the path of its definition here, else the name alone. Also the name alone
+/// for a type of this crate's root when there are two roots.
+fn resolve_receiver(crates: &RustCrates, caller: &Path, target: &str) -> Option<String> {
+    let (path, method) = split_rust_receiver_target(target)?;
+    let caller = caller.to_string_lossy();
+    if path.starts_with("crate::") {
+        let unclear = crates.is_root_unclear(&caller, path);
+        return unclear.then(|| method.to_owned());
+    }
+    let definition = crates.definition_path(&caller, path);
+    Some(definition.map_or_else(
+        || method.to_owned(),
+        |path| rust_receiver_target(&path, method),
+    ))
 }
 
 /// Replace the import path of a Go call target with the directory it maps to,
@@ -1079,7 +1128,19 @@ fn resolve_calls(
                 )
             })
         });
-        if unproven {
+        let open = split_rust_receiver_target(target_name).is_some()
+            && dst_ids
+                .iter()
+                .filter(|id| {
+                    let kind = id_to_kind.get(**id);
+                    kind.is_some_and(|kind| target_kind_is_valid(&EdgeKind::Calls, kind))
+                        && id_to_file.get(**id).is_some_and(|file| is_rust(file))
+                })
+                .filter_map(|id| id_to_qname.get(*id))
+                .filter(|qname| may_extend_receiver_type(target_name, qname))
+                .nth(1)
+                .is_some();
+        if unproven || open {
             unresolved.push((src_id.clone(), target_name.clone(), *line));
             continue;
         }

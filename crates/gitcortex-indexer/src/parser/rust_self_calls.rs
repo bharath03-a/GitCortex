@@ -294,7 +294,7 @@ fn self_mode(method: TsNode<'_>, source: &[u8]) -> Option<SelfMode> {
 
 /// Methods of std traits that std implements for references or for every type.
 /// Such a trait can apply to `&mut T` or `T` without any impl in the file.
-fn is_std_trait_method(name: &str) -> bool {
+pub(super) fn is_std_trait_method(name: &str) -> bool {
     matches!(
         name,
         // Any, Borrow, BorrowMut, AsRef, AsMut, Deref, DerefMut
