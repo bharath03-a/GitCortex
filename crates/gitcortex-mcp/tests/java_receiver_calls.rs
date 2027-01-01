@@ -101,6 +101,7 @@ fn stated_types_confirm_the_call() {
             "class App { App(A a) {} A a; <T> void run(T t) { a.m(); } }",
             "class App { void run() { { B a = two(); } A a = one(); a.m(); } }",
             "class App { void run(@Nullable A a) { a.m(); } }",
+            "class App { B a; void run() { A a = one(), b = a.m(); } }",
             "class App { static class N { A a; void run() { a.m(); } } }",
             "record App(A a) { void run() { a.m(); } }",
         ],
@@ -297,6 +298,60 @@ fn two_copies_of_a_type_stay_possible() {
         ),
     ]);
     assert!(calls(&store).iter().all(|call| call.ends_with('?')));
+}
+
+/// The caller may mean the copy that inherits the method.
+#[test]
+fn a_copy_without_the_method_leaves_the_call_open() {
+    let (own, copy) = ("src/main/java/p/T.java", "android/src/p/T.java");
+    let with_method = "package p;\nclass T { void m() {} }\n";
+    let (repo, mut store) = indexed(&[
+        (copy, with_method),
+        (
+            "src/main/java/p/Z.java",
+            "package p;\nclass Z { void m() {} }\n",
+        ),
+        (
+            "src/main/java/p/App.java",
+            "package p;\nclass App { void run(T t) { t.m(); } }\n",
+        ),
+    ]);
+    let found = |method: &str| {
+        let z = "run -> src/main/java/p/Z.java:Z.m?".to_owned();
+        [format!("run -> {copy}:T.m{method}"), z]
+    };
+    assert_eq!(calls(&store), found(""));
+    for (text, expected) in [
+        (Some("package p;\nclass T extends Z { }\n"), found("?")),
+        (None, found("")),
+    ] {
+        match text {
+            Some(text) => repo.write(own, text),
+            None => repo.remove(own),
+        }
+        repo.commit("other copy");
+        index_hook_path(&repo, &mut store, "main");
+        assert_eq!(calls(&store), expected);
+        assert_matches_rebuild(&repo, &store, "main");
+    }
+}
+
+#[test]
+fn a_package_named_like_one_of_the_jdk_is_not_mixed_up() {
+    let (_repo, store) = indexed(&[
+        (
+            "src/main/java/util/Stack.java",
+            "package util;\npublic class Stack { public void m() {} }\n",
+        ),
+        (
+            "src/main/java/com/x/app/App.java",
+            "package com.x.app;\nimport java.util.Stack;\nclass App { void run(Stack s) { s.m(); } }\n",
+        ),
+    ]);
+    assert_eq!(
+        calls(&store),
+        ["run -> src/main/java/util/Stack.java:Stack.m?"]
+    );
 }
 
 const SUB: &str =

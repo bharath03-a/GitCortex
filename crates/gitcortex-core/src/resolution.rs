@@ -187,6 +187,29 @@ fn split_java_type(path: &str) -> (&str, &str) {
     path.rsplit_once('/').unwrap_or(("", path))
 }
 
+/// Simple name of the receiver's type in the target of a Java call.
+pub fn java_receiver_type_name<'a>(caller_file: &str, target: &'a str) -> Option<&'a str> {
+    let (path, _) = split_receiver_target(target).filter(|_| caller_file.ends_with(".java"))?;
+    split_java_type(path).1.rsplit('.').next()
+}
+
+/// Whether the type `qualified_name` in `file` is the one that the target of a
+/// Java call names. With several copies of it, one may inherit the method, so
+/// the call stays open.
+pub fn is_java_receiver_type(
+    caller_file: &str,
+    target: &str,
+    file: &str,
+    qualified_name: &str,
+) -> bool {
+    split_receiver_target(target).is_some_and(|(path, _)| {
+        let (package, ty) = split_java_type(path);
+        ty == qualified_name
+            && file.ends_with(".java")
+            && is_java_package_dir(caller_file, file, package)
+    })
+}
+
 /// Whether one of the Java `methods` belongs to a member type named `ty`.
 fn has_member_type<'a>(ty: &str, mut methods: impl Iterator<Item = &'a str>) -> bool {
     methods.any(|name| {
@@ -511,7 +534,10 @@ fn is_java_package_dir(caller_file: &str, file: &str, package: &str) -> bool {
         let root = root.strip_suffix('/');
         root.is_none_or(|root| {
             let name = root.rsplit('/').next().unwrap_or_default();
-            is_callers || JAVA_SOURCE_ROOTS.contains(&name)
+            // `java/util` below `src/main` is the package `util`.
+            let is_below_java =
+                ["main", "test"].contains(&name) && package.split('/').next() == Some("java");
+            is_callers || (JAVA_SOURCE_ROOTS.contains(&name) && !is_below_java)
         }) && (root.is_some() || dir == package)
     })
 }

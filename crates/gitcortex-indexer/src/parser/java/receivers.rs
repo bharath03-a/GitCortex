@@ -194,10 +194,15 @@ impl<'src> Receivers<'src> {
         }
     }
 
-    fn bind_declarators(&mut self, declaration: TsNode<'_>) {
+    /// Bind the variables one by one, each behind its own initializer when
+    /// `visit_values` is set.
+    fn bind_declarators(&mut self, declaration: TsNode<'_>, visit_values: bool) {
         let path = self.type_path(declaration.child_by_field_name("type"));
         for declarator in children(declaration) {
             if declarator.kind() == "variable_declarator" {
+                if visit_values {
+                    self.visit_children(declarator);
+                }
                 self.bind_declared(declarator, path.clone());
             }
         }
@@ -351,10 +356,7 @@ impl<'src> Receivers<'src> {
                 self.bind_declared(node, path);
             }
             "catch_clause" => self.visit_catch(node),
-            "local_variable_declaration" => {
-                self.visit_children(node);
-                self.bind_declarators(node);
-            }
+            "local_variable_declaration" => self.bind_declarators(node, true),
             "method_invocation" => {
                 if let Some(target) = self.target(node) {
                     self.targets.insert(node.id(), target);
@@ -446,7 +448,9 @@ impl<'src> Receivers<'src> {
         }
         for member in &members {
             match member.kind() {
-                "field_declaration" | "constant_declaration" => self.bind_declarators(*member),
+                "field_declaration" | "constant_declaration" => {
+                    self.bind_declarators(*member, false)
+                }
                 "enum_constant" => self.bind(member.child_by_field_name("name"), None),
                 _ => {}
             }

@@ -18,8 +18,9 @@ use gitcortex_core::{
     error::{GitCortexError, Result},
     graph::{Edge, Node, NodeId},
     resolution::{
-        database_candidate_count_is_resolvable, qualified_call_falls_back_to_name,
-        qualified_call_target_matches, qualifier_match_is_proven, target_kind_is_valid,
+        database_candidate_count_is_resolvable, is_java_receiver_type, java_receiver_type_name,
+        qualified_call_falls_back_to_name, qualified_call_target_matches,
+        qualifier_match_is_proven, target_kind_is_valid,
     },
     schema::{EdgeConfidence, EdgeKind},
 };
@@ -290,7 +291,22 @@ pub(super) fn reconcile_full_index_edges(
         let open = fact.is_open_receiver(targets.len(), same_name)
             || targets
                 .iter()
-                .any(|&idx| !fact.arity_fits(dedup_nodes[idx].signature));
+                .any(|&idx| !fact.arity_fits(dedup_nodes[idx].signature))
+            || java_receiver_type_name(&fact.src_file, &fact.target_name)
+                .filter(|_| fact.kind == EdgeKind::Calls && !targets.is_empty())
+                .and_then(|name| nodes_by_name.get(name))
+                .is_some_and(|found| {
+                    let is_copy = |node: &IndexedNode<'_>| {
+                        target_kind_is_valid(&EdgeKind::Uses, &node.kind)
+                            && is_java_receiver_type(
+                                &fact.src_file,
+                                &fact.target_name,
+                                &node.file,
+                                node.qualified_name,
+                            )
+                    };
+                    found.iter().filter(|&&i| is_copy(&dedup_nodes[i])).count() > 1
+                });
         if open {
             targets.clear();
         }
