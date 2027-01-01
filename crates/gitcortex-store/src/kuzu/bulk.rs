@@ -18,8 +18,9 @@ use gitcortex_core::{
     error::{GitCortexError, Result},
     graph::{Edge, Node, NodeId},
     resolution::{
-        database_candidate_count_is_resolvable, qualified_call_falls_back_to_name,
-        qualified_call_target_matches, qualifier_match_is_proven, target_kind_is_valid,
+        database_candidate_count_is_resolvable, is_java_receiver_type, java_receiver_type_name,
+        qualified_call_falls_back_to_name, qualified_call_target_matches,
+        qualifier_match_is_proven, target_kind_is_valid,
     },
     schema::{EdgeConfidence, EdgeKind},
 };
@@ -108,6 +109,7 @@ pub(super) fn reconcile_full_index_edges(
         qualified_name: &'a str,
         kind: gitcortex_core::schema::NodeKind,
         file: String,
+        signature: &'a str,
     }
 
     let mut dedup_nodes: Vec<IndexedNode<'_>> = Vec::with_capacity(nodes.len());
@@ -129,6 +131,7 @@ pub(super) fn reconcile_full_index_edges(
             qualified_name: n.qualified_name.as_str(),
             kind: n.kind.clone(),
             file: n.file.to_string_lossy().into_owned(),
+            signature: &n.metadata.definition.signature,
         });
     }
 
@@ -276,18 +279,49 @@ pub(super) fn reconcile_full_index_edges(
         };
         let (qualifier, target_name) = fact.target();
         let mut targets = resolve_targets((qualifier, target_name), &fact.kind, &fact.src_file);
-        let open = fact.is_open_receiver(targets.len(), || {
-            let found = nodes_by_name.get(target_name).into_iter().flatten();
-            found
-                .map(|&idx| &dedup_nodes[idx])
-                .filter(|node| {
-                    target_kind_is_valid(&fact.kind, &node.kind) && node.file.ends_with(".rs")
-                })
-                .map(|node| node.qualified_name)
-        });
+        let exts = language_extensions(&fact.src_file).unwrap_or_default();
+        let same_name = nodes_by_name.get(target_name).into_iter().flatten();
+        let same_name = same_name
+            .map(|&idx| &dedup_nodes[idx])
+            .filter(|node| {
+                target_kind_is_valid(&fact.kind, &node.kind)
+                    && exts.iter().any(|ext| node.file.ends_with(ext))
+            })
+            .map(|node| node.qualified_name);
+        let open = fact.is_open_receiver(targets.len(), same_name)
+            || targets
+                .iter()
+                .any(|&idx| !fact.arity_fits(dedup_nodes[idx].signature))
+            || java_receiver_type_name(&fact.src_file, &fact.target_name)
+                .filter(|_| fact.kind == EdgeKind::Calls && !targets.is_empty())
+                .and_then(|name| nodes_by_name.get(name))
+                .is_some_and(|found| {
+                    let is_copy = |node: &IndexedNode<'_>| {
+                        target_kind_is_valid(&EdgeKind::Uses, &node.kind)
+                            && is_java_receiver_type(
+                                &fact.src_file,
+                                &fact.target_name,
+                                &node.file,
+                                node.qualified_name,
+                            )
+                    };
+                    found.iter().filter(|&&i| is_copy(&dedup_nodes[i])).count() > 1
+                });
         if open {
             targets.clear();
         }
+        let mut add_name_matches = || {
+            for idx in resolve_targets((None, target_name), &fact.kind, &fact.src_file) {
+                fallbacks.push(
+                    Edge::call(
+                        dedup_nodes[src_idx].id.clone(),
+                        dedup_nodes[idx].id.clone(),
+                        fact.line as u32,
+                    )
+                    .with_confidence(EdgeConfidence::Inferred),
+                );
+            }
+        };
         if targets.is_empty() {
             let in_scope = |idx: &usize| {
                 let node = &dedup_nodes[*idx];
@@ -311,18 +345,12 @@ pub(super) fn reconcile_full_index_edges(
                 && !too_ambiguous
                 && qualified_call_falls_back_to_name(&fact.src_file)
             {
-                for idx in resolve_targets((None, target_name), &fact.kind, &fact.src_file) {
-                    fallbacks.push(
-                        Edge::call(
-                            dedup_nodes[src_idx].id.clone(),
-                            dedup_nodes[idx].id.clone(),
-                            fact.line as u32,
-                        )
-                        .with_confidence(EdgeConfidence::Inferred),
-                    );
-                }
+                add_name_matches();
             }
             continue;
+        }
+        if fact.may_run_override() {
+            add_name_matches();
         }
         let imported = imported_by_file
             .get(&dedup_nodes[src_idx].file)

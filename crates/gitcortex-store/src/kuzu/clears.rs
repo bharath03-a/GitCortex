@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use gitcortex_core::{
-    resolution::{name_fallback_owns_edge, split_rust_receiver_target, target_matches_qualifier},
+    resolution::{is_receiver_call, name_fallback_owns_edge, target_matches_qualifier},
     schema::{EdgeConfidence, EdgeKind},
 };
 
@@ -47,8 +47,7 @@ impl<'a> ReferenceClears<'a> {
                     src_file: &fact.src_file,
                     line: fact.line,
                     on_receiver: qualifier.is_some()
-                        && fact.src_file.ends_with(".rs")
-                        && split_rust_receiver_target(&fact.target_name).is_some(),
+                        && is_receiver_call(&fact.src_file, &fact.target_name),
                 });
         }
         Self { owners }

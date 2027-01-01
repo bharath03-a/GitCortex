@@ -6,8 +6,8 @@ use gitcortex_core::{
     error::{GitCortexError, Result},
     graph::Node,
     resolution::{
-        database_candidate_count_is_resolvable, qualified_call_falls_back_to_name,
-        qualified_call_target_matches, split_rust_receiver_target, target_kind_is_valid,
+        database_candidate_count_is_resolvable, is_receiver_call,
+        qualified_call_falls_back_to_name, qualified_call_target_matches, target_kind_is_valid,
         MAX_RESOLVE_FANOUT,
     },
     schema::{EdgeKind, NodeKind},
@@ -74,8 +74,7 @@ impl Definition {
         qualified_call_falls_back_to_name(&fact.src_file)
             && (self.kind != NodeKind::Method
                 || last(qualifier) == owner
-                || (fact.src_file.ends_with(".rs")
-                    && split_rust_receiver_target(&fact.target_name).is_some()))
+                || is_receiver_call(&fact.src_file, &fact.target_name))
     }
 }
 
@@ -223,9 +222,10 @@ impl KuzuGraphStore {
                 .copied()
                 .filter(|d| d.matches_qualifier(&fact))
                 .collect();
-            let open = fact.is_open_receiver(targets.len(), || {
-                in_scope.iter().map(|d| d.qualified_name.as_str())
-            });
+            let open = fact.is_open_receiver(
+                targets.len(),
+                in_scope.iter().map(|d| d.qualified_name.as_str()),
+            ) || fact.may_run_override();
             if (targets.is_empty() || open) && qualified_call_falls_back_to_name(&fact.src_file) {
                 targets = in_scope;
             }

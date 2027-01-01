@@ -10,6 +10,8 @@ use gitcortex_core::{
 };
 use tree_sitter::{Node as TsNode, Parser};
 
+mod receivers;
+
 use super::{capture_definition, nesting::with_stack, LanguageParser, OwnedMethods, ParseResult};
 
 pub struct JavaParser {
@@ -53,6 +55,7 @@ impl LanguageParser for JavaParser {
 
         with_stack(path, tree.root_node(), || {
             let mut visitor = FileVisitor::new(path, source);
+            visitor.receiver_targets = receivers::targets(tree.root_node(), source.as_bytes());
             visitor.collect_names(tree.root_node());
             visitor.visit_program(tree.root_node());
             visitor.resolve_receiver_calls();
@@ -88,6 +91,7 @@ struct FileVisitor<'src> {
     methods: OwnedMethods,
     /// Qualified type of the method whose body is being visited.
     method_owner: Option<String>,
+    receiver_targets: receivers::Targets,
     deferred_calls: Vec<(NodeId, String, u32)>,
     deferred_uses: Vec<(NodeId, String)>,
     deferred_implements: Vec<(NodeId, String)>,
@@ -134,6 +138,7 @@ impl<'src> FileVisitor<'src> {
             type_index: HashMap::new(),
             methods: OwnedMethods::default(),
             method_owner: None,
+            receiver_targets: HashMap::new(),
             deferred_calls: Vec::new(),
             deferred_uses: Vec::new(),
             deferred_implements: Vec::new(),
@@ -953,7 +958,8 @@ impl<'src> FileVisitor<'src> {
     }
 
     /// `m()` / `this.m()` bind to the enclosing type's method and `new T()` to
-    /// T's constructor; calls on any other receiver stay deferred.
+    /// T's constructor; calls on any other receiver stay deferred, with its type
+    /// when the source states it.
     fn record_call(
         &mut self,
         call_expr: TsNode<'_>,
@@ -980,7 +986,11 @@ impl<'src> FileVisitor<'src> {
                 Self::call_arity(call_expr),
                 line,
             ),
-            None => self.deferred_calls.push((caller_id, callee_name, line)),
+            None => {
+                let typed = self.receiver_targets.remove(&call_expr.id());
+                let target = typed.unwrap_or(callee_name);
+                self.deferred_calls.push((caller_id, target, line));
+            }
         }
     }
 

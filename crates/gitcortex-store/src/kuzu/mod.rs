@@ -7,10 +7,10 @@ use gitcortex_core::{
     error::{GitCortexError, Result},
     graph::{Edge, GraphDiff, Node, NodeId, UnindexedFile},
     resolution::{
-        database_candidate_count_is_resolvable, may_extend_receiver_type,
+        arity_fits, database_candidate_count_is_resolvable, is_java_receiver_type,
+        is_open_receiver_call, java_arity, java_receiver_type_name, may_run_override,
         qualified_call_falls_back_to_name, qualified_call_target_matches, qualified_call_targets,
-        qualifier_match_is_proven, split_call_target, split_rust_receiver_target,
-        target_kind_labels,
+        qualifier_match_is_proven, split_call_target, target_kind_labels,
     },
     schema::{EdgeConfidence, EdgeKind, NodeKind, SCHEMA_VERSION},
     store::{
@@ -455,7 +455,7 @@ fn resolvable_target_ids(
     scope_clause: &str,
 ) -> Result<HashMap<String, Vec<String>>> {
     let mut by_name: HashMap<String, Vec<String>> =
-        target_candidates(w, nt, names, edge_kind, scope_clause)?
+        target_candidates(w, nt, names, edge_kind, scope_clause, false)?
             .into_iter()
             .map(|(name, found)| {
                 (
@@ -473,6 +473,18 @@ struct Candidate {
     file: String,
     qualified_name: String,
     kind: NodeKind,
+    /// Only for Java, see [`arity_fits`].
+    signature: String,
+}
+
+/// Column with the signature of `var`, whose parameter count can change what
+/// Java calls mean. Reading it is slow, so it is empty unless `is_needed`.
+fn signature_column(var: &str, is_needed: bool) -> String {
+    if is_needed {
+        format!("{var}.def_signature")
+    } else {
+        "''".to_owned()
+    }
 }
 
 /// Every definition named in `names`, before fan-out limits.
@@ -482,6 +494,7 @@ fn target_candidates(
     names: &HashSet<String>,
     edge_kind: &EdgeKind,
     scope_clause: &str,
+    with_signature: bool,
 ) -> Result<HashMap<String, Vec<Candidate>>> {
     if names.is_empty() {
         return Ok(HashMap::new());
@@ -504,7 +517,8 @@ fn target_candidates(
             &format!(
                 "MATCH (tgt:{nt}) \
                  WHERE (tgt.name IN $names) = true{kind_and}{scope_clause} \
-                 RETURN tgt.name, tgt.id, tgt.file, tgt.qualified_name, tgt.kind"
+                 RETURN tgt.name, tgt.id, tgt.file, tgt.qualified_name, tgt.kind, {}",
+                signature_column("tgt", with_signature)
             ),
             vec![("names", names)],
             "resolve deferred candidates",
@@ -518,6 +532,7 @@ fn target_candidates(
                     file: str_val(&row[2])?,
                     qualified_name: str_val(&row[3])?,
                     kind: kind_from_str(&str_val(&row[4])?),
+                    signature: str_val(&row[5])?,
                 });
         }
     }
@@ -675,10 +690,33 @@ fn resolve_calls_batch(
             .iter()
             .map(|(src, name, _)| targets_of(src, name).1)
             .collect();
-        let candidates = target_candidates(w, nt, &names, &EdgeKind::Calls, scope_clause)?;
+        let needs_arity = group.iter().any(|(src, name, _)| {
+            caller_file
+                .get(src)
+                .is_some_and(|file| may_run_override(file, name))
+        });
+        let candidates =
+            target_candidates(w, nt, &names, &EdgeKind::Calls, scope_clause, needs_arity)?;
         if candidates.is_empty() {
             continue;
         }
+        let receiver_types: HashSet<String> = group
+            .iter()
+            .filter_map(|(src, name, _)| java_receiver_type_name(caller_file.get(src)?, name))
+            .map(str::to_owned)
+            .collect();
+        let types =
+            target_candidates(w, nt, &receiver_types, &EdgeKind::Uses, scope_clause, false)?;
+        let has_copies = |src_file: &str, target: &str| {
+            java_receiver_type_name(src_file, target)
+                .and_then(|name| types.get(name))
+                .is_some_and(|found| {
+                    let is_copy = |ty: &&Candidate| {
+                        is_java_receiver_type(src_file, target, &ty.file, &ty.qualified_name)
+                    };
+                    found.iter().filter(is_copy).count() > 1
+                })
+        };
         let mut rows = Vec::new();
         let mut placed: HashSet<(&str, &str, u32)> = HashSet::new();
         let mut fallbacks: Vec<(&str, &str, u32)> = Vec::new();
@@ -706,9 +744,16 @@ fn resolve_calls_batch(
                     })
                 })
                 .collect();
-            if is_open_receiver(src_file, tgt_name, targets.len(), || {
-                found.iter().map(|c| c.qualified_name.as_str())
-            }) {
+            if is_open_receiver_call(
+                src_file,
+                tgt_name,
+                targets.len(),
+                found.iter().map(|c| c.qualified_name.as_str()),
+            ) || targets
+                .iter()
+                .any(|c| !arity_fits(src_file, tgt_name, &c.signature))
+                || (!targets.is_empty() && has_copies(src_file, tgt_name))
+            {
                 targets.clear();
             }
             if targets.is_empty()
@@ -741,6 +786,15 @@ fn resolve_calls_batch(
                 _ => src_file.ends_with(".go") && imported,
             };
             let conf = if verified { "resolved" } else { "inferred" };
+            if may_run_override(src_file, tgt_name)
+                && database_candidate_count_is_resolvable(found.len() as i64)
+            {
+                fallbacks.extend(
+                    found
+                        .iter()
+                        .map(|candidate| (src.as_str(), candidate.id.as_str(), *line)),
+                );
+            }
             for candidate in targets {
                 let tgt_id = candidate.id.as_str();
                 placed.insert((src.as_str(), tgt_id, *line));
@@ -811,14 +865,24 @@ pub(super) struct RawReference {
 }
 
 impl RawReference {
-    /// See [`is_open_receiver`].
-    fn is_open_receiver<'a, I: Iterator<Item = &'a str>>(
+    /// See [`is_open_receiver_call`].
+    fn is_open_receiver<'a>(
         &self,
         matches: usize,
-        same_name: impl FnOnce() -> I,
+        same_name: impl Iterator<Item = &'a str>,
     ) -> bool {
         self.kind == EdgeKind::Calls
-            && is_open_receiver(&self.src_file, &self.target_name, matches, same_name)
+            && is_open_receiver_call(&self.src_file, &self.target_name, matches, same_name)
+    }
+
+    /// See [`arity_fits`].
+    fn arity_fits(&self, signature: &str) -> bool {
+        self.kind != EdgeKind::Calls || arity_fits(&self.src_file, &self.target_name, signature)
+    }
+
+    /// See [`may_run_override`].
+    fn may_run_override(&self) -> bool {
+        self.kind == EdgeKind::Calls && may_run_override(&self.src_file, &self.target_name)
     }
 
     /// `(qualifier, name)` this reference resolves against.
@@ -831,21 +895,14 @@ impl RawReference {
     }
 }
 
-/// Whether one of several same-named types may define the method that a call on
-/// a Rust receiver names, although `matches` == 1 definition has the exact path.
-fn is_open_receiver<'a, I: Iterator<Item = &'a str>>(
-    src_file: &str,
-    target: &str,
-    matches: usize,
-    same_name: impl FnOnce() -> I,
-) -> bool {
-    matches == 1
-        && src_file.ends_with(".rs")
-        && split_rust_receiver_target(target).is_some()
-        && same_name()
-            .filter(|name| may_extend_receiver_type(target, name))
-            .nth(1)
-            .is_some()
+/// Kind and, for Java, parameter count: a definition with another shape can
+/// change what unchanged callers reach.
+fn definition_shape(file: &str, kind: &str, name: &str, signature: &str) -> String {
+    let is_java = file.ends_with(".java");
+    match is_java.then(|| java_arity(signature, name)).flatten() {
+        Some(arity) => format!("{kind}/{arity}"),
+        None => kind.to_owned(),
+    }
 }
 
 /// Stored reference target names that may resolve to the definition `(file, qualified_name, name)`.
@@ -979,7 +1036,8 @@ fn load_reference_facts(
     with_call_siblings(w, rt, facts)
 }
 
-/// Rust and Python qualified calls whose leaf name is in `list`. Their
+/// Rust, Python and Java qualified calls whose leaf name is in `names`, and Java
+/// calls on a receiver whose type is. Their
 /// name-only fallback targets definitions the qualifier does not spell, so an
 /// exact target-name lookup misses them.
 fn qualified_facts_by_leaf(
@@ -993,7 +1051,8 @@ fn qualified_facts_by_leaf(
     let rows = w.execute(
         &format!(
             "MATCH (ref:{rt}) WHERE ref.kind = '{calls}' \
-             AND ((ref.src_file ENDS WITH '.rs' AND ref.target_name CONTAINS '::') \
+             AND (((ref.src_file ENDS WITH '.rs' OR ref.src_file ENDS WITH '.java') \
+                  AND ref.target_name CONTAINS '::') \
                OR (ref.src_file ENDS WITH '.py' AND ref.target_name CONTAINS '.')) \
              RETURN ref.id, ref.src_id, ref.src_file, ref.target_name, ref.kind, ref.line"
         ),
@@ -1002,11 +1061,12 @@ fn qualified_facts_by_leaf(
     )?;
     let mut facts = Vec::new();
     for row in rows {
-        let is_wanted = match &row[3] {
-            Value::String(target) => target
-                .rsplit(['.', ':'])
-                .next()
-                .is_some_and(|leaf| names.contains(leaf)),
+        let is_wanted = match (&row[2], &row[3]) {
+            (Value::String(file), Value::String(target)) => {
+                let leaf = target.rsplit(['.', ':']).next();
+                leaf.is_some_and(|leaf| names.contains(leaf))
+                    || java_receiver_type_name(file, target).is_some_and(|ty| names.contains(ty))
+            }
             _ => true, // reference_from_row reports it
         };
         if is_wanted {
@@ -1076,7 +1136,7 @@ fn reconcile_reference_names(
     names: &HashSet<String>,
 ) -> Result<()> {
     let facts = load_reference_facts(w, rt, names)?;
-    reconcile_reference_facts(w, nt, et, facts)
+    reconcile_reference_facts(w, nt, et, facts, &HashSet::new())
 }
 
 /// Facts to reconcile: only references emitted by updated files plus stored
@@ -1158,6 +1218,13 @@ fn edge_target_definitions(
     Ok(targets)
 }
 
+/// Stored edges of one (source, target name, kind).
+#[derive(Default)]
+struct FoundEdges {
+    cleared: Vec<Vec<Value>>,
+    has_kept: bool,
+}
+
 /// Delete stored edges a fact set will re-resolve; see [`ReferenceClears`].
 fn clear_resolved_references(w: &Writer, nt: &str, et: &str, facts: &[RawReference]) -> Result<()> {
     let clears = ReferenceClears::new(facts);
@@ -1215,7 +1282,7 @@ fn clear_resolved_references(w: &Writer, nt: &str, et: &str, facts: &[RawReferen
             )?;
         }
     }
-    let mut doomed = Vec::new();
+    let mut found_by_key: HashMap<(String, String, String), FoundEdges> = HashMap::new();
     for chunk in chunked(by_package, EDGE_INSERT_CHUNK) {
         let mut found = w.execute(
             &format!(
@@ -1233,25 +1300,53 @@ fn clear_resolved_references(w: &Writer, nt: &str, et: &str, facts: &[RawReferen
             let kind = str_val(&row[2])?;
             let line = i64_val(&row[6])?;
             let confidence = str_val(&row[7])?;
-            if clears.clears(&EdgeView {
+            let dst_name = str_val(&row[5])?;
+            let is_cleared = clears.clears(&EdgeView {
                 src_id: &src_id,
                 kind: &edge_kind_from_str(&kind),
                 dst_file: &str_val(&row[3])?,
                 dst_qualified_name: &str_val(&row[4])?,
-                dst_name: &str_val(&row[5])?,
+                dst_name: &dst_name,
                 line,
                 confidence: EdgeConfidence::from_label(&confidence),
-            }) {
-                doomed.push(vec![
+            });
+            let found = found_by_key
+                .entry((src_id.clone(), dst_name, kind.clone()))
+                .or_default();
+            if is_cleared {
+                found.cleared.push(vec![
                     s(src_id),
                     s(str_val(&row[1])?),
                     s(kind),
                     Value::Int64(line),
                     s(confidence),
                 ]);
+            } else {
+                found.has_kept = true;
             }
         }
     }
+    // Kuzu deletes edges one by one much slower than all edges of a key, which
+    // is the usual case.
+    let (whole, partial): (Vec<_>, Vec<_>) = found_by_key
+        .into_iter()
+        .partition(|(_, found)| !found.has_kept);
+    let whole: Vec<Vec<Value>> = whole.iter().map(|(key, _)| to_row(key)).collect();
+    for chunk in chunked(whole, EDGE_INSERT_CHUNK) {
+        w.execute(
+            &format!(
+                "UNWIND $rows AS r \
+                 MATCH (src:{nt} {{id: r.s}})-[e:{et}]->(dst:{nt}) \
+                 WHERE dst.name = r.t AND e.kind = r.k DELETE e"
+            ),
+            vec![("rows", struct_rows(&key_fields, chunk))],
+            "clear whole qualified references",
+        )?;
+    }
+    let doomed: Vec<Vec<Value>> = partial
+        .into_iter()
+        .flat_map(|(_, found)| found.cleared)
+        .collect();
     let doomed_fields = [
         ("s", LogicalType::String),
         ("d", LogicalType::String),
@@ -1288,17 +1383,26 @@ fn injected_fault(point: &str) -> Result<()> {
     Ok(())
 }
 
+/// `cleared_sources` have no stored edges that `facts` re-resolve, so they are
+/// not looked up. Besides the time, Kuzu 0.11.3 can read past the end of the
+/// edge table when such a lookup starts at a node that no checkpoint wrote yet.
 fn reconcile_reference_facts(
     w: &Writer,
     nt: &str,
     et: &str,
     facts: Vec<RawReference>,
+    cleared_sources: &HashSet<String>,
 ) -> Result<()> {
     if facts.is_empty() {
         return Ok(());
     }
 
-    clear_resolved_references(w, nt, et, &facts)?;
+    let to_clear: Vec<RawReference> = facts
+        .iter()
+        .filter(|fact| !cleared_sources.contains(&fact.src_id))
+        .cloned()
+        .collect();
+    clear_resolved_references(w, nt, et, &to_clear)?;
     #[cfg(test)]
     if FAIL_RECONCILE_AFTER_CLEAR.with(std::cell::Cell::get) {
         return Err(GitCortexError::Store("injected reconcile failure".into()));
@@ -1395,10 +1499,12 @@ fn apply_incremental(
     let mut before_defs: HashSet<(String, String, String, String, String)> = HashSet::new();
     let mut before_file_ids: HashSet<String> = HashSet::new();
     if !replaced_files.is_empty() {
+        let has_java = replaced_files.iter().any(|file| file.ends_with(".java"));
         let mut rows = w.execute(
             &format!(
                 "MATCH (node:{nt}) WHERE (node.file IN $files) = true AND node.kind <> 'folder' \
-                 RETURN node.id, node.name, node.kind, node.file, node.qualified_name"
+                 RETURN node.id, node.name, node.kind, node.file, node.qualified_name, {}",
+                signature_column("node", has_java)
             ),
             vec![("files", str_list(replaced_files.iter().map(String::as_str)))],
             "capture replaced defs",
@@ -1406,13 +1512,10 @@ fn apply_incremental(
         for row in rows.by_ref() {
             let id = str_val(&row[0])?;
             before_file_ids.insert(id.clone());
-            before_defs.insert((
-                id,
-                str_val(&row[1])?,
-                str_val(&row[2])?,
-                str_val(&row[3])?,
-                str_val(&row[4])?,
-            ));
+            let name = str_val(&row[1])?;
+            let file = str_val(&row[3])?;
+            let shape = definition_shape(&file, &str_val(&row[2])?, &name, &str_val(&row[5])?);
+            before_defs.insert((id, name, shape, file, str_val(&row[4])?));
         }
     }
     let explicit_removed_ids: HashSet<String> =
@@ -1459,10 +1562,11 @@ fn apply_incremental(
                 kind_str.clone(),
             ))
             .or_default() += 1;
+        let signature = &node.metadata.definition.signature;
         after_defs.insert((
             id,
             node.name.clone(),
-            kind_str,
+            definition_shape(&file_str, &kind_str, &node.name, signature),
             file_str,
             node.qualified_name.clone(),
         ));
@@ -1892,7 +1996,12 @@ fn apply_incremental(
         &mut seen_edges,
     )?;
 
-    reconcile_reference_facts(w, nt, et, facts)?;
+    // Sources written by this diff lost their stored edges above, and `clears`
+    // kept the ones to re-resolve out of the new edges.
+    let mut cleared_sources = before_file_ids;
+    cleared_sources.extend(explicit_removed_ids);
+    cleared_sources.extend(seen_node_ids);
+    reconcile_reference_facts(w, nt, et, facts, &cleared_sources)?;
 
     w.commit("commit edges")
 }

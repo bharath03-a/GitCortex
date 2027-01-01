@@ -73,41 +73,164 @@ pub fn go_package_target(dir: &str, name: &str) -> String {
     format!("{GO_PACKAGE}{dir}.{name}")
 }
 
-/// Marks a Rust method call on a receiver of a stated type.
-const RUST_RECEIVER: char = '.';
+/// Marks a method call on a receiver of a stated type.
+const RECEIVER: char = '.';
 
-/// Call target for `method` on a receiver of the type at `type_path`. The method
-/// may come from a trait or through `Deref`, not only from the type itself.
-pub fn rust_receiver_target(type_path: &str, method: &str) -> String {
-    format!("{RUST_RECEIVER}{type_path}::{method}")
+/// Call target for `method` on a receiver of the type at `type_path`: a Rust
+/// path, or package directory and type for Java (`com/x/Outer.Inner`). The
+/// method may also come from a trait, through `Deref` or from a base class.
+pub fn receiver_target(type_path: &str, method: &str) -> String {
+    format!("{RECEIVER}{type_path}::{method}")
 }
 
-/// `(type path, method)` of a target made by [`rust_receiver_target`].
-pub fn split_rust_receiver_target(target: &str) -> Option<(&str, &str)> {
-    target.strip_prefix(RUST_RECEIVER)?.rsplit_once("::")
+/// `(type path, method)` of a target made by [`receiver_target`].
+pub fn split_receiver_target(target: &str) -> Option<(&str, &str)> {
+    target.strip_prefix(RECEIVER)?.rsplit_once("::")
 }
 
-/// Whether the method `qualified_name` belongs to a type with the same name as
-/// the one in a target made by [`rust_receiver_target`]. Such a method outside
-/// the type's module may come from another impl of it, so the target is open.
-pub fn may_extend_receiver_type(target: &str, qualified_name: &str) -> bool {
+/// Separates the argument count of a Java call from the receiver's type.
+const ARITY: char = '#';
+
+/// Like [`receiver_target`], for a Java call with `arity` arguments.
+pub fn java_receiver_target(type_path: &str, arity: usize, method: &str) -> String {
+    receiver_target(&format!("{type_path}{ARITY}{arity}"), method)
+}
+
+/// Whether the method with `signature` takes as many arguments as the call
+/// passes. If not, a Java call means an overload from a base class. Always
+/// true for targets without an argument count.
+pub fn arity_fits(caller_file: &str, target: &str, signature: &str) -> bool {
+    if !may_run_override(caller_file, target) {
+        return true;
+    }
+    split_receiver_target(target).is_some_and(|(ty, method)| {
+        ty.rsplit_once(ARITY)
+            .and_then(|(_, arity)| arity.parse().ok())
+            .is_some_and(|arity: usize| java_arity(signature, method) == Some(arity))
+    })
+}
+
+/// Parameter count of the Java method `name`, or `None` when it is variadic or
+/// `signature` does not hold the whole parameter list.
+pub fn java_arity(signature: &str, name: &str) -> Option<usize> {
+    let parameters = signature.match_indices(name).find_map(|(start, _)| {
+        let before = signature[..start].chars().next_back();
+        let is_name = before.is_none_or(|c| c.is_whitespace() || c == '>' || c == ']');
+        let rest = signature[start + name.len()..].trim_start();
+        rest.strip_prefix('(').filter(|_| is_name)
+    })?;
+    let (mut depth, mut count, mut is_empty) = (0usize, 0, true);
+    for (at, c) in parameters.char_indices() {
+        match c {
+            ')' if depth == 0 => return Some(if is_empty { 0 } else { count + 1 }),
+            '(' | '<' | '[' | '{' => depth += 1,
+            ')' | '>' | ']' | '}' => depth = depth.checked_sub(1)?,
+            ',' if depth == 0 => count += 1,
+            '.' if parameters[at..].starts_with("...") => return None,
+            _ => {}
+        }
+        is_empty &= c.is_whitespace();
+    }
+    None
+}
+
+/// Whether `target` of a call in `caller_file` was made by [`receiver_target`].
+pub fn is_receiver_call(caller_file: &str, target: &str) -> bool {
+    (caller_file.ends_with(".rs") || caller_file.ends_with(".java"))
+        && split_receiver_target(target).is_some()
+}
+
+/// Whether a call may run another method than the one its target names exactly:
+/// an override in a Java subclass. The other methods of that name then stay
+/// possible matches.
+pub fn may_run_override(caller_file: &str, target: &str) -> bool {
+    caller_file.ends_with(".java") && is_receiver_call(caller_file, target)
+}
+
+/// Whether a receiver call stays open although `matches` definitions have the
+/// exact path in its target. `same_name` holds the qualified names of all
+/// methods with the called name in the caller's language.
+///
+/// - Rust: another type of the same name has the method, which may come from
+///   another impl of the receiver's type.
+/// - Java: overloads, several copies of the type, or a member type of the same
+///   name, which the caller's class may inherit.
+pub fn is_open_receiver_call<'a>(
+    caller_file: &str,
+    target: &str,
+    matches: usize,
+    same_name: impl Iterator<Item = &'a str>,
+) -> bool {
+    let Some((ty, _)) = split_receiver_target(target) else {
+        return false;
+    };
+    if caller_file.ends_with(".java") {
+        let (_, ty) = split_java_type(ty);
+        return matches > 1
+            || (matches == 1 && !ty.contains('.') && has_member_type(ty, same_name));
+    }
     fn owner(path: &str) -> &str {
         path.rsplit_once("::").map_or(path, |(_, name)| name)
     }
-    split_rust_receiver_target(target)
-        .zip(qualified_name.rsplit_once("::"))
-        .is_some_and(|((ty, _), (scope, _))| owner(ty) == owner(scope))
+    matches == 1
+        && caller_file.ends_with(".rs")
+        && same_name
+            .filter_map(|name| name.rsplit_once("::"))
+            .filter(|(scope, _)| owner(scope) == owner(ty))
+            .nth(1)
+            .is_some()
+}
+
+/// `(package directory, type)` of the type in a Java receiver target.
+fn split_java_type(path: &str) -> (&str, &str) {
+    let path = path.rsplit_once(ARITY).map_or(path, |(path, _)| path);
+    path.rsplit_once('/').unwrap_or(("", path))
+}
+
+/// Simple name of the receiver's type in the target of a Java call.
+pub fn java_receiver_type_name<'a>(caller_file: &str, target: &'a str) -> Option<&'a str> {
+    let (path, _) = split_receiver_target(target).filter(|_| caller_file.ends_with(".java"))?;
+    split_java_type(path).1.rsplit('.').next()
+}
+
+/// Whether the type `qualified_name` in `file` is the one that the target of a
+/// Java call names. With several copies of it, one may inherit the method, so
+/// the call stays open.
+pub fn is_java_receiver_type(
+    caller_file: &str,
+    target: &str,
+    file: &str,
+    qualified_name: &str,
+) -> bool {
+    split_receiver_target(target).is_some_and(|(path, _)| {
+        let (package, ty) = split_java_type(path);
+        ty == qualified_name
+            && file.ends_with(".java")
+            && is_java_package_dir(caller_file, file, package)
+    })
+}
+
+/// Whether one of the Java `methods` belongs to a member type named `ty`.
+fn has_member_type<'a>(ty: &str, mut methods: impl Iterator<Item = &'a str>) -> bool {
+    methods.any(|name| {
+        name.rsplit_once('.')
+            .and_then(|(scope, _)| scope.rsplit_once('.'))
+            .is_some_and(|(_, member)| member == ty)
+    })
 }
 
 /// Returns `(qualifier, name)` for Go targets encoded by [`go_package_target`],
-/// Python module paths, and Rust module paths. Other targets are unqualified.
+/// Python module paths, Rust module paths, and Java receiver types. Other
+/// targets are unqualified.
 pub fn split_call_target<'a>(caller_file: &str, target: &'a str) -> (Option<&'a str>, &'a str) {
     let split = if (caller_file.ends_with(".go") && target.starts_with(GO_PACKAGE))
         || caller_file.ends_with(".py")
     {
         target.rsplit_once('.')
     } else if caller_file.ends_with(".rs") {
-        split_rust_receiver_target(target).or_else(|| target.rsplit_once("::"))
+        split_receiver_target(target).or_else(|| target.rsplit_once("::"))
+    } else if caller_file.ends_with(".java") {
+        split_receiver_target(target)
     } else {
         None
     };
@@ -378,9 +501,45 @@ pub fn target_matches_qualifier(
             ends_with_segments(&dst.segments, &q_segs)
                 || names_workspace_crate(dst_file, &dst, &q_segs)
         }
+    } else if caller_file.ends_with(".java") {
+        let (package, ty) = split_java_type(qualifier);
+        dst_file.ends_with(".java")
+            && dst_qname
+                .strip_suffix(dst_name)
+                .and_then(|scope| scope.strip_suffix('.'))
+                == Some(ty)
+            && is_java_package_dir(caller_file, dst_file, package)
     } else {
         true
     }
+}
+
+/// Names of directories that hold the top-level packages of a Java project.
+const JAVA_SOURCE_ROOTS: [&str; 6] = ["java", "javatests", "main", "src", "test", "tests"];
+
+/// Whether `file` is in the Java package at `package` (`com/x`, empty for the
+/// default package). A directory that only ends like the package may belong to
+/// a longer one, so what is left must be a source root, unless the caller is
+/// in the same directory.
+fn is_java_package_dir(caller_file: &str, file: &str, package: &str) -> bool {
+    fn dir_of(file: &str) -> &str {
+        file.rsplit_once('/').map_or("", |(dir, _)| dir)
+    }
+    let dir = dir_of(file);
+    let is_callers = dir == dir_of(caller_file);
+    if package.is_empty() {
+        return is_callers;
+    }
+    dir.strip_suffix(package).is_some_and(|root| {
+        let root = root.strip_suffix('/');
+        root.is_none_or(|root| {
+            let name = root.rsplit('/').next().unwrap_or_default();
+            // `java/util` below `src/main` is the package `util`.
+            let is_below_java =
+                ["main", "test"].contains(&name) && package.split('/').next() == Some("java");
+            is_callers || (JAVA_SOURCE_ROOTS.contains(&name) && !is_below_java)
+        }) && (root.is_some() || dir == package)
+    })
 }
 
 /// Whether a qualified call can resolve to a candidate definition. Go package
@@ -469,10 +628,13 @@ pub fn qualifier_match_is_proven(
 
 /// Whether a qualified call that matches no candidate in its qualifier's scope
 /// still resolves by name alone (as `Inferred`). Rust `pub use` and Python
-/// `__init__` re-exports reach definitions outside the named module. Go
-/// package qualifiers are exact, so Go calls stay unresolved instead.
+/// `__init__` re-exports reach definitions outside the named module, and a Java
+/// type inherits methods. Go package qualifiers are exact, so Go calls stay
+/// unresolved instead.
 pub fn qualified_call_falls_back_to_name(caller_file: &str) -> bool {
-    caller_file.ends_with(".rs") || caller_file.ends_with(".py")
+    [".rs", ".py", ".java"]
+        .iter()
+        .any(|extension| caller_file.ends_with(extension))
 }
 
 /// Whether a stored `Inferred` call edge at `edge_line` may be the name-only
@@ -571,23 +733,85 @@ mod tests {
             split_call_target("src/a.rs", "validate"),
             (None, "validate")
         );
-        let receiver = rust_receiver_target("crate::auth::Token", "check");
+        let receiver = receiver_target("crate::auth::Token", "check");
         assert_eq!(
             split_call_target("src/a.rs", &receiver),
             (Some("crate::auth::Token"), "check")
         );
-        assert_eq!(
-            split_rust_receiver_target("crate::auth::Token::check"),
-            None
-        );
-        assert!(may_extend_receiver_type(&receiver, "crate::Token::check"));
-        assert!(!may_extend_receiver_type(&receiver, "crate::Key::check"));
-        assert!(!may_extend_receiver_type(
-            "crate::auth::Token::check",
-            "crate::Token::check"
-        ));
+        assert_eq!(split_receiver_target("crate::auth::Token::check"), None);
+        let is_open = |target: &str, other| {
+            let same_name = ["crate::Token::check", other];
+            is_open_receiver_call("src/a.rs", target, 1, same_name.into_iter())
+        };
+        assert!(is_open(&receiver, "crate::Token::check"));
+        assert!(!is_open(&receiver, "crate::Key::check"));
+        assert!(!is_open("crate::auth::Token::check", "crate::Token::check"));
         assert_eq!(split_call_target("a.ts", "os.path"), (None, "os.path"));
         assert_eq!(split_call_target("a.java", "a.b"), (None, "a.b"));
+        assert_eq!(
+            split_call_target("a.java", &java_receiver_target("com/x/A.B", 2, "m")),
+            (Some("com/x/A.B#2"), "m")
+        );
+    }
+
+    #[test]
+    fn java_parameters_are_counted() {
+        for (signature, expected) in [
+            ("void m()", Some(0)),
+            ("void m( ) {}", Some(0)),
+            ("public <T> T m(Map<K, V> a, int[] b) throws E", Some(2)),
+            (
+                "@Name(\"m(a)\") void m(@Size(min = 1, max = 2) int a)",
+                Some(1),
+            ),
+            (
+                "@m(1) List<T>m(\n    int a,\n    int b,\n    int c)",
+                Some(3),
+            ),
+            ("void m(String... a)", None),
+            ("void m(int a,", None),
+            ("@Override", None),
+            ("void am(int a)", None),
+        ] {
+            assert_eq!(java_arity(signature, "m"), expected, "{signature}");
+        }
+        let target = java_receiver_target("com/x/A", 1, "m");
+        assert!(arity_fits("a.java", &target, "void m(int a)"));
+        assert!(!arity_fits("a.java", &target, "void m()"));
+        assert!(arity_fits("a.rs", "crate::A::m", "fn m()"));
+    }
+
+    #[test]
+    fn java_receiver_types_are_found_by_package_directory() {
+        let matches = |caller: &str, file: &str, qname: &str, qualifier: &str| {
+            target_matches_qualifier(caller, file, qname, "m", qualifier)
+        };
+        let caller = "app/src/main/java/com/x/App.java";
+        for (file, qname, qualifier) in [
+            ("lib/src/main/java/com/x/A.java", "A.m", "com/x/A#2"),
+            ("com/x/A.java", "A.m", "com/x/A"),
+            ("src/com/x/Many.java", "A.B.m", "com/x/A.B"),
+            ("app/src/main/java/com/x/A.java", "A.m", "x/A"),
+            ("app/src/main/java/com/x/A.java", "A.m", "A"),
+        ] {
+            assert!(
+                matches(caller, file, qname, qualifier),
+                "{file} {qualifier}"
+            );
+        }
+        for (file, qname, qualifier) in [
+            ("lib/src/main/java/com/x/A.java", "A.m", "x/A"),
+            ("lib/src/main/java/com/x/A.java", "A.m", "A"),
+            ("lib/src/main/java/acom/x/A.java", "A.m", "com/x/A"),
+            ("lib/src/main/java/com/x/A.java", "B.A.m", "com/x/A"),
+            ("lib/src/main/java/com/x/A.java", "AA.m", "com/x/A"),
+            ("lib/src/main/java/com/x/A.kt", "A.m", "com/x/A"),
+        ] {
+            assert!(
+                !matches(caller, file, qname, qualifier),
+                "{file} {qualifier}"
+            );
+        }
     }
 
     #[test]
@@ -708,12 +932,12 @@ mod tests {
     }
 
     #[test]
-    fn only_rust_and_python_qualified_calls_fall_back_to_name_resolution() {
+    fn go_and_typescript_calls_do_not_fall_back_to_name_resolution() {
         assert!(qualified_call_falls_back_to_name("src/a.rs"));
         assert!(qualified_call_falls_back_to_name("app/a.py"));
         assert!(!qualified_call_falls_back_to_name("app/a.go"));
         assert!(!qualified_call_falls_back_to_name("app/a.ts"));
-        assert!(!qualified_call_falls_back_to_name("App.java"));
+        assert!(qualified_call_falls_back_to_name("App.java"));
     }
 
     #[test]

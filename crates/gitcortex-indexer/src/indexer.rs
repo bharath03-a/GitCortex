@@ -8,9 +8,9 @@ use gitcortex_core::{
     error::{GitCortexError, Result},
     graph::{Edge, GraphDiff, Node, NodeId, NodeMetadata, Span, UnindexedFile},
     resolution::{
-        candidate_count_is_resolvable, go_package_target, may_extend_receiver_type,
-        qualified_call_target_matches, qualifier_match_is_proven, rust_receiver_target,
-        split_call_target, split_rust_receiver_target, target_kind_is_valid,
+        candidate_count_is_resolvable, go_package_target, is_open_receiver_call, may_run_override,
+        qualified_call_target_matches, qualifier_match_is_proven, receiver_target,
+        split_call_target, split_receiver_target, target_kind_is_valid,
     },
     schema::{EdgeConfidence, EdgeKind, NodeKind, Visibility},
 };
@@ -873,17 +873,14 @@ fn rust_crates_for<'a>(
 /// the path of its definition here, else the name alone. Also the name alone
 /// for a type of this crate's root when there are two roots.
 fn resolve_receiver(crates: &RustCrates, caller: &Path, target: &str) -> Option<String> {
-    let (path, method) = split_rust_receiver_target(target)?;
+    let (path, method) = split_receiver_target(target)?;
     let caller = caller.to_string_lossy();
     if path.starts_with("crate::") {
         let unclear = crates.is_root_unclear(&caller, path);
         return unclear.then(|| method.to_owned());
     }
     let definition = crates.definition_path(&caller, path);
-    Some(definition.map_or_else(
-        || method.to_owned(),
-        |path| rust_receiver_target(&path, method),
-    ))
+    Some(definition.map_or_else(|| method.to_owned(), |path| receiver_target(&path, method)))
 }
 
 /// Replace the import path of a Go call target with the directory it maps to,
@@ -1128,18 +1125,16 @@ fn resolve_calls(
                 )
             })
         });
-        let open = split_rust_receiver_target(target_name).is_some()
-            && dst_ids
-                .iter()
-                .filter(|id| {
-                    let kind = id_to_kind.get(**id);
-                    kind.is_some_and(|kind| target_kind_is_valid(&EdgeKind::Calls, kind))
-                        && id_to_file.get(**id).is_some_and(|file| is_rust(file))
-                })
-                .filter_map(|id| id_to_qname.get(*id))
-                .filter(|qname| may_extend_receiver_type(target_name, qname))
-                .nth(1)
-                .is_some();
+        let same_name = dst_ids
+            .iter()
+            .filter(|id| {
+                let kind = id_to_kind.get(**id);
+                kind.is_some_and(|kind| target_kind_is_valid(&EdgeKind::Calls, kind))
+                    && id_to_file.get(**id).is_some_and(|file| is_rust(file))
+            })
+            .filter_map(|id| id_to_qname.get(*id).copied());
+        let open = may_run_override(&src_file_str, target_name)
+            || is_open_receiver_call(&src_file_str, target_name, candidates.len(), same_name);
         if unproven || open {
             unresolved.push((src_id.clone(), target_name.clone(), *line));
             continue;

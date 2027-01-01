@@ -7,7 +7,7 @@ use std::{
     ops::Range,
 };
 
-use gitcortex_core::{graph::NodeId, resolution::rust_receiver_target};
+use gitcortex_core::{graph::NodeId, resolution::receiver_target};
 use tree_sitter::Node as TsNode;
 
 use super::{
@@ -161,7 +161,7 @@ impl<'src> Receivers<'src> {
                 .type_of(&call)
                 .filter(|_| !imported.contains(call.method))
             {
-                Some(path) => rust_receiver_target(paths[path], call.method),
+                Some(path) => receiver_target(paths[path], call.method),
                 None => call.method.to_owned(),
             };
             (call.caller_id, target, call.line)
