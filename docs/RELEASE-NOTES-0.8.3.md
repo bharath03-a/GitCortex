@@ -14,6 +14,8 @@ the benchmark section is settled. Date and tag: to be set at tagging.
   and variables whose type the source states, also across crates of a workspace.
   They were only name matches before. A question about callers two hops away now also shows possible matches
   from the second hop.
+- **Java method calls are confirmed** on parameters, fields and variables whose
+  type the source states. An override that may run instead stays a possible match.
 - **Impact answers keep their rows.** Over the token limit, repeated names and
   revisions go first, and a few possible matches in other files stay listed.
 - **The graph stays trustworthy.** An unreadable file no longer stops indexing,

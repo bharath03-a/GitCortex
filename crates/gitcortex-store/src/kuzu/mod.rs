@@ -7,10 +7,9 @@ use gitcortex_core::{
     error::{GitCortexError, Result},
     graph::{Edge, GraphDiff, Node, NodeId, UnindexedFile},
     resolution::{
-        database_candidate_count_is_resolvable, may_extend_receiver_type,
-        qualified_call_falls_back_to_name, qualified_call_target_matches, qualified_call_targets,
-        qualifier_match_is_proven, split_call_target, split_rust_receiver_target,
-        target_kind_labels,
+        arity_fits, database_candidate_count_is_resolvable, is_open_receiver_call, java_arity,
+        may_run_override, qualified_call_falls_back_to_name, qualified_call_target_matches,
+        qualified_call_targets, qualifier_match_is_proven, split_call_target, target_kind_labels,
     },
     schema::{EdgeConfidence, EdgeKind, NodeKind, SCHEMA_VERSION},
     store::{
@@ -473,6 +472,13 @@ struct Candidate {
     file: String,
     qualified_name: String,
     kind: NodeKind,
+    /// Only for Java, see [`arity_fits`].
+    signature: String,
+}
+
+/// Java signature of `var`, whose parameter count can change what calls mean.
+fn java_signature(var: &str) -> String {
+    format!("CASE WHEN {var}.file ENDS WITH '.java' THEN {var}.def_signature ELSE '' END")
 }
 
 /// Every definition named in `names`, before fan-out limits.
@@ -504,7 +510,8 @@ fn target_candidates(
             &format!(
                 "MATCH (tgt:{nt}) \
                  WHERE (tgt.name IN $names) = true{kind_and}{scope_clause} \
-                 RETURN tgt.name, tgt.id, tgt.file, tgt.qualified_name, tgt.kind"
+                 RETURN tgt.name, tgt.id, tgt.file, tgt.qualified_name, tgt.kind, {}",
+                java_signature("tgt")
             ),
             vec![("names", names)],
             "resolve deferred candidates",
@@ -518,6 +525,7 @@ fn target_candidates(
                     file: str_val(&row[2])?,
                     qualified_name: str_val(&row[3])?,
                     kind: kind_from_str(&str_val(&row[4])?),
+                    signature: str_val(&row[5])?,
                 });
         }
     }
@@ -706,9 +714,15 @@ fn resolve_calls_batch(
                     })
                 })
                 .collect();
-            if is_open_receiver(src_file, tgt_name, targets.len(), || {
-                found.iter().map(|c| c.qualified_name.as_str())
-            }) {
+            if is_open_receiver_call(
+                src_file,
+                tgt_name,
+                targets.len(),
+                found.iter().map(|c| c.qualified_name.as_str()),
+            ) || targets
+                .iter()
+                .any(|c| !arity_fits(src_file, tgt_name, &c.signature))
+            {
                 targets.clear();
             }
             if targets.is_empty()
@@ -741,6 +755,15 @@ fn resolve_calls_batch(
                 _ => src_file.ends_with(".go") && imported,
             };
             let conf = if verified { "resolved" } else { "inferred" };
+            if may_run_override(src_file, tgt_name)
+                && database_candidate_count_is_resolvable(found.len() as i64)
+            {
+                fallbacks.extend(
+                    found
+                        .iter()
+                        .map(|candidate| (src.as_str(), candidate.id.as_str(), *line)),
+                );
+            }
             for candidate in targets {
                 let tgt_id = candidate.id.as_str();
                 placed.insert((src.as_str(), tgt_id, *line));
@@ -811,14 +834,24 @@ pub(super) struct RawReference {
 }
 
 impl RawReference {
-    /// See [`is_open_receiver`].
-    fn is_open_receiver<'a, I: Iterator<Item = &'a str>>(
+    /// See [`is_open_receiver_call`].
+    fn is_open_receiver<'a>(
         &self,
         matches: usize,
-        same_name: impl FnOnce() -> I,
+        same_name: impl Iterator<Item = &'a str>,
     ) -> bool {
         self.kind == EdgeKind::Calls
-            && is_open_receiver(&self.src_file, &self.target_name, matches, same_name)
+            && is_open_receiver_call(&self.src_file, &self.target_name, matches, same_name)
+    }
+
+    /// See [`arity_fits`].
+    fn arity_fits(&self, signature: &str) -> bool {
+        self.kind != EdgeKind::Calls || arity_fits(&self.src_file, &self.target_name, signature)
+    }
+
+    /// See [`may_run_override`].
+    fn may_run_override(&self) -> bool {
+        self.kind == EdgeKind::Calls && may_run_override(&self.src_file, &self.target_name)
     }
 
     /// `(qualifier, name)` this reference resolves against.
@@ -831,21 +864,13 @@ impl RawReference {
     }
 }
 
-/// Whether one of several same-named types may define the method that a call on
-/// a Rust receiver names, although `matches` == 1 definition has the exact path.
-fn is_open_receiver<'a, I: Iterator<Item = &'a str>>(
-    src_file: &str,
-    target: &str,
-    matches: usize,
-    same_name: impl FnOnce() -> I,
-) -> bool {
-    matches == 1
-        && src_file.ends_with(".rs")
-        && split_rust_receiver_target(target).is_some()
-        && same_name()
-            .filter(|name| may_extend_receiver_type(target, name))
-            .nth(1)
-            .is_some()
+/// Kind and parameter count: a definition with another shape can change what
+/// unchanged callers reach.
+fn definition_shape(kind: &str, name: &str, java_signature: &str) -> String {
+    match java_arity(java_signature, name) {
+        Some(arity) => format!("{kind}/{arity}"),
+        None => kind.to_owned(),
+    }
 }
 
 /// Stored reference target names that may resolve to the definition `(file, qualified_name, name)`.
@@ -979,7 +1004,7 @@ fn load_reference_facts(
     with_call_siblings(w, rt, facts)
 }
 
-/// Rust and Python qualified calls whose leaf name is in `list`. Their
+/// Rust, Python and Java qualified calls whose leaf name is in `list`. Their
 /// name-only fallback targets definitions the qualifier does not spell, so an
 /// exact target-name lookup misses them.
 fn qualified_facts_by_leaf(
@@ -993,7 +1018,8 @@ fn qualified_facts_by_leaf(
     let rows = w.execute(
         &format!(
             "MATCH (ref:{rt}) WHERE ref.kind = '{calls}' \
-             AND ((ref.src_file ENDS WITH '.rs' AND ref.target_name CONTAINS '::') \
+             AND (((ref.src_file ENDS WITH '.rs' OR ref.src_file ENDS WITH '.java') \
+                  AND ref.target_name CONTAINS '::') \
                OR (ref.src_file ENDS WITH '.py' AND ref.target_name CONTAINS '.')) \
              RETURN ref.id, ref.src_id, ref.src_file, ref.target_name, ref.kind, ref.line"
         ),
@@ -1398,7 +1424,8 @@ fn apply_incremental(
         let mut rows = w.execute(
             &format!(
                 "MATCH (node:{nt}) WHERE (node.file IN $files) = true AND node.kind <> 'folder' \
-                 RETURN node.id, node.name, node.kind, node.file, node.qualified_name"
+                 RETURN node.id, node.name, node.kind, node.file, node.qualified_name, {}",
+                java_signature("node")
             ),
             vec![("files", str_list(replaced_files.iter().map(String::as_str)))],
             "capture replaced defs",
@@ -1406,13 +1433,9 @@ fn apply_incremental(
         for row in rows.by_ref() {
             let id = str_val(&row[0])?;
             before_file_ids.insert(id.clone());
-            before_defs.insert((
-                id,
-                str_val(&row[1])?,
-                str_val(&row[2])?,
-                str_val(&row[3])?,
-                str_val(&row[4])?,
-            ));
+            let name = str_val(&row[1])?;
+            let shape = definition_shape(&str_val(&row[2])?, &name, &str_val(&row[5])?);
+            before_defs.insert((id, name, shape, str_val(&row[3])?, str_val(&row[4])?));
         }
     }
     let explicit_removed_ids: HashSet<String> =
@@ -1421,7 +1444,8 @@ fn apply_incremental(
         let mut rows = w.execute(
             &format!(
                 "MATCH (node:{nt}) WHERE (node.id IN $ids) = true AND node.kind <> 'folder' \
-                 RETURN node.id, node.name, node.kind, node.file, node.qualified_name"
+                 RETURN node.id, node.name, node.kind, node.file, node.qualified_name, {}",
+                java_signature("node")
             ),
             vec![(
                 "ids",
@@ -1430,10 +1454,12 @@ fn apply_incremental(
             "capture removed defs",
         )?;
         for row in rows.by_ref() {
+            let name = str_val(&row[1])?;
+            let shape = definition_shape(&str_val(&row[2])?, &name, &str_val(&row[5])?);
             before_defs.insert((
                 str_val(&row[0])?,
-                str_val(&row[1])?,
-                str_val(&row[2])?,
+                name,
+                shape,
                 str_val(&row[3])?,
                 str_val(&row[4])?,
             ));
@@ -1459,10 +1485,15 @@ fn apply_incremental(
                 kind_str.clone(),
             ))
             .or_default() += 1;
+        let signature = if file_str.ends_with(".java") {
+            node.metadata.definition.signature.as_str()
+        } else {
+            ""
+        };
         after_defs.insert((
             id,
             node.name.clone(),
-            kind_str,
+            definition_shape(&kind_str, &node.name, signature),
             file_str,
             node.qualified_name.clone(),
         ));

@@ -7,8 +7,8 @@ use serde_json::Value;
 
 /// `(INDEX_DERIVATION_VERSION, blake3 of canonical output)` last accepted.
 const GOLDEN: (u32, &str) = (
-    4,
-    "6ae6ec5263e323795945a752237dbb7e5721b1ceca962617a0b5a79f981ec65d",
+    5,
+    "e5255e8aa6fa6800415e09b4a3a0e62831bf7062e776e2e6f287203afc0e7110",
 );
 
 const FIXTURE: &[(&str, &str)] = &[
@@ -42,7 +42,7 @@ const FIXTURE: &[(&str, &str)] = &[
     ),
     (
         "java/Shop.java",
-        "package shop;\n\npublic class Shop extends Base implements Runnable {\n    public void run() { open(); }\n    private void open() throws IllegalStateException {}\n}\n\nclass Base {}\n",
+        "package shop;\n\npublic class Shop extends Base implements Runnable {\n    public void run() { open(); }\n    private void open() throws IllegalStateException {}\n    void close(Base base) { base.close(1); }\n}\n\nclass Base {}\n",
     ),
     (
         "README.md",
