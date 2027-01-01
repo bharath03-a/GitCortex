@@ -30,7 +30,7 @@ jobs:
     outputs:
       languages: ${{ steps.matrix.outputs.languages }}
     steps:
-      - uses: dorny/paths-filter@v3
+      - uses: dorny/paths-filter@v4
         id: filter
         if: github.event_name == 'pull_request'
         with:
@@ -100,7 +100,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # CodeQL's Rust extractor runs cargo build scripts during LoadManifest;
       # prebuilt libkuzu.so + rust-cache eliminates the ~16 min KuzuDB C++ build.
-      - uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         if: matrix.language == 'rust'
         with:
           toolchain: "1.95"
