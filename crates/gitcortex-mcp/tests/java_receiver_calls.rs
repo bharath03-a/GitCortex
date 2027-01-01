@@ -171,6 +171,7 @@ fn a_hidden_variable_is_not_used() {
             "class App { A a; void run(Object o) { if (!(o instanceof D a)) { return; } a.m(); } }",
             "class App { A a; void run(Object o) { switch (o) { case D a -> a.m(); } } }",
             "class App { A a; void run(Object o) { if (o instanceof R(D a, var b)) { a.m(); } } }",
+            "class App { void run(A a) { class L { void x(Object o) { if (!(o instanceof D a)) { return; } a.m(); } } } }",
             "class App { A a; static class N extends Base { void run() { a.m(); } } }",
             "class App { A a; void run() { class L implements I { void x() { a.m(); } } } }",
         ],

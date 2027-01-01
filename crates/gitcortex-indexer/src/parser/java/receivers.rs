@@ -38,8 +38,9 @@ struct Receivers<'src> {
     /// Package directory with a `/` behind it, empty for the default package.
     package: String,
     imports: HashMap<&'src str, TypePath>,
-    /// Names bound by patterns. Such a variable can hide a field even behind
-    /// its statement (`if (!(o instanceof T x)) return;`).
+    /// Names bound by patterns. Such a variable can hide a field, or a variable
+    /// outside a local class, even behind its statement
+    /// (`if (!(o instanceof T x)) return;`).
     pattern_names: HashSet<&'src str>,
     scopes: Vec<Scope<'src>>,
     targets: Targets,
@@ -269,9 +270,11 @@ impl<'src> Receivers<'src> {
     }
 
     fn variable(&self, name: &str) -> TypePath {
+        let mut is_local = true;
         for scope in self.scopes.iter().rev() {
+            is_local &= scope.class.is_none();
             if let Some(path) = scope.variables.get(name) {
-                let is_hidden = scope.class.is_some() && self.pattern_names.contains(name);
+                let is_hidden = !is_local && self.pattern_names.contains(name);
                 return path.clone().filter(|_| !is_hidden);
             }
             if scope.class.as_ref().is_some_and(|c| c.has_supertype) {
