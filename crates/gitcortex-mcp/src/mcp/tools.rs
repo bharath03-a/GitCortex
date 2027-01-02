@@ -52,6 +52,7 @@ pub struct GitCortexServer {
     graph_revision: Arc<AtomicU64>,
     watcher_unhealthy: Arc<AtomicBool>,
     watcher_pending: Arc<AtomicBool>,
+    rebuild: super::rebuild::RebuildStatus,
     compact: bool,
     audit: Arc<super::audit::CallAudit>,
     audit_actions: Arc<std::collections::BTreeSet<String>>,
@@ -88,6 +89,7 @@ pub struct WatcherContext {
     pub graph_revision: Arc<AtomicU64>,
     pub unhealthy: Arc<AtomicBool>,
     pub pending: Arc<AtomicBool>,
+    pub rebuild: super::rebuild::RebuildStatus,
 }
 
 impl WatcherContext {
@@ -100,6 +102,7 @@ impl WatcherContext {
             self.graph_revision,
             self.unhealthy,
             self.pending,
+            self.rebuild,
         )
     }
 }
@@ -133,6 +136,7 @@ impl GitCortexServer {
             graph_revision: Arc::new(AtomicU64::new(0)),
             watcher_unhealthy: Arc::new(AtomicBool::new(false)),
             watcher_pending: Arc::new(AtomicBool::new(false)),
+            rebuild: Default::default(),
             compact,
             audit: Arc::new(super::audit::CallAudit::from_env()),
             audit_actions: Arc::new(
@@ -173,9 +177,13 @@ impl GitCortexServer {
         &self.repo_root
     }
 
-    /// Whether a branch index is queued or running.
-    pub(crate) fn has_active_tree_job(&self) -> bool {
-        self.tree_jobs.is_active()
+    /// Whether a branch index or a rebuild of the checkout is queued or running.
+    pub(crate) fn has_active_index_job(&self) -> bool {
+        self.tree_jobs.is_active() || self.rebuild.is_active()
+    }
+
+    fn is_applying_index(&self) -> bool {
+        self.tree_jobs.is_applying() || self.rebuild.is_applying()
     }
 
     #[cfg(test)]
@@ -216,6 +224,10 @@ impl GitCortexServer {
             Some(checkout),
             || super::readiness::changed_sources(&self.repo_root),
         );
+        let rebuilding = super::derivation::is_outdated(&state) && self.rebuild.is_active();
+        if rebuilding {
+            state.next_action = super::derivation::REBUILDING_ACTION.to_owned();
+        }
         if !state.mutation_unavailable()
             && self
                 .watcher_unhealthy
@@ -224,6 +236,9 @@ impl GitCortexServer {
             state.state = "degraded";
             state.reason = None;
             state.working_tree_verified = false;
+            if rebuilding {
+                return state;
+            }
             state.next_action = "Watcher synchronization is incomplete or failed. Wait for recovery or inspect source and restart gcx serve.".to_owned();
         }
         state
@@ -248,9 +263,7 @@ impl GitCortexServer {
         let store = match self.store.try_lock() {
             Ok(store) => store,
             Err(std::sync::TryLockError::Poisoned(_)) => return Err(poisoned()),
-            Err(std::sync::TryLockError::WouldBlock)
-                if nonblocking || self.tree_jobs.is_applying() =>
-            {
+            Err(std::sync::TryLockError::WouldBlock) if nonblocking || self.is_applying_index() => {
                 return Ok(scopes
                     .iter()
                     .map(|scope| super::readiness::store_busy(&self.repo_root, scope))
@@ -413,6 +426,7 @@ impl GitCortexServer {
             graph_revision: self.graph_revision.clone(),
             unhealthy: self.watcher_unhealthy.clone(),
             pending: self.watcher_pending.clone(),
+            rebuild: self.rebuild.clone(),
         }
     }
 
@@ -2361,7 +2375,7 @@ impl GitCortexServer {
             json!({"scopes": before})
         };
         // Diagnostics stay non-errors, but cannot read a store held by an apply.
-        let store_busy = (self.tree_jobs.is_applying()
+        let store_busy = (self.is_applying_index()
             && before.iter().any(|scope| scope.state == "indexing"))
             || (diagnostic
                 && before.iter().any(|scope| {
@@ -2435,8 +2449,15 @@ impl GitCortexServer {
         let outdated = before.iter().any(super::derivation::is_outdated);
         if unverified || outdated {
             let (warning, answer) = if outdated {
+                let rebuilding = before
+                    .iter()
+                    .any(|scope| scope.next_action == super::derivation::REBUILDING_ACTION);
                 (
-                    super::derivation::WARNING,
+                    if rebuilding {
+                        super::derivation::REBUILDING_WARNING
+                    } else {
+                        super::derivation::WARNING
+                    },
                     "Observed graph evidence only; the graph was built by an older extractor.",
                 )
             } else if let Some(scope) = before

@@ -225,6 +225,7 @@ fn watcher_reconciles_when_ignore_rules_change() {
             Arc::new(AtomicU64::new(0)),
             unhealthy.clone(),
             pending.clone(),
+            Default::default(),
         );
         wait_until(Duration::from_secs(10), || {
             !unhealthy.load(Ordering::Acquire) && !pending.load(Ordering::Acquire)
@@ -359,6 +360,7 @@ fn gitignored_nodes_from_before_a_restart_do_not_block_certification() {
             Arc::new(AtomicU64::new(0)),
             unhealthy.clone(),
             pending.clone(),
+            Default::default(),
         );
         wait_until(Duration::from_secs(10), || {
             let pending = pending.load(Ordering::Acquire);
@@ -606,6 +608,7 @@ fn watcher_rescans_immediately_when_gitignore_changes() {
             Arc::new(AtomicU64::new(0)),
             unhealthy.clone(),
             pending.clone(),
+            Default::default(),
         );
         wait_until(Duration::from_secs(10), || {
             let p = pending.load(Ordering::Acquire);
@@ -716,6 +719,7 @@ impl Watched {
             Arc::new(AtomicU64::new(0)),
             unhealthy.clone(),
             pending.clone(),
+            Default::default(),
             start,
         );
         Self {

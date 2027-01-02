@@ -281,6 +281,7 @@ fn inventory_classifies_every_known_entry() {
         "main.ignore",
         "main.epoch",
         "main.derivation",
+        "main.rebuild",
         "embeddings_main.bin",
         "editor_prompted",
         "repo.json",
@@ -327,6 +328,7 @@ fn inventory_classifies_every_known_entry() {
         "main.ignore",
         "main.epoch",
         "main.derivation",
+        "main.rebuild",
         "embeddings_main.bin",
         "editor_prompted",
         "repo.json",
@@ -350,7 +352,7 @@ fn inventory_classifies_every_known_entry() {
 
     // Closed snapshot contract: returns only Payload + Durable, never Runtime.
     let snap = inv.snapshot_entries().expect("snapshot entries");
-    assert_eq!(snap.len(), 15);
+    assert_eq!(snap.len(), 16);
     for p in snap {
         let rel = p.strip_prefix(&dir).unwrap();
         assert_ne!(by_rel[rel], EntryClass::Runtime);
@@ -731,6 +733,36 @@ fn identity_v2_rejects_bare_repo_at_dot_git() {
     run_git(&dot_git, &["init", "--bare"]);
 
     assert!(branch::resolve_worktree_identity_v2(&repo).is_err());
+}
+
+#[test]
+fn rebuild_attempts_are_bounded_and_expire() {
+    let _guard = StoreRootGuard::new();
+    let id = "rebuild-attempts";
+    let may = |version| branch::may_rebuild(id, "main", version).expect("may");
+    let claim = || branch::claim_rebuild(id, "main", 7).expect("claim");
+    assert!(claim() && claim());
+    branch::release_rebuild(id, "main", 7).expect("release");
+    assert!(claim() && claim());
+    assert!(!may(7) && !claim());
+    assert!(may(8), "another target version starts again");
+    assert!(branch::may_rebuild(id, "other", 7).expect("may"));
+
+    let path = branch::rebuild_attempts_path(id, "main");
+    let day = branch::REBUILD_ATTEMPTS_EXPIRE;
+    let age = |time| {
+        let file = fs::File::options().write(true).open(&path).expect("open");
+        file.set_modified(time).expect("age");
+    };
+    age(std::time::SystemTime::now() - day / 2);
+    assert!(!may(7));
+    age(std::time::SystemTime::now() - day);
+    assert!(may(7));
+    age(std::time::SystemTime::now() + day);
+    assert!(may(7), "a wrong clock must not block rebuilds for good");
+
+    branch::write_derivation_version(id, "main", 7).expect("version");
+    assert!(!path.exists(), "a finished rebuild clears the record");
 }
 
 #[test]

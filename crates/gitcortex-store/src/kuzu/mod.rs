@@ -2260,6 +2260,7 @@ impl KuzuGraphStore {
                 dir.join(format!("{}.ignore", entry.key)),
                 dir.join(format!("{}.epoch", entry.key)),
                 dir.join(format!("{}.derivation", entry.key)),
+                dir.join(format!("{}.rebuild", entry.key)),
                 dir.join(format!("{}.unindexed", entry.key)),
                 dir.join(format!("embeddings_{}.bin", entry.key)),
             ] {
