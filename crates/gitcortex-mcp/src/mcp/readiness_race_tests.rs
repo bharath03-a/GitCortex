@@ -223,6 +223,7 @@ fn a_polling_watcher_never_leaves_an_old_answer_ready() {
                 watch.graph_revision,
                 watch.unhealthy,
                 watch.pending,
+                watch.rebuild,
                 |_, _| Err(notify::Error::generic("no watches left")),
             );
             live.wait_for_items(1).await;

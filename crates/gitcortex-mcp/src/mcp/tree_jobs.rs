@@ -254,7 +254,7 @@ fn apply_tree_index_shared<G>(
 /// queuing on the store mutex behind a long apply.
 pub(crate) struct ApplyingGuard(Arc<AtomicBool>);
 impl ApplyingGuard {
-    fn new(flag: Arc<AtomicBool>) -> Self {
+    pub(crate) fn new(flag: Arc<AtomicBool>) -> Self {
         flag.store(true, Ordering::Release);
         Self(flag)
     }

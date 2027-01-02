@@ -291,7 +291,7 @@ async fn accept_until_idle_with(
                 }
                 _ = tokio::time::sleep(idle_timeout) => {
                     if clients.load(Ordering::Acquire) == 0 {
-                        if !handler.has_active_tree_job() {
+                        if !handler.has_active_index_job() {
                             // Cleanup runs while the socket still accepts, so a
                             // client arriving meanwhile is served by this
                             // daemon instead of racing a new one for the store.
@@ -1172,7 +1172,7 @@ mod tests {
                 .expect("the drain cap ends the wait")
                 .expect("task")
                 .expect("daemon");
-            assert!(idling.handler.has_active_tree_job());
+            assert!(idling.handler.has_active_index_job());
             drop(idling.permit);
         });
     }
@@ -1330,7 +1330,7 @@ mod tests {
             let idling = client_leaves_during_job(repo, Duration::from_millis(1)).await;
             assert!(gitcortex_store::meta::branch_gc_due_now(&repo_id));
             exits(idling.daemon).await;
-            assert!(idling.handler.has_active_tree_job());
+            assert!(idling.handler.has_active_index_job());
             assert!(
                 gitcortex_store::meta::branch_gc_due_now(&repo_id),
                 "branch GC must not run after an abandoned drain"
@@ -1564,7 +1564,7 @@ mod tests {
             periodic.release.send(()).expect("release");
             exits(idling.daemon).await;
             assert!(periodic.finished.load(Ordering::Acquire));
-            assert!(idling.handler.has_active_tree_job());
+            assert!(idling.handler.has_active_index_job());
             drop(idling.permit);
         });
     }

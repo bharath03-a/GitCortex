@@ -6,7 +6,7 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use gitcortex_core::store::GraphStore;
+use gitcortex_core::{graph::GraphDiff, store::GraphStore};
 use gitcortex_indexer::indexer::{is_markdown, IncrementalIndexer};
 use gitcortex_store::kuzu::KuzuGraphStore;
 use notify::event::{EventKind, ModifyKind};
@@ -15,6 +15,8 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio::time::{interval, sleep_until, Instant, Interval, MissedTickBehavior};
 use tracing::{info, warn};
+
+use super::rebuild::{RebuildStatus, Rebuilder};
 
 const DEBOUNCE_MS: u64 = 500;
 const MAX_BATCH_MS: u64 = 2_000;
@@ -150,6 +152,7 @@ pub fn spawn_file_watcher(
         graph_revision,
         unhealthy,
         Arc::new(AtomicBool::new(false)),
+        RebuildStatus::default(),
     )
 }
 
@@ -160,6 +163,7 @@ pub fn spawn_file_watcher_with_pending(
     graph_revision: Arc<AtomicU64>,
     unhealthy: Arc<AtomicBool>,
     events_pending: Arc<AtomicBool>,
+    rebuild: RebuildStatus,
 ) -> tokio::task::JoinHandle<()> {
     spawn_watcher_with(
         repo_root,
@@ -168,12 +172,14 @@ pub fn spawn_file_watcher_with_pending(
         graph_revision,
         unhealthy,
         events_pending,
+        rebuild,
         start_notifications,
     )
 }
 
 /// Runs until aborted, or until the store can never be written again. The
 /// owner must then exit, so that hooks can index instead of deferring to it.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_watcher_with(
     repo_root: PathBuf,
     store_arc: Arc<Mutex<KuzuGraphStore>>,
@@ -181,6 +187,7 @@ pub(crate) fn spawn_watcher_with(
     graph_revision: Arc<AtomicU64>,
     unhealthy: Arc<AtomicBool>,
     events_pending: Arc<AtomicBool>,
+    rebuild: RebuildStatus,
     start: StartNotifications,
 ) -> tokio::task::JoinHandle<()> {
     unhealthy.store(true, Ordering::Release);
@@ -194,6 +201,7 @@ pub(crate) fn spawn_watcher_with(
                 graph_revision.clone(),
                 unhealthy.clone(),
                 events_pending.clone(),
+                rebuild.clone(),
                 start,
             ));
             let ended = watcher.join_next().await;
@@ -341,11 +349,8 @@ fn clean_startup(
     let from_git = super::ignore_rules::committed_rules_hash(root, head).ok()?;
     // `gcx init` leaves its rules file untracked. That is no edit, and the
     // recorded hash below proves that the graph was built under those rules.
-    // A graph bootstrapped from Git would not be, and an outdated one still
-    // needs the reconcile that rebuilds it.
-    let needs_disk = rules != from_git
-        && (indexed.is_none() || super::derivation::outdated(store, branch).ok()?);
-    if needs_disk
+    // A graph bootstrapped from Git would not be.
+    if (rules != from_git && indexed.is_none())
         || super::ignore_rules::rules_modified(root, head).ok()?
         || !super::readiness::changed_sources(root).ok()?.is_empty()
         || !checkout_matches(root, branch, head)
@@ -438,6 +443,7 @@ fn retry_clean_startup(
         .then_some((rules, retry_epoch))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_watcher(
     repo_root: PathBuf,
     store_arc: Arc<Mutex<KuzuGraphStore>>,
@@ -445,6 +451,7 @@ async fn run_watcher(
     graph_revision: Arc<AtomicU64>,
     unhealthy: Arc<AtomicBool>,
     events_pending: Arc<AtomicBool>,
+    rebuild: RebuildStatus,
     start: StartNotifications,
 ) {
     let (tx, mut rx) = mpsc::channel::<PathBuf>(MAX_PENDING);
@@ -543,6 +550,8 @@ async fn run_watcher(
     // `.gitcortex/` are not delivered, so rule edits are detected by polling.
     let mut applied_rules: Option<RulesHash> = None;
 
+    let mut rebuilder = Rebuilder::new(&repo_root, rebuild.clone());
+
     // Arm notifications before checking the graph. Keep the store guard
     // local to verification, and reject a raced result before publishing it.
     if let Some(CheckoutState {
@@ -550,6 +559,7 @@ async fn run_watcher(
         head: Some(head),
     }) = checkout_state(&repo_root)
     {
+        rebuilder.is_due(&current);
         let pre_epoch = event_epoch.load(Ordering::Acquire);
         let recertified = store_arc.lock().ok().and_then(|mut store| {
             if !store.working_tree_dirty(&current).ok()? {
@@ -642,7 +652,8 @@ async fn run_watcher(
                 if wakeup.is_some_and(|at| at <= Instant::now()) { wakeup = None; }
                 let healthy_idle = previous_scope.is_some() && pending.is_empty()
                     && first_event.is_none() && !unhealthy.load(Ordering::Acquire)
-                    && !events_pending.load(Ordering::Acquire) && !rescan.load(Ordering::Acquire);
+                    && !events_pending.load(Ordering::Acquire) && !rescan.load(Ordering::Acquire)
+                    && !rebuild.is_active();
                 if skip_quiet_tick(healthy_idle, last_head_probe.elapsed(), last_probe.elapsed(), probe_period) {
                     continue;
                 }
@@ -710,7 +721,11 @@ async fn run_watcher(
                 }
                 let due = due || burst_expired(first_event, Instant::now());
                 let recover = rescan.swap(false, Ordering::AcqRel) || branch_changed || rules_changed;
-                if !recover && !due && !head_changed { continue; }
+                // Edits and commits are small and go first. A reconcile reads
+                // every file anyway, so a rebuild replaces it.
+                let quiet = !due && !head_changed && pending.is_empty();
+                let rebuild_now = rebuilder.is_due(&current) && (recover || quiet);
+                if !recover && !due && !head_changed && !rebuild_now { continue; }
                 // Recovery and HEAD sync can write before apply_disk_batch.
                 // Ordinary saves already check the CLI checkout before and after
                 // writing the disk batch, and sync_commit(false) does no work.
@@ -731,7 +746,30 @@ async fn run_watcher(
                 }
                 let epoch = event_epoch.load(Ordering::Acquire);
                 if recover { snapshots.clear(); }
-                let result = if recover {
+                if rebuild_now {
+                    let mut rebuilt = HashMap::new();
+                    let result = blocking(|| {
+                        rebuilder.run(&repo_root, &store_arc, &current, &head, &graph_revision, &mut rebuilt)
+                    });
+                    match result {
+                        Ok(()) => snapshots = rebuilt,
+                        Err(failure) => {
+                            warn!("automatic rebuild of an outdated graph failed: {:#}", failure.error);
+                            if recover || failure.wrote {
+                                branch_cache.invalidate();
+                                rescan.store(true, Ordering::Release);
+                                unhealthy.store(true, Ordering::Release);
+                            } else {
+                                let more_events = event_epoch.load(Ordering::Acquire) != epoch || !rx.is_empty();
+                                events_pending.store(more_events, Ordering::Release);
+                            }
+                            continue;
+                        }
+                    }
+                }
+                let result = if rebuild_now {
+                    Ok(())
+                } else if recover {
                     reconcile_disk(&repo_root, &store_arc, &current, &head, &graph_revision, &mut snapshots)
                 } else {
                     let mut paths: Vec<_> = pending.iter().cloned().collect();
@@ -751,7 +789,7 @@ async fn run_watcher(
                         // Bound historical tombstones during long dirty coding
                         // sessions. Reconciliation compacts to the current
                         // source set, rather than retaining every past path.
-                        if recover { snapshot_limit = snapshots.len().saturating_add(MAX_PENDING); }
+                        if recover || rebuild_now { snapshot_limit = snapshots.len().saturating_add(MAX_PENDING); }
                         else if snapshots.len() > snapshot_limit { rescan.store(true, Ordering::Release); }
                         previous_scope = Some(scope);
                         applied_rules = Some(rules);
@@ -1063,7 +1101,7 @@ fn current_branch(root: &Path) -> Option<String> {
     checkout_state(root).map(|state| state.branch)
 }
 
-fn checkout_matches(root: &Path, branch: &str, head: &str) -> bool {
+pub(super) fn checkout_matches(root: &Path, branch: &str, head: &str) -> bool {
     checkout_state(root)
         .is_some_and(|state| state.branch == branch && state.head.as_deref() == Some(head))
 }
@@ -1078,6 +1116,68 @@ fn git(root: &Path, args: &[&str]) -> Option<String> {
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+fn indexed_under_current_rules(root: &Path, branch: &str) -> bool {
+    super::ignore_rules::rules_hash(root)
+        .and_then(|rules| super::ignore_rules::indexed_rules_match(root, branch, &rules))
+        .unwrap_or(false)
+}
+
+/// Add uncommitted edits to a graph that a full run has just written from every
+/// tracked file under the current rules.
+fn apply_edits(
+    root: &Path,
+    store: &Arc<Mutex<KuzuGraphStore>>,
+    branch: &str,
+    head: &str,
+    revision: &AtomicU64,
+    snapshots: &mut HashMap<PathBuf, Option<String>>,
+) -> anyhow::Result<()> {
+    // Edits in reserved directories, such as a guide that `gcx init` updated, do
+    // not count as changed sources, so they must not block certification.
+    let indexer = IncrementalIndexer::new(root)?;
+    snapshots.retain(|path, _| indexer.includes_path(path));
+    let paths: Vec<_> = super::readiness::changed_sources(root)?
+        .into_iter()
+        .map(|path| root.join(path))
+        .collect();
+    apply_disk_batch_inner(
+        root,
+        store,
+        branch,
+        head,
+        &paths,
+        revision,
+        snapshots,
+        BatchMode::Incremental,
+        None,
+    )
+}
+
+/// Finish a rebuild: certify its graph, with any uncommitted edits.
+pub(super) fn overlay_edits(
+    root: &Path,
+    store: &Arc<Mutex<KuzuGraphStore>>,
+    branch: &str,
+    head: &str,
+    revision: &AtomicU64,
+    snapshots: &mut HashMap<PathBuf, Option<String>>,
+) -> anyhow::Result<()> {
+    if indexed_under_current_rules(root, branch) {
+        apply_edits(root, store, branch, head, revision, snapshots)
+    } else {
+        reconcile_disk(root, store, branch, head, revision, snapshots)
+    }
+}
+
+/// Run a long index step without starving other tasks of this worker.
+fn blocking<T>(work: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::try_current().map(|handle| handle.runtime_flavor()) {
+        Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(work),
+        _ => work(),
+    }
 }
 
 pub(crate) fn reconcile_disk(
@@ -1101,28 +1201,8 @@ pub(crate) fn reconcile_disk(
         // Only a full run knows again which files are missing.
         sync_commit(root, store, branch, head, true, snapshots)?;
     }
-    let same_rules = || {
-        super::ignore_rules::rules_hash(root)
-            .and_then(|rules| super::ignore_rules::indexed_rules_match(root, branch, &rules))
-            .unwrap_or(false)
-    };
-    if interrupted && same_rules() {
-        // The rebuild has just read every tracked file under these rules.
-        let paths: Vec<_> = super::readiness::changed_sources(root)?
-            .into_iter()
-            .map(|path| root.join(path))
-            .collect();
-        return apply_disk_batch_inner(
-            root,
-            store,
-            branch,
-            head,
-            &paths,
-            revision,
-            snapshots,
-            BatchMode::Incremental,
-            None,
-        );
+    if interrupted && indexed_under_current_rules(root, branch) {
+        return apply_edits(root, store, branch, head, revision, snapshots);
     }
     let (indexed, unindexed) = {
         let store = store
@@ -1255,15 +1335,19 @@ fn apply_disk_batch_inner(
         .lock()
         .map_err(|_| anyhow::anyhow!("store mutex poisoned"))?;
     store.check_graph_readable(branch)?;
+    // A reconcile skips some tracked files, such as `src/target/*.rs`. If an
+    // outdated graph holds one, only a rebuild makes the graph current.
+    let covers_graph = full_reconcile
+        && (!super::derivation::outdated(&*store, branch)?
+            || store
+                .indexed_source_paths(branch)?
+                .iter()
+                .all(|path| should_watch(path)));
     super::readiness::remove_overlay_checkpoint(root, branch)?;
     store.bump_mutation_epoch(branch)?;
     store.set_working_tree_dirty(branch, true)?;
     store.apply_diff(branch, &diff)?;
-    // A reconcile re-extracts every watched path on disk and in the graph.
-    // Limitation: `ignored_path` skips any `target`/`node_modules` component,
-    // so tracked files such as `src/target/*.rs` are not re-extracted yet the
-    // key is still stamped. Tracked by the hard-coded watcher ignore-list gap.
-    if full_reconcile {
+    if covers_graph {
         store.set_index_derivation_version(branch, gitcortex_indexer::INDEX_DERIVATION_VERSION)?;
     }
     // Drop snapshots for files excluded by the untracked-file policy or by
@@ -1419,19 +1503,46 @@ pub(crate) fn sync_commit(
         indexed_head == head && current_branch(root).as_deref() == Some(branch),
         "checkout changed during commit synchronization"
     );
+    let run = CommitRun {
+        full: base.is_none(),
+        replace: interrupted,
+        rules: rules_before.as_ref(),
+    };
+    apply_commit_run(root, &mut store, branch, &diff, run, snapshots)
+}
+
+pub(super) struct CommitRun<'a> {
+    pub(super) full: bool,
+    /// Drop the whole graph first, rather than the files in the diff. The load
+    /// is then the one of a first index.
+    pub(super) replace: bool,
+    /// Rules hash from when the run started; `None` if it could not be read.
+    pub(super) rules: Option<&'a Option<String>>,
+}
+
+/// Write an index run. The branch stays marked dirty until a disk batch has
+/// compared the graph with the working tree.
+pub(super) fn apply_commit_run(
+    root: &Path,
+    store: &mut KuzuGraphStore,
+    branch: &str,
+    diff: &GraphDiff,
+    run: CommitRun<'_>,
+    snapshots: &mut HashMap<PathBuf, Option<String>>,
+) -> anyhow::Result<()> {
     super::readiness::remove_overlay_checkpoint(root, branch)?;
     store.bump_mutation_epoch(branch)?;
     store.set_working_tree_dirty(branch, true)?;
-    if interrupted {
-        store.rebuild_interrupted_graph(branch, &diff)?;
+    if run.replace {
+        store.rebuild_interrupted_graph(branch, diff)?;
     } else {
-        store.apply_diff(branch, &diff)?;
+        store.apply_diff(branch, diff)?;
     }
-    if base.is_none() {
+    if run.full {
         store.set_index_derivation_version(branch, gitcortex_indexer::INDEX_DERIVATION_VERSION)?;
     }
-    super::ignore_rules::record_run_rules(root, branch, rules_before.as_ref())?;
-    super::unindexed::record(&mut *store, branch, &diff, base.is_none())?;
+    super::ignore_rules::record_run_rules(root, branch, run.rules)?;
+    super::unindexed::record(store, branch, diff, run.full)?;
     for file in diff.unindexed_files.iter().filter(|file| file.retry) {
         snapshots.remove(&file.path);
     }
@@ -1618,7 +1729,7 @@ mod tests {
         persist_indexed_rules(root, "main", recorded.as_deref()).expect("record");
         assert_eq!(check(&mut store), Some(recorded));
         version(&mut store, 0);
-        assert_eq!(check(&mut store), None, "outdated");
+        assert!(check(&mut store).is_some(), "a rebuild follows");
         version(&mut store, gitcortex_indexer::INDEX_DERIVATION_VERSION);
 
         std::fs::write(&rules, "none.rs\n").expect("edit");

@@ -993,7 +993,75 @@ pub fn read_derivation_version(repo_id: &str, branch: &str) -> Result<Option<u32
 /// Atomically record the extractor derivation version for `branch`.
 pub fn write_derivation_version(repo_id: &str, branch: &str, version: u32) -> Result<()> {
     let path = derivation_version_path(repo_id, branch);
-    write_atomic(&path, version.to_string().as_bytes())
+    write_atomic(&path, version.to_string().as_bytes())?;
+    write_rebuild_attempts(repo_id, branch, version, 0)
+}
+
+/// Automatic rebuilds of an outdated graph that may start without finishing
+/// before gcx waits for [`REBUILD_ATTEMPTS_EXPIRE`].
+pub const MAX_AUTOMATIC_REBUILDS: u32 = 3;
+/// Attempts are forgotten this long after the last one. Some only ended because
+/// the process was stopped, and the cause of a failure may be gone.
+pub const REBUILD_ATTEMPTS_EXPIRE: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Path to the record of unfinished rebuilds: the derivation version they were
+/// for, and how many were started.
+pub fn rebuild_attempts_path(repo_id: &str, branch: &str) -> PathBuf {
+    data_dir(repo_id).join(format!("{}.rebuild", sanitize(branch)))
+}
+
+fn write_rebuild_attempts(repo_id: &str, branch: &str, version: u32, attempts: u32) -> Result<()> {
+    let path = rebuild_attempts_path(repo_id, branch);
+    if attempts == 0 {
+        return match fs::remove_file(&path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(GitCortexError::Io(e)),
+            _ => Ok(()),
+        };
+    }
+    write_atomic(&path, format!("{version} {attempts}").as_bytes())
+}
+
+/// Recent unfinished rebuilds of `branch` to derivation `version`.
+fn rebuild_attempts(repo_id: &str, branch: &str, version: u32) -> Result<u32> {
+    let path = rebuild_attempts_path(repo_id, branch);
+    let (raw, modified) = match fs::read_to_string(&path)
+        .and_then(|raw| Ok((raw, fs::metadata(&path)?.modified()?)))
+    {
+        Ok(record) => record,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(GitCortexError::Io(e)),
+    };
+    // A record from the future would otherwise never expire.
+    let expired = modified
+        .elapsed()
+        .map_or(true, |age| age >= REBUILD_ATTEMPTS_EXPIRE);
+    let attempts = raw
+        .split_once(' ')
+        .filter(|(target, _)| !expired && target.parse() == Ok(version))
+        .and_then(|(_, attempts)| attempts.trim().parse().ok());
+    Ok(attempts.unwrap_or(0))
+}
+
+/// Whether another automatic rebuild of `branch` to `version` may start.
+pub fn may_rebuild(repo_id: &str, branch: &str, version: u32) -> Result<bool> {
+    Ok(rebuild_attempts(repo_id, branch, version)? < MAX_AUTOMATIC_REBUILDS)
+}
+
+/// Count a rebuild before it starts, so that one that kills the process counts.
+/// Recording the finished version clears the count.
+pub fn claim_rebuild(repo_id: &str, branch: &str, version: u32) -> Result<bool> {
+    let attempts = rebuild_attempts(repo_id, branch, version)?;
+    if attempts >= MAX_AUTOMATIC_REBUILDS {
+        return Ok(false);
+    }
+    write_rebuild_attempts(repo_id, branch, version, attempts + 1)?;
+    Ok(true)
+}
+
+/// Uncount a rebuild that stopped for a reason other than a failure.
+pub fn release_rebuild(repo_id: &str, branch: &str, version: u32) -> Result<()> {
+    let attempts = rebuild_attempts(repo_id, branch, version)?;
+    write_rebuild_attempts(repo_id, branch, version, attempts.saturating_sub(1))
 }
 
 /// Path to the list of sources that are missing from a branch's graph.

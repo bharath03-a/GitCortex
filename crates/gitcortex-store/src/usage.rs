@@ -24,8 +24,8 @@ pub enum EntryClass {
     /// KuzuDB payload files (`graph.kuzu`, `graph.kuzu.wal`).
     Payload,
     /// Durable sidecars and metadata (`schema_version`, `*.sha`, `*.dirty`,
-    /// `*.overlay`, `*.ignore`, `*.epoch`, `*.derivation`, `*.unindexed`, `embeddings_*.bin`,
-    /// `editor_prompted`, `repo.json`, `branches.json`, `last_branch_gc`).
+    /// `*.overlay`, `*.ignore`, `*.epoch`, `*.derivation`, `*.rebuild`, `*.unindexed`,
+    /// `embeddings_*.bin`, `editor_prompted`, `repo.json`, `branches.json`, `last_branch_gc`).
     Durable,
     /// Process-local runtime files (`serve.lock`, `mcp.sock`, `daemon.log`,
     /// `calls.jsonl*`, `last_storage_reclaim`, `worktrees/*/`). Never copied or
@@ -106,6 +106,7 @@ fn classify_top_level_file(file_name: &str) -> EntryClass {
                 ".ignore",
                 ".epoch",
                 ".derivation",
+                ".rebuild",
                 ".unindexed",
             ] {
                 if let Some(stem) = file_name.strip_suffix(suffix) {

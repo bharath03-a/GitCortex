@@ -6,9 +6,11 @@ use super::readiness::IndexReadiness;
 /// `reason` of a `degraded` readiness for an outdated graph.
 pub const OUTDATED: &str = "index_derivation_outdated";
 
-pub(crate) const CHECKOUT_ACTION: &str = "The graph was built by an older gcx extractor and can hold wrong edges. Run gcx init on this checkout to rebuild it, then retry.";
+pub(crate) const CHECKOUT_ACTION: &str = "The graph was built by an older gcx extractor and can hold wrong edges. gcx serve rebuilds it in the background when an assistant uses it. If this message stays, or to rebuild it now, run gcx init on this checkout.";
+pub(crate) const REBUILDING_ACTION: &str = "The graph was built by an older gcx extractor and can hold wrong edges. gcx is rebuilding it in the background; retry later for complete evidence.";
 pub(crate) const COMMIT_ACTION: &str = "The graph was built by an older gcx extractor and can hold wrong edges. Rebuild it with gcx index --branch or --commit (gcx init for the checkout), then retry.";
-pub(crate) const WARNING: &str = "The graph was built by an older gcx extractor and can hold wrong edges. Results may be incomplete or wrong; run gcx init to rebuild.";
+pub(crate) const WARNING: &str = "The graph was built by an older gcx extractor and can hold wrong edges. Results may be incomplete or wrong; if gcx serve does not rebuild it, run gcx init.";
+pub(crate) const REBUILDING_WARNING: &str = "The graph was built by an older gcx extractor and can hold wrong edges. Results may be incomplete or wrong until the background rebuild is done.";
 
 /// Whether `key` was indexed by an older extractor and needs a full rebuild.
 pub(crate) fn outdated(store: &dyn GraphStore, key: &str) -> Result<bool> {

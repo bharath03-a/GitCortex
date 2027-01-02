@@ -1,5 +1,10 @@
 mod common;
 use common::*;
+use std::{
+    io::Write,
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
 
 fn derivation_markers(root: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut found = Vec::new();
@@ -169,4 +174,44 @@ fn query_refuses_stale_store_even_when_outdated() {
         "{}",
         message(&lookup)
     );
+}
+
+/// The session ends at once, so the daemon must finish the rebuild without it.
+#[test]
+fn a_short_mcp_session_rebuilds_an_outdated_store() {
+    let f = Fixture::new();
+    f.init();
+    let marker = derivation_markers(f.data.path()).remove(0);
+    let current = std::fs::read_to_string(&marker).unwrap();
+    std::fs::write(&marker, "1").unwrap();
+
+    let mut serve = Command::new(GCX)
+        .arg("serve")
+        .current_dir(f.repo.path())
+        .env("GCX_STORE_PATH", f.data.path())
+        .env("GCX_CACHE_PATH", f.home.path())
+        .env("HOME", f.home.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let initialize = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#;
+    writeln!(serve.stdin.as_mut().unwrap(), "{initialize}").unwrap();
+    drop(serve.stdin.take());
+    serve.wait().unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while std::fs::read_to_string(&marker).unwrap() != current {
+        assert!(Instant::now() < deadline, "not rebuilt");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    loop {
+        let status = f.run(&["status"]);
+        if status.status.code() == Some(0) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{}", message(&status));
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }

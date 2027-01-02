@@ -1142,6 +1142,7 @@ mod tests {
                 restart_rev.clone(),
                 unhealthy.clone(),
                 pending.clone(),
+                Default::default(),
             );
 
             let started = std::time::Instant::now();

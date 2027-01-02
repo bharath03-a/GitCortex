@@ -22,6 +22,7 @@ pub(crate) mod params;
 pub mod planner;
 pub mod possible;
 pub mod readiness;
+pub mod rebuild;
 pub mod revision;
 pub mod search;
 pub mod server;
@@ -40,6 +41,8 @@ mod derivation_tests;
 mod detect_changes_tests;
 #[cfg(test)]
 mod readiness_race_tests;
+#[cfg(test)]
+mod rebuild_tests;
 #[cfg(test)]
 pub(crate) mod test_support;
 #[cfg(test)]
